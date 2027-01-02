@@ -51,7 +51,7 @@ bool IsPlain(const BoundPlan& stage) {
 // the rows that pass, and a column that nobody reads goes. Nothing of that may fail, or the error would go along. Only an integer that
 // overflows may, like everywhere. What another stage computes is there before the condition.
 bool TakesCondition(const BoundPlan& stage) {
-  const auto safe = [](const auto& e) { return IsNonThrowingScanExpr(*e, Overflow::MayHide); };
+  const auto safe = [](const auto& e) { return IsNonThrowingScanExpr(*e, Overflow::AllMayHide); };
   return !IsPlain(stage) || (std::ranges::all_of(stage.values, safe) && std::ranges::all_of(stage.predicates, safe));
 }
 

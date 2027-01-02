@@ -222,6 +222,7 @@ void OtherGroups() {
 }  // namespace
 
 int main(int argc, char** argv) {
+  quixote::detail::PrepareMergeHooks().all_begin = true;  // These tests say which context gets which rows, or count on tables in all of them.
   try {
     // CTest runs the parts side by side.
     const std::string part = argc > 1 ? argv[1] : "";

@@ -1759,7 +1759,17 @@ Relation PlanJoin(PlannerState& st, JoinInputs source) {
     return source.unmatched && of_right == (ref.join_type == JoinType::Left) ? LitNull(c.type) : Col(c.physical);
   };
   const auto remember = [&](Relation out) {
-    if (source.unmatched) return out;  // Further conditions stay above it.
+    if (source.unmatched) {
+      // What the application has noted at a table or a column, the metadata, stays as in the join that this one replaces.
+      const auto& before = source.joined->schema();
+      auto schema = out.query.schema();
+      bool changed = std::exchange(schema.metadata, before.metadata) != before.metadata;
+      for (auto& field : schema.fields)
+        if (const auto at = std::ranges::find(before.fields, field.name, &Field::name); at != before.fields.end())
+          changed |= std::exchange(field.metadata, at->metadata) != at->metadata;
+      if (changed) out.query = detail::QueryAccess::WithSchema(out.query, std::move(schema));
+      return out;  // Further conditions stay above it.
+    }
     source.joined = out.query;
     source.columns = out.columns;
     out.inputs = std::make_shared<const JoinInputs>(std::move(source));
