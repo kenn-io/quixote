@@ -317,10 +317,10 @@ struct RuntimeState : MemoryObserver {
   }
 
   // Queues the last step of a query once nothing else of it runs or is ready to. Contexts that wait stay so, since
-  // only a task of the query could wake them.
+  // only a task of the query or an external PollBatchSource wake could wake them.
   void QueuePublishLocked(QueryState& query) noexcept {
     if (query.publisher_ == SIZE_MAX || query.phase_ != QueryState::Phase::Active || query.pending_ ||
-        query.cpu_ready_ || query.io_ready_) return;
+        query.external_waiting_ || query.cpu_ready_ || query.io_ready_) return;
     if (query.IsCancelPending()) {
       CancelLocked(query);
       return;
@@ -403,8 +403,8 @@ struct RuntimeState : MemoryObserver {
   // full and none of its contexts has anything to do. If another query needs memory then, the stream gives back what it does not use,
   // and takes it back before its contexts run again. A finished batch goes to the reader without that.
   static bool Rests(const QueryState& query) noexcept {
-    return query.has_reader_ && query.phase_ == QueryState::Phase::Active && !query.pending_ && !query.cpu_ready_ && !query.io_ready_ &&
-           !query.reading_.load(std::memory_order_seq_cst);
+    return query.has_reader_ && query.phase_ == QueryState::Phase::Active && !query.pending_ && !query.external_waiting_ && !query.cpu_ready_ &&
+           !query.io_ready_ && !query.reading_.load(std::memory_order_seq_cst);
   }
   // For a query that waits: whether nobody will read the other result before it goes on. Its own reader cannot do both at the same time.
   static bool IsLeft(const QueryState& query, const QueryState& waiting, int64_t now) noexcept {
@@ -1136,9 +1136,10 @@ struct RuntimeState : MemoryObserver {
 
   void MemoryChanged() noexcept override { PumpTasks(); }
 
-  static bool IsDue(const QueryState& query) noexcept {
-    return query.phase_ == QueryState::Phase::Stopping && !query.hook_running_ &&
-           (query.pending_ == 0 || (query.hook_needed_ && !query.hook_called_));
+  static bool IsDue(const QueryState& query, bool on_worker = true) noexcept {
+    if (query.phase_ != QueryState::Phase::Stopping || query.hook_running_) return false;
+    if (query.hook_needed_ && !query.hook_called_) return on_worker || !query.hook_on_worker_only_;
+    return query.pending_ == 0;
   }
   bool CleanupDueLocked() const noexcept {
     return stopping_queries && std::ranges::any_of(queries, [](const auto& query) { return IsDue(*query); });
@@ -1175,13 +1176,13 @@ struct RuntimeState : MemoryObserver {
   }
 
   // Claims the next query whose cancel hook or cleanup is due.
-  std::shared_ptr<QueryState> NextCleanupLocked(bool& call_hook) noexcept {
+  std::shared_ptr<QueryState> NextCleanupLocked(bool& call_hook, bool on_worker) noexcept {
     // Whoever claims one passes on the rest. All CPU workers read this in each turn, so it changes only if it
     // has to.
     if (cleanup_due.load(std::memory_order_relaxed)) cleanup_due.store(false, std::memory_order_relaxed);
     std::shared_ptr<QueryState> next;
     if (stopping_queries) {
-      const auto found = std::ranges::find_if(queries, [](const auto& query) { return IsDue(*query); });
+      const auto found = std::ranges::find_if(queries, [&](const auto& query) { return IsDue(*query, on_worker); });
       if (found != queries.end()) next = *found;
     }
     if (next) {
@@ -1190,6 +1191,7 @@ struct RuntimeState : MemoryObserver {
       if (call_hook) {
         next->hook_called_ = true;
         next->hook_running_ = true;
+        next->hook_on_worker_only_ = false;
       } else {
         next->phase_ = QueryState::Phase::Finalizing;
         --stopping_queries;
@@ -1202,13 +1204,14 @@ struct RuntimeState : MemoryObserver {
 
   // Admits queries and starts tasks. With `clean`, it returns the next query whose hook or cleanup is due.
   std::shared_ptr<QueryState> PumpLocked(std::unique_lock<std::mutex>& lock, bool clean, bool& call_hook) noexcept {
-    auto cleanup = clean ? NextCleanupLocked(call_hook) : nullptr;
+    const bool on_worker = OnWorker();
+    auto cleanup = clean ? NextCleanupLocked(call_hook, on_worker) : nullptr;
     if (cleanup) return cleanup;
     AdmitLocked();
     for (;;) {
       if (kept_contexts && cpu_inflight <= cpu_away) FreeKeptContexts();
       // Admission or the preceding submission may have failed a query.
-      if (clean) cleanup = NextCleanupLocked(call_hook);
+      if (clean) cleanup = NextCleanupLocked(call_hook, on_worker);
       if (cleanup) return cleanup;
       bool launched = false;
       if (io_ready.first && io_inflight < io->capacity()) {
@@ -1221,7 +1224,7 @@ struct RuntimeState : MemoryObserver {
           catch (...) { FailLocked(query, std::current_exception()); }
         } else LaunchLocked(*query.registry_position_, index, false, lock);
         launched = true;
-        if (clean) cleanup = NextCleanupLocked(call_hook);
+        if (clean) cleanup = NextCleanupLocked(call_hook, on_worker);
         if (cleanup) return cleanup;
       }
       auto* ready = cpu_unassigned.first ? cpu_unassigned.first : cpu_assigned.first;
@@ -1346,6 +1349,10 @@ struct RuntimeState : MemoryObserver {
       if (cleanup && slots) ++*slots;
       // A hook or a destructor of the host can go on for long, and a hook can even wait for another query.
       if (cleanup) GoAwayLocked(lock, slots == &cpu_inflight, claimed, allow_waiting_handover);
+      else if (CleanupDueLocked()) {
+        HandOverLocked();
+        if (allow_waiting_handover && !handed_over) HandOverWaitingLocked(lock);
+      }
       assert(EachDueIsToldLocked());
       lock.unlock();
       QUIXOTE_TRACE(task_trace::Mark(task_trace::Kind::complete_unlocked);)
@@ -1600,6 +1607,73 @@ struct RuntimeState : MemoryObserver {
     return result;
   }
 
+  void SnapshotExecutions(std::optional<uint64_t> session_id,
+                          std::pmr::vector<ExecutionSnapshotRow>& out,
+                          bool include_tag) const {
+    out.clear();
+    if (IsForkedChild()) return;
+    const auto matches = [&](const std::shared_ptr<QueryState>& query) {
+      return query->visible_ && query->execution_id_ != 0 &&
+             query->phase_ != QueryState::Phase::Done &&
+             (!session_id || query->session_id_ == *session_id);
+    };
+    // Grow budgeted snapshot storage strictly outside scheduler and ledger locks.
+    std::size_t capacity = 16;
+    for (;;) {
+      out.reserve(capacity);
+      {
+        std::lock_guard lock(mutex);
+        std::lock_guard ledger_lock(ledger->mutex);
+        std::size_t needed = 0;
+        for (const auto& query : queries) {
+          if (matches(query)) ++needed;
+        }
+        if (needed > out.capacity()) {
+          capacity = std::max(needed, capacity * 2);
+          continue;
+        }
+        const auto now = std::chrono::steady_clock::now();
+        for (const auto& query : queries) {
+          if (!matches(query)) continue;
+          ExecutionSnapshotRow row;
+          row.execution_id = query->execution_id_;
+          row.session_id = query->session_id_;
+          switch (query->phase_) {
+            case QueryState::Phase::Admission: row.state = ExecutionState::Queued; break;
+            case QueryState::Phase::Active: row.state = ExecutionState::Admitted; break;
+            case QueryState::Phase::Stopping:
+            case QueryState::Phase::Finalizing: row.state = ExecutionState::Stopping; break;
+            case QueryState::Phase::Done: continue;
+          }
+          const auto reg = query->registered_at_;
+          row.elapsed_ns = now > reg
+              ? static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(now - reg).count())
+              : 0;
+          if (query->admission_ended_) {
+            const auto wait = query->admission_ended_at_ > reg
+                ? static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                      query->admission_ended_at_ - reg).count())
+                : 0;
+            row.admission_wait_ns = std::min(wait, row.elapsed_ns);
+          } else {
+            row.admission_wait_ns = row.elapsed_ns;
+          }
+          row.memory_limit = query->limit_;
+          if (query->budget_) {
+            const auto& budget_state = *query->budget_->state();
+            row.memory_limit = budget_state.limit.load(std::memory_order_acquire);
+            if (budget_state.active.load(std::memory_order_acquire)) {
+              row.reserved_bytes = budget_state.reservation.load(std::memory_order_acquire);
+            }
+          }
+          if (include_tag) row.tag = query->tag_;
+          out.push_back(std::move(row));
+        }
+      }
+      return;
+    }
+  }
+
   std::size_t stopping_queries = 0;
   // Streams that have begun, and how many there are. Changes under the mutex.
   ReadyQueue open_results;
@@ -1800,7 +1874,71 @@ void QueryState::WantMore() noexcept {
 }
 bool QueryState::IsLastTask() const noexcept {
   std::lock_guard lock(runtime_->mutex);
-  return phase_ == Phase::Active && pending_ == 1 && !cpu_ready_ && !io_ready_;
+  return phase_ == Phase::Active && pending_ == 1 && !external_waiting_ && !cpu_ready_ && !io_ready_;
+}
+
+bool QueryState::BeginExternalWait() noexcept {
+  if (IsForkedChild()) return false;
+  std::lock_guard lock(runtime_->mutex);
+  if (phase_ != Phase::Active) return false;
+  ++external_waiting_;
+  return true;
+}
+
+void QueryState::EndExternalWait() noexcept {
+  if (IsForkedChild()) return;
+  std::unique_lock lock(runtime_->mutex);
+  if (external_waiting_) --external_waiting_;
+  runtime_->QueuePublishLocked(*this);
+  runtime_->PumpTasksLocked(lock);
+}
+
+void QueryState::EndExternalWaitAndWake() noexcept {
+  if (IsForkedChild()) return;
+  {
+    std::unique_lock lock(runtime_->mutex);
+    if (external_waiting_) --external_waiting_;
+    wake_state_.fetch_add(2);
+    runtime_->WakeLocked(*this, SIZE_MAX, Whom::All);
+    runtime_->QueuePublishLocked(*this);
+    runtime_->PumpTasksLocked(lock);
+  }
+  if (after_wake) after_wake();
+}
+
+// RuntimeState::queries holds a shared_ptr<QueryState> until RunCleanup has cleared all
+// query teardown state (contexts, prepared pipeline, cancel hook, session) on an engine worker
+// thread, so even if a caller's temporary lock() outlives Phase::Done, no teardown runs here.
+void QueryState::FailFromExternalWait(std::exception_ptr error) noexcept {
+  if (IsForkedChild()) return;
+  {
+    std::unique_lock lock(runtime_->mutex);
+    if (external_waiting_) --external_waiting_;
+    if (error) {
+      runtime_->FailLocked(*this, std::move(error));
+      if (hook_needed_ && !hook_called_) hook_on_worker_only_ = true;
+    }
+    runtime_->PumpTasksLocked(lock);
+  }
+  error = nullptr;  // Destroy after releasing runtime_->mutex.
+}
+
+SourceWake PollLease::MakeWake(std::shared_ptr<PollLease> lease) noexcept {
+  return SourceWake(std::move(lease));
+}
+
+void RetirePollLease(const std::shared_ptr<PollLease>& lease) noexcept {
+  if (!lease) return;
+  uint8_t s = lease->state.load(std::memory_order_acquire);
+  while (s != PollLease::kDone && s != PollLease::kWoken && s != PollLease::kAbandoned) {
+    if (lease->state.compare_exchange_weak(s, PollLease::kDone, std::memory_order_acq_rel,
+                                           std::memory_order_acquire)) {
+      if (s == PollLease::kWaiting) {
+        if (auto q = lease->query.lock()) q->EndExternalWait();
+      }
+      return;
+    }
+  }
 }
 uint32_t QueryState::BegunIO(std::size_t index) const { return (*contexts_)[index].begun_io; }
 
@@ -2189,6 +2327,73 @@ void QueryState::ShareHostCall(std::size_t helpers, const std::function<void()>&
 }  // namespace quixote::detail
 
 namespace quixote {
+
+SourceWake::SourceWake(std::shared_ptr<detail::PollLease> lease) noexcept : lease_(std::move(lease)) {}
+SourceWake::SourceWake(SourceWake&& other) noexcept = default;
+SourceWake& SourceWake::operator=(SourceWake&& other) noexcept {
+  if (this == &other) return *this;
+  SourceWake old(std::move(lease_));
+  lease_ = std::move(other.lease_);
+  return *this;
+}
+SourceWake::operator bool() const noexcept {
+  return lease_ != nullptr && !lease_->woken.load(std::memory_order_acquire);
+}
+
+void SourceWake::Wake() noexcept {
+  const auto& lease = lease_;
+  if (!lease) return;
+  lease->woken.store(true, std::memory_order_release);
+  uint8_t s = lease->state.load(std::memory_order_acquire);
+  for (;;) {
+    if (s == detail::PollLease::kInPoll) {
+      if (lease->state.compare_exchange_weak(s, detail::PollLease::kWokenEarly,
+                                             std::memory_order_acq_rel, std::memory_order_acquire)) {
+        return;
+      }
+    } else if (s == detail::PollLease::kWaiting) {
+      if (lease->state.compare_exchange_weak(s, detail::PollLease::kWoken,
+                                             std::memory_order_acq_rel, std::memory_order_acquire)) {
+        if (auto q = lease->query.lock()) q->EndExternalWaitAndWake();
+        return;
+      }
+    } else {
+      return;
+    }
+  }
+}
+
+SourceWake::~SourceWake() {
+  auto lease = std::move(lease_);
+  if (!lease) return;
+  uint8_t s = lease->state.load(std::memory_order_acquire);
+  for (;;) {
+    if (s == detail::PollLease::kInPoll) {
+      if (lease->state.compare_exchange_weak(s, detail::PollLease::kAbandonedEarly,
+                                             std::memory_order_acq_rel, std::memory_order_acquire)) {
+        return;
+      }
+    } else if (s == detail::PollLease::kWaiting) {
+      if (lease->state.compare_exchange_weak(s, detail::PollLease::kAbandoned,
+                                             std::memory_order_acq_rel, std::memory_order_acquire)) {
+        if (auto q = lease->query.lock()) {
+          std::exception_ptr err;
+          try {
+            err = std::make_exception_ptr(
+                EngineError(ErrorCode::Invalid, "poll source dropped SourceWake without waking"));
+          } catch (...) {
+            err = std::current_exception();
+          }
+          q->FailFromExternalWait(std::move(err));
+        }
+        return;
+      }
+    } else {
+      return;
+    }
+  }
+}
+
 Runtime::Runtime(std::shared_ptr<detail::RuntimeState> state) : state_(std::move(state)) {}
 Runtime::~Runtime() {
   if (state_->MayWait()) Close();
@@ -2528,6 +2733,14 @@ DiagnosticsSnapshot RuntimeAccess::SnapshotDiagnostics(const SessionBinding& bin
     out.memory = rt.ledger->stats();
   }
   return out;
+}
+
+void RuntimeAccess::SnapshotExecutions(const SessionBinding& binding,
+                                       std::pmr::vector<ExecutionSnapshotRow>& out,
+                                       bool include_tag) {
+  const bool allow_runtime = binding.session->runtime_diagnostics.load(std::memory_order_acquire);
+  binding.runtime->state_->SnapshotExecutions(
+      allow_runtime ? std::nullopt : std::optional<uint64_t>{binding.session->id}, out, include_tag);
 }
 
 ActiveStatements& RuntimeAccess::Statements(const Session& session) { return session.runtime_->state_->statements; }

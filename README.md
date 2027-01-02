@@ -30,7 +30,7 @@ series that catches many mistakes before it reads a row.
   <img src="https://raw.githubusercontent.com/kenn-io/quixote/820147d480ba1bf6b8636fe02a610c02ea6fb0a4/.github/assets/sql-and-sancho.png" width="728" alt="SQL and Sancho queries side by side computing five-minute open, high, low, close, volume, and VWAP bars over the same trades table, with their identical four-row result underneath.">
 </p>
 
-> **Alpha software.** Quixote `0.10.0` can change its Python, C++, SQL, and
+> **Alpha software.** Quixote `0.10.1` can change its Python, C++, SQL, and
 > experimental Sancho APIs in every release.
 
 ## SQL over Parquet and Arrow
@@ -155,7 +155,7 @@ uvx quixote-engine "SELECT 42 AS answer"
 
 See [Command line](https://quixote.sh/command/) for what it can do.
 
-Wheels for `0.10.0` cover CPython 3.11 through 3.15 on Linux x86-64 and ARM
+Wheels for `0.10.1` cover CPython 3.11 through 3.15 on Linux x86-64 and ARM
 (`manylinux_2_28`), Apple Silicon (macOS 15+), and Windows x86-64. For Go, Java,
 R, Rust, and other languages, run `dbc install quixote` for the
 [ADBC 1.1 driver](https://quixote.sh/adbc/). See

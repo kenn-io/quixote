@@ -22,6 +22,7 @@ class Table;
 class Query;
 class Session;
 class BatchSource;
+class PollBatchSource;
 class AggregateFunction;
 class BindContext;
 class Catalog;
@@ -207,12 +208,19 @@ class QUIXOTE_EXPORT Session {
   std::vector<ExecutionInfo> Executions() const;
   uint64_t query_memory_limit() const noexcept;
   // EXPERIMENTAL: this can still change. Controls whether SQL diagnostic table functions on
-  // this session may read runtime-wide counters and settings (quixote_memory(), quixote_spill(),
-  // and runtime rows of quixote_settings()). Defaults to false; SQL cannot change this setting.
+  // this session may read runtime-wide diagnostics (quixote_memory(), quixote_spill(),
+  // runtime rows of quixote_settings(), and other sessions' executions in quixote_queries()).
+  // Defaults to false; SQL cannot change this setting.
   void SetRuntimeDiagnostics(bool allow);
   bool runtime_diagnostics() const noexcept;
   Query FromTable(Table table) const;
   Query FromSource(std::shared_ptr<BatchSource> source) const;
+  // EXPERIMENTAL: this overload can still change. A single-use, non-blocking, wake-driven
+  // source. Parks without holding a thread while waiting for external readiness, but keeps
+  // its memory reservation while parked: with default limits (a quarter of the runtime's
+  // memory per query), four or five waiting queries block every other query (even
+  // `SELECT 1`), so set ExecutionOptions::memory_limit low when many may wait at once.
+  Query FromSource(std::shared_ptr<PollBatchSource> source) const;
   // A table that can be read again and again. Each execution calls `open` at most
   // once, on a thread that may wait, and reads the new source it returns; planning never
   // calls it. Executions can call it at the same time. The query applies its own

@@ -364,6 +364,24 @@ struct DictTableFixture {
   }
 };
 
+// To find the least and the greatest text of each group, the entries of a dictionary are put in order. No row has the last two here, so nobody has seen
+// that they lead out of the texts.
+void ExtremesBesideDamagedEntries(const std::shared_ptr<Runtime>& runtime) {
+  for (const int32_t end : {23, 1 << 30, -(1 << 30), 3}) {
+    DictTableFixture fix;
+    fix.SetDictionary({"abcdefgh-2", "abcdefgh-10", "zz", "yy"});
+    CHECK(fix.dict_offsets[3] == 23);
+    fix.dict_offsets[3] = end;
+    std::vector<int64_t> ids(400);
+    std::vector<int32_t> codes(ids.size());
+    for (size_t r = 0; r < ids.size(); ++r) ids[r] = static_cast<int64_t>(r), codes[r] = static_cast<int32_t>(r / 5 % 2);
+    fix.AddChunk(std::move(ids), std::move(codes));
+    Session session(runtime, 256 << 20);
+    session.RegisterQuery("d", interop::ScanTable(session, fix.Table()));
+    CHECK(Number(session.Sql("SELECT count(*) AS n FROM (SELECT id % 5 AS g, min(k) AS a, max(k) AS b FROM d GROUP BY g) AS q WHERE a = 'abcdefgh-10' AND b = 'abcdefgh-2'").Collect()) == 5);
+  }
+}
+
 void DictionaryPredicatesAndHydration(const std::shared_ptr<Runtime>& runtime) {
   Session session(runtime, 256 << 20);
   // 1. Multi-block parallel dictionary bitset (>4096 entries) with row nulls, dict nulls, duplicates, and byte lengths.
@@ -1834,6 +1852,7 @@ int main() {
     RUN(ThePlannerSeesTheSameRows(runtime));
     RUN(TextsCountAsWork(runtime));
     RUN(AGroupingLooksAtItsKeys(runtime));
+    RUN(ExtremesBesideDamagedEntries(runtime));
     RUN(DictionaryPredicatesAndHydration(runtime));
     RUN(CharLengthsSkipOrdinaryAndGateCache(runtime));
     RUN(LazySharedDictionariesAtTwoMiB(runtime));

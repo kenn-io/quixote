@@ -259,7 +259,7 @@ ColumnReader::ColumnReader(std::shared_ptr<QueryBudget> budget, ZstdDecoder& dec
   if ((!type.integer_bits() && !type.is_floating() && type != Type::Date32 && !type.has_unit() &&
        type.id() != TypeId::Decimal128) ||
       !encoding.bytes || encoding.bytes > 16 ||
-      (!encoding.big_endian && encoding.bytes != 4 && encoding.bytes != 8))
+      (!encoding.big_endian && encoding.bytes != 4 && encoding.bytes != 8 && !(encoding.decimals && encoding.bytes == sizeof(Int128))))
     throw EngineError(ErrorCode::Type, "unsupported Parquet column type");
 }
 
@@ -785,7 +785,7 @@ void ColumnReader::FinishPage(Page page) {
       break;
     }
     case format::Encoding::DELTA_BINARY_PACKED:
-      if ((type_.is_floating() && !physical_.integers) || encoding_.big_endian || width > 8)
+      if ((type_.is_floating() && !physical_.integers) || encoding_.big_endian || physical_.stored_big_endian || width > 8)
         Invalid("Parquet delta encoding requires integer storage");
       delta_.Reset({data + levels_bytes, std::size_t(bytes - levels_bytes)}, static_cast<unsigned>(width * 8), page.num_values);
       if (v2 && delta_.remaining() != uint32_t(page.num_values - page.num_nulls))
@@ -856,6 +856,7 @@ void ColumnReader::AddLengths(std::span<const uint8_t> values, std::byte* to) co
 void ColumnReader::Convert(std::span<const std::byte> from, std::byte* to) const {
   if (ConvertNumbers(type_, physical_, from, to)) return;
   const auto start = "Parquet column \"" + std::string(name_) + "\" has ", file = "in file \"" + std::string(file_) + "\"";
+  if (physical_.decimals) throw EngineError(ErrorCode::Invalid, start + "a number with more digits than its type allows, " + file);
   if (physical_.integers)
     throw EngineError(ErrorCode::Invalid, start + "an integer " + file + " that " + type_.ToString() + ", its type in other files, does not hold exactly. Read this file apart to keep it");
   throw EngineError(ErrorCode::Invalid, start + (physical_.stored == kInt96Bytes ? "an INT96 timestamp" : "a time") + " outside of the range of its type " +
@@ -1418,7 +1419,7 @@ bool ColumnReader::MayPassDictionary() const {
   constexpr uint32_t batch = 4096;
   try {
     Column entries{dictionary_};
-    if (type_.id() == TypeId::Decimal128) entries.value_width = dictionary_encoding_.bytes;
+    if (type_.id() == TypeId::Decimal128) entries.value_width = dictionary_encoding_.bytes < sizeof(Int128) ? dictionary_encoding_.bytes : 0;
     if (type_.integer_bits() && type_.integer_bits() < 32) entries = PackNarrow(std::move(entries), dictionary_size_);
     BudgetResource resource(budget_);
     KernelScratch scratch(&resource);

@@ -61,8 +61,7 @@ in it do no harm.
   `BIGINT` is a `UBIGINT`. For another type, pass a literal, such as `qe.lit_float32(1.5)`.
 - `None` is a NULL of the type that the statement expects, and an `INTEGER` if it does not
   say, as in `SELECT ?`.
-- Values can stand where an expression can, in `read_parquet(?)`, and after `LIMIT`, `OFFSET`
-  and `FETCH FIRST`. There a value is a whole number from 0 on, and a NULL means no limit. Values
+- Values can stand where an expression can, also after `LIMIT`, and in `read_parquet(?)`. They
   cannot stand for the name of a table or a column. A script of several statements and a view
   cannot have any.
 
@@ -206,11 +205,11 @@ To give the columns of a table other names, write them after an alias:
 Use `SELECT * FROM quixote_functions()` to inspect the signatures of all built-in SQL
 functions and any host functions registered on the session.
 
-## Inspect settings, memory and spill
+## Inspect settings, memory, spill and queries
 
 Read-only diagnostic table functions take a fresh snapshot on each execution (not
-during planning), so prepared queries and views observe current counters.
-Runtime-wide counters and settings are off by default; so far only C++ can
+during planning), so prepared queries and views observe current counters and
+executions. Runtime-wide diagnostics are off by default; so far only C++ can
 enable them with `Session::SetRuntimeDiagnostics(true)`.
 
 - `quixote_settings()` returns `(name, value, scope, unit)` for the session's
@@ -224,6 +223,14 @@ enable them with `Session::SetRuntimeDiagnostics(true)`.
 - `quixote_spill()` returns one row with `spilled_bytes`, `peak_spilled_bytes`,
   `total_spilled_bytes`, and `max_spill_bytes` (requires
   `Session::SetRuntimeDiagnostics(true)`).
+- `quixote_queries()` returns one row per in-flight execution with
+  `(execution_id, session_id, state, elapsed_ms, admission_wait_ms, memory_limit, reserved_bytes, tag)`,
+  where `state` is `queued`, `admitted`, or `stopping` and no SQL text is included
+  (non-UTF-8 bytes in a C++ tag are replaced with U+FFFD).
+  By default, a session sees only its own in-flight executions (including the query
+  reading `quixote_queries()` itself); with `Session::SetRuntimeDiagnostics(true)`,
+  it sees all visible executions across the runtime. Entries in one snapshot are
+  read while walking active queries rather than at a single simultaneous instant.
 
 ## Scripts, views and tables
 
@@ -844,6 +851,9 @@ table as a value that means its whole row, as in `SELECT t FROM t`.
   `NULLS FIRST` after it apply to each.
 - `ORDER BY` puts nulls last for both `ASC` and `DESC` unless you write
   `NULLS FIRST`.
+- `LIMIT`, `OFFSET` and `FETCH FIRST` take a constant expression, such as `LIMIT 2 * 10` or
+  `LIMIT coalesce(?, 100)`. It gives a whole number from 0 on, and NULL means no limit. It cannot
+  read a column or have a subquery. DuckDB also takes `2.0` and `'2'`, and rounds.
 - `QUALIFY` takes a boolean or a number, which is true unless it is zero, as
   `WHERE` does. It rejects ambiguous `SELECT` aliases, where DuckDB picks the last
   of them.

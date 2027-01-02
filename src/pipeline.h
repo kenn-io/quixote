@@ -37,6 +37,7 @@ struct Input {
   explicit Input(Schema value, std::optional<double> rows = {}) : schema(std::move(value)), expected_rows(rows) {}
   explicit Input(Table value) : schema(value.schema()), table(std::move(value)) {}
   explicit Input(std::shared_ptr<BatchSource> value) : schema(value->schema()), source(std::move(value)) {}
+  explicit Input(std::shared_ptr<PollBatchSource> value) : schema(value->schema()), poll_source(std::move(value)) {}
   explicit Input(std::shared_ptr<ScanPlan> value) : schema(value->schema()), scan(std::move(value)) {}
   Input(Schema value, std::shared_ptr<const OpenSource> factory)
       : schema(std::move(value)), open(std::move(factory)) {}
@@ -53,11 +54,21 @@ struct Input {
   std::shared_ptr<SharedResult> shared;
   TreePtr<const JoinPlan> join;
   static bool Claim(BatchSource& value) { return !value.used_.exchange(true); }
-  bool ClaimSource() { return Claim(*source); }
+  static bool Claim(PollBatchSource& value) { return !value.used_.exchange(true); }
+  bool HasSource() const noexcept { return source || poll_source; }
+  const void* SourceKey() const noexcept {
+    return source ? static_cast<const void*>(source.get()) : static_cast<const void*>(poll_source.get());
+  }
+  bool ClaimSource() { return source ? Claim(*source) : Claim(*poll_source); }
+  void CancelSource() noexcept {
+    if (source) source->RequestCancel();
+    else if (poll_source) poll_source->RequestCancel();
+  }
   Schema schema;
   std::optional<double> expected_rows;
   std::optional<Table> table;
   std::shared_ptr<BatchSource> source;
+  std::shared_ptr<PollBatchSource> poll_source;
   // A host's table. PruneColumns gives each execution a `source` in its place.
   std::shared_ptr<const OpenSource> open;
   std::optional<uint64_t> estimated_rows;  // what the host says about that table
@@ -84,6 +95,7 @@ class TakesRows {
 };
 // If a test sets this, so many batches go to the channel although the next step could take them, as if it was not ready yet.
 inline std::atomic<int> batches_for_channel{0};
+struct JoinTextKeys;
 struct OutputState {
   std::weak_ptr<TakesRows> taker;  // The next step, if it can be one of these. Set during planning, see LetTake.
   size_t taken_by = 0;             // How many steps before this output can take rows from each other.
@@ -99,6 +111,7 @@ struct OutputState {
   // Set during planning. The query has no other stage, and the result goes to the caller.
   bool only_stage = false;
   std::shared_ptr<const SourceTexts> texts;  // of the query, which can be gone while it runs
+  std::shared_ptr<JoinTextKeys> text_keys;   // of the join that reads this on its left side, and of those above
   QueryProfiler* profiler = nullptr;
   ProfileSlot* op = nullptr;
   ProfileSlot* op_above = nullptr;  // The step after this one, if that is known before `op`.
@@ -286,7 +299,7 @@ struct OutputState {
   std::atomic<bool> finished{false}, failed{false};
   std::atomic<bool> source_claimed{false};
   std::atomic<bool> sink_wake{false};
-  std::atomic<bool> stopped{false}, limit_reached{false};
+  std::atomic<bool> stopped{false}, limit_reached{false}, input_stopped{false};
   // Set during planning if not every context comes to the stage before this one: how many have joined it so far. It is done
   // when all of these are.
   std::shared_ptr<const std::atomic<size_t>> joined;
