@@ -1418,9 +1418,10 @@ class IntegerIndex {
     const auto& type = batch.schema().fields[column].type;
     const auto find = [&](const int64_t* keys) { return LookupJoinSlots(slots_, range_.low, std::span(keys, count), s.groups.data()); };
     // Most columns can be read where they are.
-    const auto* values = col.values.data() + (col.offset + start) * 8;
+    const auto width = SignedLanes(col, type);
+    const auto* values = col.values.data() + (col.offset + start) * width;
     bool any;
-    if (SignedLanes(col, type) == 8 && reinterpret_cast<uintptr_t>(values) % alignof(int64_t) == 0) {
+    if (width == 8 && reinterpret_cast<uintptr_t>(values) % alignof(int64_t) == 0) {
       any = find(reinterpret_cast<const int64_t*>(values));
     } else {
       swiss_util::TempVectorHolder<IntegerLanes> storage(&s.workspace, 1);
