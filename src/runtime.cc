@@ -707,6 +707,15 @@ struct RuntimeState : MemoryObserver {
     return Plus(Plus(promised.held, waits_most), small) <= all && FindMemoryLocked(query, bytes, Plus(promised.held, promised.reserved), false, look);
   }
 
+  // Who gets memory, the oldest first, and each that fits.
+  //
+  // Some have only a small part of theirs and try whether that is enough, see SmallStart. The rule for them: at any time, exactly those
+  // queries have all of their memory that would have it if there were no small parts, apart from the step that it takes to stop. Two
+  // things make it hold:
+  //  1. Whoever would fit if the small parts were not there makes them stop: StopSmallLocked().
+  //  2. Until they have stopped, nobody behind that one gets any memory. So this ends there, and comes back when they have.
+  // Who may begin with a small part, FindSmallPartLocked(), only decides how long somebody waits to try. Check each change here against
+  // this rule. SmallPartsDelayNobody() in small_start_test.cc does it with random histories.
   void AdmitLocked() noexcept {
     OpenLook look;
     // What streams want back. As soon as small parts stop for somebody, this ends. It comes back when they have done that.

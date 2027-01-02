@@ -797,12 +797,17 @@ result.
 - It gets the whole reservation at the moment when it would have got it without this, also if the small pipeline
   still runs then. That one has few threads, and for a stream it collects all rows before the first. So nothing
   begins later than without a small start, and only work is lost that would not have been done yet.
-- A small part is never the only thing in anybody's way. If it is, those that try stop and wait at their place, the youngest first, and
-  the memory is kept for the one they stop for. This holds for a request of any age, for one that tries itself, and for a stream that
-  wants back what it has lent. So after every change exactly those requests hold their whole reservation that would hold it without
-  small parts. `SmallPartsDelayNobody` in `tests/native/small_start_test.cc` compares this after each step of random histories.
+- **The rule: at any time, exactly those requests hold their whole reservation that would hold it without small parts,** apart
+  from the one step that it takes to stop. Two things make it hold. First, whoever would fit if the small parts were not there makes them stop, the youngest first: a request of any age,
+  one that tries itself, and a stream that wants back what it has lent. A stream that can only get a part of that makes all of them
+  stop. Second, until they have stopped, nobody behind that one gets any memory. Who may begin with a small part is a question
+  of its own, below. Its answer can make a request wait until it may try, but it never takes memory from anybody.
+  Check each change here against this rule. `SmallPartsDelayNobody` in `tests/native/small_start_test.cc` does: it plays random
+  histories in two runtimes, one without small parts, and compares after each step who has how much.
+- Rows that are there are the caller's: they count in H from then on, in a table and in a stream, also before the caller comes for them.
+  So the request can end, and does not wait for its caller.
 - One that tries still wants its whole reservation, so no budget grows meanwhile.
-- All small parts together are at most R/16. And a request begins with one only if the largest older request still fits
+- All small parts together are at most R/16. And a request begins with one only if the largest limit of an older request still fits
   beside them once all others have ended. So small starts never keep a large request waiting. The rows of a small stream can stay for
   ever. So one begins only if, beside what all streams can keep, there is room for the older request or stream that wants the most.
   That includes requests that still try with a small part.
