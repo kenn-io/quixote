@@ -2520,7 +2520,7 @@ uint64_t GroupState::RadixKeyHash(size_t id, size_t first_keys) const {
   } else
   {
     key = Key(id);
-    valid = Valid(id);
+    if (!compact_sums_) valid = Valid(id);
   }
   uint64_t h = 0;
   for (size_t c = 0; c < std::min<size_t>(key_count_, first_keys); ++c) {
