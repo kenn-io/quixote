@@ -3236,6 +3236,18 @@ void ExpressionsThatRepeatTheirPartsAreRefused() {
   catch (const EngineError& e) { refused = e.code() == ErrorCode::ResourceLimit; }
   CHECK(refused);
 
+  // A BETWEEN of lists has its first part once, and compares it twice.
+  const auto nested = [&](int times) {
+    Expr e = ListPack({n.Greater(Lit(int64_t{3}))});
+    for (int i = 0; i < times; ++i) e = ListPack({quixote::detail::ExprAccess::Between(e, ListPack({Lit(false)}), ListPack({Lit(true)}))});
+    return rows.Select({e.ListLength().Alias("n")});
+  };
+  CHECK(nested(3).Collect().num_rows() == 2);
+  refused = false;
+  try { (void)nested(40); }
+  catch (const EngineError& e) { refused = e.code() == ErrorCode::ResourceLimit; }
+  CHECK(refused);
+
   // An expression that is only long stays allowed, also if it uses some of its parts several times, and a short one that uses a part often.
   CHECK(Values(rows.Select({Greatest(std::vector(150, n.Add(n))).Alias("most")}).Collect(), 0) == (std::vector<Cell>{6, 8}));
   std::vector<Expr> different, shared;

@@ -39,7 +39,8 @@ def test_an_expression_that_doubles_itself_is_refused_before_it_is_planned(sessi
     for _ in range(LEVELS):
         total = total + total
     table = session.sql("SELECT * FROM t")
-    for query in (lambda: table.select(total.alias("total")), lambda: table.filter(total < 5), lambda: table.group_by("x").agg(total.sum().alias("total")),
+    for query in (lambda: table.select(total.alias("total")), lambda: table.filter(total < 5), lambda: table.with_columns(total=total),
+                  lambda: table.group_by("x").agg(total.sum().alias("total")),
                   lambda: table.join(table, on="k", filter=total < qe.col("x")),
                   lambda: table.window(total.sum().alias("total"), order_by="k")):
         with pytest.raises(qe.ResourceLimitError, match="Compute the inner part as a column in a select of its own"):

@@ -1310,6 +1310,11 @@ std::pair<Int128, Int128> IntegerBounds(const BoundExpr& e, int depth = 0, const
 // once per use, saturating. A BETWEEN of nested types binds its probe once but puts it in several
 // comparisons, so this can be far above the physical node count; see the Op::Between case in Bind.
 uint64_t SaturatingNodes(const BoundExpr& e);
+[[noreturn]] void ThrowRepeats() {
+  throw EngineError(ErrorCode::ResourceLimit,
+                    "an expression repeats its parts too often. It uses the same part several times, and that part does so again. Compute the "
+                    "inner part as a column in a select of its own, and use that column instead");
+}
 // Whether 2^46 rows, more than any query reads, cannot take a sum of this operand out of 64 bits.
 bool SumAlwaysFits(const BoundExpr& e) {
   return e.type.integer_bits() && LargestInteger(e) <= Int128{1} << 16;
@@ -1800,6 +1805,7 @@ Binding BindNode(const ExprNode& node, const BoundPlan& input, bool reduction, c
       const auto make = [&](Op op, auto a, auto b) { return std::make_shared<const BoundExpr>(BoundExpr{op, Type::Boolean, nullable, 0, 0, a, b}); };
       const auto within = [&](const Binding& from, const Binding& to) {
         NestedCommonType(from.field.type, left.field.type);
+        NestedCommonType(to.field.type, left.field.type);
         return make(Op::And, make(Op::LessEqual, from.expr, left.expr), make(Op::LessEqual, left.expr, to.expr));
       };
       // The second is for SYMMETRIC. The probe is bound once and shared into two comparisons (four for
@@ -1807,7 +1813,9 @@ Binding BindNode(const ExprNode& node, const BoundPlan& input, bool reduction, c
       // Charge that size, so a probe that is itself a large such tree (nested types wrapped in a list,
       // say, nested in turn) is capped here rather than exploding in a downstream walk.
       auto between = node.value ? make(Op::Or, within(low, high), within(high, low)) : within(low, high);
-      ChargePlanWork(SaturatingNodes(*between));
+      const auto nodes = SaturatingNodes(*between);
+      ChargePlanWork(nodes);
+      if (!current_plan_work && nodes > max_plan_work) ThrowRepeats();  // CheckRepeats sees one probe.
       return {std::move(between), inside};
     }
     PromoteLengths({{&left, 1}, {&low, 1}, {&high, 1}});
@@ -3101,10 +3109,7 @@ void CheckRepeats(std::span<const Expr> expressions) {
   uint64_t nodes = 0;
   for (const auto& e : expressions) nodes = std::min(nodes + count(count, ExprAccess::Get(e)), kMost);
   // An expression that is only long has as many parts of its own.
-  if (nodes > most && nodes / kPlanWorkPerExpression > parts.size())
-    throw EngineError(ErrorCode::ResourceLimit,
-                      "an expression repeats its parts too often. It uses the same part several times, and that part does so again. Compute the "
-                      "inner part as a column in a select of its own, and use that column instead");
+  if (nodes > most && nodes / kPlanWorkPerExpression > parts.size()) ThrowRepeats();
 }
 
 namespace {
@@ -3201,7 +3206,6 @@ static bool CallsHost(const Expr& expr) {
 
 namespace {
 bool ContainsDistinct(const ExprNode& node);
-bool ContainsReduction(const ExprNode& node);
 BoundPlan BindDistinctAggregates(const BoundPlan& source, const std::vector<Expr>& keys, const std::vector<Expr>& expressions);
 }  // namespace
 
@@ -3216,10 +3220,20 @@ static std::shared_ptr<const BoundExpr> CountsAllRows(std::shared_ptr<const Boun
 
 void ThrowUnknown(std::string message, std::span<const Field> fields, const std::string& name) {
   message += name;
+  const auto find = [&](std::string_view text) { return std::ranges::find(fields, text, &Field::name); };
+  if (name == "*") message += ". To keep all columns and add some, use with_columns() in Python";
+  if (name.starts_with('-') && find(std::string_view(name).substr(1)) != fields.end())
+    message += ". To begin with the largest value, pass descending=True in Python";
+  if (const auto dot = name.find('.'); dot != std::string::npos) {
+    const auto outer = name.substr(0, dot), inner = name.substr(dot + 1);
+    const auto field = find(outer);
+    if (field != fields.end() && field->type.id() == TypeId::kStruct && std::ranges::find(field->type.fields(), inner, &Field::name) != field->type.fields().end())
+      message += ". A field of a struct is, in Python, col(\"" + outer + "\").struct_field(\"" + inner + "\")";
+  }
   constexpr std::string_view kSuffix = "_right";
   if (name.ends_with(kSuffix)) {
     const auto key = name.substr(0, name.size() - kSuffix.size());
-    if (std::ranges::find(fields, key, &Field::name) != fields.end())
+    if (find(key) != fields.end())
       message += ". A key that both sides of a join share is one column: write " + key + ". To keep both, give the keys of each side, in Python with left_on and right_on";
   }
   throw EngineError(ErrorCode::Invalid, std::move(message));
@@ -3442,6 +3456,7 @@ bool ContainsDistinct(const ExprNode& node) {
          (node.right && ContainsDistinct(*node.right)) || (node.otherwise && ContainsDistinct(*node.otherwise)) ||
          std::ranges::any_of(node.fields, [](const auto& field) { return ContainsDistinct(*field.second); });
 }
+}  // namespace
 
 bool ContainsReduction(const ExprNode& node) {
   CheckStack();
@@ -3451,6 +3466,7 @@ bool ContainsReduction(const ExprNode& node) {
          std::ranges::any_of(node.fields, [](const auto& field) { return ContainsReduction(*field.second); });
 }
 
+namespace {
 void CheckReductions(const std::vector<Expr>& aggregates) {
   if (!std::ranges::all_of(aggregates, [](const Expr& e) { return ContainsReduction(ExprAccess::Get(e)); }))
     throw EngineError(ErrorCode::Invalid, "grouped values must be reductions");

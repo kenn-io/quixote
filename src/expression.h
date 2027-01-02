@@ -662,6 +662,8 @@ inline void CheckRepeats(const Expr& expression) { CheckRepeats(std::span(&expre
 BoundPlan BindInput(const Schema& schema);
 // Says that `fields` has no `name`. For the second copy of a key, which a join by a shared key does not give, it says what to write.
 [[noreturn]] void ThrowUnknown(std::string message, std::span<const Field> fields, const std::string& name);
+// Whether an expression has an aggregate, such as a sum, in it.
+bool ContainsReduction(const ExprNode& node);
 BoundPlan BindFilter(const BoundPlan& input, std::span<const Expr> predicates);
 inline BoundPlan BindFilter(const BoundPlan& input, const Expr& predicate) { return BindFilter(input, std::span(&predicate, 1)); }
 BoundPlan BindSelect(const BoundPlan& input, const std::vector<Expr>& expressions);
