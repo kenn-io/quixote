@@ -616,7 +616,7 @@ struct RuntimeState : MemoryObserver {
       return true;
     });
     if (others_stop) return {};
-    // If nobody will free any, it goes on with what there is. That can be enough. Small parts are not among what is in the way then.
+    // If nobody will free any, it goes on with what there is, and that can be enough. But first those that try give back what they have.
     if (first && OnlyReadersFreeLocked(*first, look)) {
       if (small_starts) {
         for (const auto& other : queries) if (other->begun_small_) HasToStopLocked(*other);
