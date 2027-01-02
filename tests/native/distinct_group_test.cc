@@ -13,6 +13,7 @@
 #include <cmath>
 #include <functional>
 #include <memory_resource>
+#include <random>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -263,6 +264,19 @@ void ShortTextsCountOnce() {
         }
 }
 
+// A query over a few short texts takes that way, whatever plans it: without it, each row needs the hash of its text.
+void AQueryLeavesOutShortTexts() {
+  const Session session(MakeTestRuntime({2, 1, uint64_t{1} << 30}), uint64_t{1} << 28);
+  const auto table = session.Sql("SELECT 'place ' || i * 7919 % 1000 AS v, i % 3 AS k FROM range(200000) t(i)").Collect();
+  for (const std::string sql : {"SELECT count(DISTINCT v) AS n FROM t", "SELECT count(DISTINCT v) AS n, count(*) AS m, max(k) AS k FROM t", "SELECT count(DISTINCT v) AS n FROM t WHERE k < 2"}) {
+    Session with(MakeTestRuntime({2, 1, uint64_t{1} << 30}), uint64_t{1} << 28);
+    with.RegisterTable("t", table);
+    DistinctState::RowsLeftOut() = 0;
+    CHECK(with.Sql(sql).Collect().num_rows() == 1);
+    CHECK(DistinctState::RowsLeftOut() > 100'000);
+  }
+}
+
 // A context goes on with a set of its own as long as most texts come again there and the set does not get too large. Else the texts go to
 // partitions, and so do the sets of many contexts in the end, where they take longer than the rows.
 void TextsThatComeAgainStay() {
@@ -289,17 +303,19 @@ void TextsThatComeAgainStay() {
     DistinctState state(&resource, budget, *plan, operands, c.contexts, c.input_rows);
     KernelScratch scratch(&resource);
     std::set<size_t> different;
+    std::mt19937_64 random(7);
     constexpr size_t batch = 10'000;
     for (size_t begin = 0; begin < c.rows; begin += batch)
       for (size_t context = 0; context < c.contexts; ++context) {
-        const auto value = [&](size_t row) { return c.in_turn ? row % c.different : (row * 2'654'435'761 + context * 48'271) % 4'294'967'291 * 69'621 % 2'147'483'647 % c.different; };
+        std::vector<size_t> values;
+        for (size_t i = begin; i < begin + batch; ++i) values.push_back((c.in_turn ? i : random()) % c.different);
         const auto texts = MakeStrings(budget, batch, 4, [&](size_t i) -> StringValue {
           thread_local std::string text;
-          text = std::to_string(value(begin + i));
+          text = std::to_string(values[i]);
           text.insert(0, c.length - text.size(), '0');
           return text;
         });
-        for (size_t i = 0; i < batch; ++i) different.insert(value(begin + i));
+        different.insert(values.begin(), values.end());
         state.CountInput(context, batch);
         state.IngestBatch(context, scratch, {&texts, 1}, 0, batch, {});
       }
@@ -313,10 +329,11 @@ void TextsThatComeAgainStay() {
   check({.different = 20'000, .rows = 100'000, .partitions = false, .in_turn = true});
   check({.different = 20'000, .rows = 50'000, .partitions = false, .contexts = 4, .divided = true});
   check({.different = 2'000, .rows = 50'000, .partitions = false, .contexts = 4});  // One context puts these together in no time.
-  // If no text has come again, a context waits a little longer, but only if many rows are still to come.
-  check({.different = 1'000'000, .rows = 20'000, .partitions = false, .in_turn = true});
-  check({.different = 1'000'000, .rows = 40'000, .partitions = true, .in_turn = true});
-  check({.different = 1'000'000, .rows = 10'000, .partitions = true, .input_rows = 400'000, .in_turn = true});
+  // If no text has come again, a context waits longer, for an eighth of its rows at most. In any other order some would have come again by then.
+  check({.different = 1'000'000, .rows = 20'000, .partitions = false, .input_rows = 400'000, .in_turn = true});
+  check({.different = 1'000'000, .rows = 40'000, .partitions = true, .input_rows = 400'000, .in_turn = true});
+  check({.different = 1'000'000, .rows = 10'000, .partitions = true, .input_rows = 100'000, .in_turn = true});
+  check({.different = 1'000'000, .rows = 20'000, .partitions = true});
   // Each context gets too few rows for its texts to come again often, or the texts take too much.
   check({.different = 20'000, .rows = 20'000, .partitions = true, .input_rows = 100'000});
   check({.different = 20'000, .rows = 40'000, .partitions = true, .length = 1'000});
@@ -539,6 +556,7 @@ int main() {
   PartitionsFitTheCache();
   TextsThatComeAgainStay();
   ShortTextsCountOnce();
+  AQueryLeavesOutShortTexts();
   LocalFlushChecksRowTextLimit();
   PartitionLeftHalfFilledIsNotUsedAgain();
   for (auto type : {Type::Binary(), Type::LargeBinary()}) {

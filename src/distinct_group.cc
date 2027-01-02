@@ -729,6 +729,17 @@ std::atomic<size_t>& DistinctState::SmallSetRows() {
   return rows;
 }
 
+std::atomic<uint64_t>& DistinctState::RowsLeftOut() {
+  static std::atomic<uint64_t> rows{0};
+  return rows;
+}
+
+DistinctState::~DistinctState() {
+  uint64_t rows = 0;
+  for (const auto& w : workers_) for (const auto& own : w.ops) rows += own.left_out;
+  if (rows) RowsLeftOut().fetch_add(rows, std::memory_order_relaxed);
+}
+
 std::atomic<uint64_t>& DistinctState::OwnTextBytes() {
   static std::atomic<uint64_t> bytes{16 << 20};
   return bytes;
@@ -1141,6 +1152,7 @@ Selection DistinctState::WithoutKnownTexts(WorkerState& w, WorkerOperandState& o
   };
   const auto left = column.offset_width == 8 ? list.template operator()<int64_t>() : list.template operator()<int32_t>();
   const auto found = present - left;
+  own.left_out += found;
   // Some hundred texts already push each other out of the small table. Each row that is not found there costs as much as ten others.
   const bool collide = known.places() == ShortTexts::kPlaces && ++own.looks > 16 && 2 * found >= present && 16 * left > present;
   if ((collide || (2 * found < present && known.WantsMore(present, found))) && fits(ShortTexts::kMostPlaces)) known.Make(ShortTexts::kMostPlaces);
@@ -1333,9 +1345,10 @@ size_t DistinctState::NextLook(const DistinctTable& set, double rows, double exp
   const double text_bytes = double(set.strings().bytes()) / size + 32, each = expected_rows / double(contexts_);
   const double most = double(std::min(OwnTextBytes().load(std::memory_order_relaxed), budget_->state()->limit.load(std::memory_order_relaxed) / contexts_ / 8));
   if (different * text_bytes <= most && each >= 4 * different) return 2 * set.size();
-  // Values that come in turn show no repeat before all of them have come. To wait a little longer for that costs a small part of many rows.
-  const size_t later = 4 * partition_threshold_;
-  return set.size() < later && double(later) * text_bytes <= most && each >= 8 * double(later) ? later : 0;
+  // Values that come in turn show no repeat before all of them have come. To wait for that costs little if all turn out to be different, as long
+  // as it is only an eighth of the rows. Values in any other order would have shown some by now.
+  const double later = std::min(each / 8, most / text_bytes);
+  return rows - size < rows / 512 && size < later ? static_cast<size_t>(std::min(2 * size, later)) : 0;
 }
 
 void DistinctState::DivideTexts() {
