@@ -379,11 +379,21 @@ detail::FileScanOptions OptionsOf(const TableRefAst& ref) {
   for (size_t i = PathArguments(ref).size(), first = i; i < ref.func_args.size(); ++i) {
     const auto& [name, pos] = ref.arg_names[i];
     const auto option = detail::FoldAscii(name);
-    if (option != "binary_as_string" && option != "union_by_name")
-      Fail(pos, "read_parquet has no option '" + name + "', only: binary_as_string, union_by_name");
+    if (option != "binary_as_string" && option != "filename" && option != "union_by_name")
+      Fail(pos, "read_parquet has no option '" + name + "', only: binary_as_string, filename, union_by_name");
     for (size_t before = first; before < i; ++before)
       if (detail::FoldAscii(ref.arg_names[before].text) == option) Fail(pos, "read_parquet gets '" + option + "' twice");
     const auto& value = ref.func_args[i];
+    if (option == "filename") {
+      if (value.kind == ExprKind::Boolean) {
+        if (value.flag) options.filename_column = option;
+      } else if (value.kind == ExprKind::String && !value.text.empty()) {
+        options.filename_column = value.text;
+      } else {
+        Fail(value.pos, "filename is TRUE, FALSE or the name of the column in quotes");
+      }
+      continue;
+    }
     if (value.kind != ExprKind::Boolean) Fail(value.pos, option + " is TRUE or FALSE");
     (option == "union_by_name" ? options.union_by_name : options.binary_as_string) = value.flag;
   }
@@ -2239,10 +2249,12 @@ Relation PlanSingleTableRef(PlannerState& st, const TableRefAst& ref) {
       if (ref.planned) return *ref.planned;
       return ResolveNamedTable(st, ref);
     }
-    case TableRefKind::Subquery: {
+    case TableRefKind::Subquery:
+    case TableRefKind::Summary: {
       Relation sub = [&] {
         const WithoutTablesBeside scopes(st);
-        return PlanQuery(st, *ref.subquery);
+        auto rows = ref.subquery ? PlanQuery(st, *ref.subquery) : PlanFromClause(st, ref.left.get());
+        return ref.kind == TableRefKind::Summary ? PlanSummary(st, std::move(rows), ref.pos) : rows;
       }();
       std::vector<ColumnRef> cols;
       const auto* aliases = ref.column_aliases.empty() ? nullptr : &ref.column_aliases;
@@ -4148,8 +4160,7 @@ Relation PlanSelectOnce(PlannerState& st, const SelectAst& sel, const std::vecto
       if (star_column || (ast.kind == ExprKind::Column && ast.physical.empty())) {
         if (ast.qualifier.empty() && !ast.flag) {
           const auto folded = detail::FoldAscii(ast.text);
-          if ((folded == "current_date" || folded == "current_timestamp") &&
-              !ResolveColumn(pre_cols, "", ast.text, ast.pos, true)) {
+          if ((folded == "current_date" || folded == "current_timestamp" || folded == "localtimestamp") && !ScopeHas(pre_cols, ast)) {
             return;
           }
         }
@@ -6332,6 +6343,8 @@ void CollectUnboundTableConstraints(PlannerState& st, const TableRefAst& ref) {
       break;
     }
     case TableRefKind::Subquery:
+    case TableRefKind::Summary:
+      if (ref.left) CollectUnboundTableConstraints(st, *ref.left);
       if (ref.subquery) CollectUnboundQueryConstraints(st, *ref.subquery);
       break;
     case TableRefKind::Join:

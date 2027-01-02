@@ -1078,6 +1078,8 @@ Relation PlanUnnestJoin(PlannerState& st, const TableRefAst& join, const TableRe
                         std::vector<ExprAst>& above);
 // A table that is planned already, and `ref` with its first table replaced by another one.
 std::shared_ptr<TableRefAst> PlannedTable(Relation rel, Position pos);
+// The result of SUMMARIZE over these rows.
+Relation PlanSummary(PlannerState& st, Relation rows, Position pos);
 std::shared_ptr<TableRefAst> WithFirstTable(const TableRefAst& ref, std::shared_ptr<TableRefAst> table);
 
 // range and generate_series in FROM, or nullopt for another table function (series.cc).

@@ -47,7 +47,7 @@ class Totals final : public PartitionTotals {
     auto& context = contexts_[index];
     switch (phase_.load(std::memory_order_acquire)) {
       case Phase::Group: return Group(query, context);
-      case Phase::Give: return Give(query);
+      case Phase::Give: return Give(query, context);
       case Phase::Sort: break;
     }
     return LeaveToSort(query, context);
@@ -74,9 +74,18 @@ class Totals final : public PartitionTotals {
   struct Context {
     std::optional<BudgetResource> resource;
     std::unique_ptr<Grouping> grouping;
-    std::vector<Kept> kept;
+    std::optional<Kept> latest;  // The batch that it has taken, until that is among the others.
+    std::optional<std::pmr::vector<Kept>> kept;
     // Set by Finish(): for each of its groups, which one that is among those of all contexts. Empty if the numbers are the same.
     std::optional<std::pmr::vector<uint32_t>> numbers;
+    // The batch that it gives out, and the first row that is in no piece yet.
+    std::optional<size_t> turn;
+    uint64_t begin = 0;
+  };
+  // The next rows of a batch of the output, and whether these are its last ones.
+  struct Piece {
+    std::optional<Batch> batch;
+    bool last = false;
   };
   // A batch of the output, and the context that has kept it.
   struct Next { Kept* kept; const Context* context; };
@@ -104,8 +113,7 @@ class Totals final : public PartitionTotals {
     if (wake) query.Wake();
     if (!batch) return false;
     if (sort_->op) sort_->op->Input(batch->num_rows());
-    context.kept.push_back({std::move(*batch), place, std::pmr::vector<uint32_t>(&*context.resource)});
-    if (const auto* tell = TotalsLimits().on_batch.load(std::memory_order_relaxed)) [[unlikely]] (*tell)();
+    context.latest.emplace(std::move(*batch), place, std::pmr::vector<uint32_t>(&*context.resource));
     return true;
   }
   // The context has dealt with the batch that it took, and has given away so many of those that it kept. Who takes the next
@@ -124,15 +132,16 @@ class Totals final : public PartitionTotals {
       return InvokeResult::Ready;
     }
     // Whatever happens to the grouping, the context has the batch.
-    const bool empty = !context.kept.back().batch->num_rows();
-    if (empty) context.kept.pop_back();
-    else if (!Add(query, context, context.kept.back())) StopGrouping(query);
+    const bool empty = !context.latest->batch->num_rows();
+    if (empty) context.latest.reset();
+    else if (!Add(query, context)) StopGrouping(query);
     Done(empty);
     return InvokeResult::Ready;
   }
 
   // False if the sort had better take over.
-  bool Add(QueryState& query, Context& context, Kept& kept) {
+  bool Add(QueryState& query, Context& context) {
+    auto& kept = *context.latest;
     try {
       if (!context.grouping) {
         context.grouping = std::make_unique<Grouping>(query.budget(), groups_);
@@ -153,6 +162,10 @@ class Totals final : public PartitionTotals {
         own.rows += count;
         if (TooMany(own, count)) return false;
       }
+      // Not before it has the batch: while nobody is at work, another context can look at this list to put everything together.
+      if (!context.kept) context.kept.emplace(&*context.resource);
+      context.kept->push_back(std::move(kept));
+      context.latest.reset();
     } catch (const EngineError&) {
       // Without memory the sort goes on. Whatever else can fail, such as a sum that is too large, fails in the window too, and its
       // errors know their place in the SQL text.
@@ -160,13 +173,6 @@ class Totals final : public PartitionTotals {
       return false;
     }
     return !IsMemoryShort(query);
-  }
-
-  static Column WrittenOut(QueryState& query, const Field& field, const Column& column, uint64_t rows) {
-    BudgetResource resource(query.budget());
-    std::pmr::vector<uint32_t> all(rows, &resource);
-    std::iota(all.begin(), all.end(), 0U);
-    return GatherColumn(query.budget(), field, column, all, false);
   }
 
   // Two things grow with the partitions and not for a sort. At the end one thread puts the groups of all contexts together,
@@ -214,6 +220,7 @@ class Totals final : public PartitionTotals {
     });
   }
 
+  // Each context has to hand over its own rows then, also one that rests because a join below has nothing for it. So this wakes all.
   void StopGrouping(QueryState& query) {
     if (phase_.exchange(Phase::Sort, std::memory_order_acq_rel) != Phase::Sort) query.Wake();
   }
@@ -221,13 +228,16 @@ class Totals final : public PartitionTotals {
   // Runs once, when all rows are read and no other context has a batch. Puts the groups of all contexts together.
   void Finish(QueryState& query) {
     try {
-      if (TotalsLimits().failing_row.load(std::memory_order_relaxed) == UINT64_MAX)
-        throw EngineError(ErrorCode::ResourceLimit, "a test has no memory for the groups of all contexts");
       Grouping* whole = nullptr;
-      for (auto& context : contexts_)
+      size_t batches = 0;
+      for (auto& context : contexts_) {
         if (context.grouping && (!whole || context.grouping->groups.size() > whole->groups.size())) whole = context.grouping.get();
-      BudgetResource resource(query.budget());
-      std::pmr::vector<uint32_t> rows(&resource);
+        if (context.kept) batches += context.kept->size();
+      }
+      resource_.emplace(query.budget());
+      order_.emplace(&*resource_).reserve(batches);
+      ring_.emplace(2 * contexts_.size(), &*resource_);
+      std::pmr::vector<uint32_t> rows(&*resource_);
       for (auto& context : contexts_) {
         auto* from = context.grouping.get();
         if (!from || from == whole) continue;
@@ -238,11 +248,17 @@ class Totals final : public PartitionTotals {
         whole->groups.MapGroups(from->groups, rows, numbers);
         for (size_t g = 0; g < count; ++g) whole->groups.MergeRow(numbers[g], from->groups, g);
       }
+      if (TotalsLimits().failing_row.load(std::memory_order_relaxed) == UINT64_MAX)
+        throw EngineError(ErrorCode::ResourceLimit, "a test has no memory for the groups of all contexts");
       if (whole)
-        results_.emplace(ReduceGroups(query.budget(), &resource, groups_, whole->groups, 0, whole->groups.size(), &query));
+        results_.emplace(ReduceGroups(query.budget(), &*resource_, groups_, whole->groups, 0, whole->groups.size(), &query));
     } catch (const EngineError&) {
       if (query.IsTerminal()) throw;
-      // As in Add(). The rows are all here, and now they wait for the sort. For who looks next, both have changed at once: in between it
+      // As in Add(). The sort needs this memory.
+      order_.reset();
+      ring_.reset();
+      for (auto& context : contexts_) context.numbers.reset();
+      // The rows are all here, and now they wait for the sort. For who looks next, both have changed at once: in between it
       // would take this for the end, and close the input of the sort.
       {
         std::lock_guard lock(input_->mutex);
@@ -253,72 +269,119 @@ class Totals final : public PartitionTotals {
     }
     for (auto& context : contexts_) {
       context.grouping.reset();  // The next stages need the memory.
-      for (auto& kept : context.kept) order_.push_back({&kept, &context});
+      if (!context.kept) continue;
+      for (auto& kept : *context.kept) order_->push_back({&kept, &context});
     }
-    std::ranges::sort(order_, {}, [](const Next& next) { return next.kept->place; });
-    ready_.resize(order_.size());
-    if (order_.empty()) FinishSort(query);
+    std::ranges::sort(*order_, {}, [](const Next& next) { return next.kept->place; });
+    if (order_->empty()) FinishSort(query);
     phase_.store(Phase::Give, std::memory_order_release);
     query.Wake();
   }
 
-  // Adds the results to the next batch, and hands on those whose turn it is.
-  InvokeResult Give(QueryState& query) {
-    const auto at = claimed_.fetch_add(1, std::memory_order_relaxed);
-    if (at < order_.size()) {
-      auto batch = WithResults(query, order_[at]);
+  // One step of giving out the rows. Each context makes one piece of a batch after the other, and whoever comes here hands on those whose
+  // turn it is. No context gets further ahead than `ring_` is long, and each batch has one piece there. So they hold little beside what
+  // they have kept, also if the first batch is late or nobody takes the rows.
+  InvokeResult Give(QueryState& query, Context& context) {
+    bool begins = false, makes = false, waits = false;
+    {
       std::lock_guard lock(mutex_);
-      ready_[at].emplace(std::move(batch));
+      if (!context.turn && claimed_ < order_->size() && claimed_ - given_ < ring_->size()) context.turn = claimed_++, begins = true;
+      makes = context.turn && !(*ring_)[*context.turn % ring_->size()].batch;
+      waits = !makes && claimed_ < order_->size();
     }
-    // The loop over the stages does this for each output, but these batches go past that of this stage.
-    if (output_->keeps_rows && !output_->kept_for.load(std::memory_order_relaxed)) output_->kept_for = query.budget().get();
-    const auto given = HandOn(at < order_.size() ? InvokeResult::Ready : InvokeResult::Waiting);
-    // The pipeline wakes those who read the output of a stage, but that is the channel of the sort, and these batches go
-    // past it. Without this, the last context at work could fill the output and wait for a reader that sleeps.
+    if (makes) {
+      const auto& next = (*order_)[*context.turn];
+      if (begins) {
+        context.begin = 0;
+        if (const auto& numbers = next.context->numbers)
+          for (auto& group : next.kept->groups) group = (*numbers)[group];
+      }
+      auto batch = MakePiece(query, context);
+      const bool last = context.begin == next.kept->batch->num_rows();
+      if (last) {
+        std::pmr::vector<uint32_t>(next.kept->groups.get_allocator()).swap(next.kept->groups);
+        next.kept->batch.reset();
+      }
+      std::lock_guard lock(mutex_);
+      (*ring_)[*context.turn % ring_->size()] = {std::move(batch), last};
+      if (last) context.turn.reset();
+    }
+    const auto given = HandOn(query, makes ? InvokeResult::Ready : context.turn || waits ? InvokeResult::OutputBlocked : InvokeResult::Waiting);
+    // The pipeline wakes those who read the output of a stage, but that is the channel of the sort, and these batches go past it. And
+    // others can wait for their place in the ring.
     if (given.batches) query.Wake();
     if (given.result == InvokeResult::Finished) FinishSort(query);
     return given.result;
   }
 
   struct Given { InvokeResult result; size_t batches; };
-  // Returns `otherwise` if a batch is missing whose turn it is.
-  Given HandOn(InvokeResult otherwise) {
+  // Returns `otherwise` if a piece is missing whose turn it is.
+  Given HandOn(QueryState& query, InvokeResult otherwise) {
     size_t batches = 0;
     std::lock_guard lock(mutex_);
-    for (; given_ < ready_.size() && ready_[given_]; ++given_, ++batches) {
+    for (; given_ < order_->size(); ++batches) {
+      auto& piece = (*ring_)[given_ % ring_->size()];
+      if (!piece.batch) return {otherwise, batches};
       std::lock_guard output(output_->mutex);
       if (output_->failed) return {InvokeResult::Cancelled, batches};
       if (output_->stopped) return {InvokeResult::Finished, batches};
       if (output_->max_buffered > 1 ? output_->Full() : output_->batch.has_value()) return {output_->BlockProducer(), batches};
-      output_->CountOutput(ready_[given_]->num_rows());
-      output_->PushBatch(std::move(*ready_[given_]));
-      ready_[given_].reset();
+      // The loop over the stages does this for each output, but these batches go past that of this stage.
+      if (output_->keeps_rows && !output_->kept_for.load(std::memory_order_relaxed)) output_->kept_for = query.budget().get();
+      output_->CountOutput(piece.batch->num_rows());
+      output_->PushBatch(std::move(*piece.batch));
       output_->Notify();
+      piece.batch.reset();
+      given_ += piece.last;
     }
-    return {given_ == ready_.size() ? InvokeResult::Finished : otherwise, batches};
+    return {InvokeResult::Finished, batches};
   }
 
-  Batch WithResults(QueryState& query, const Next& next) const {
+  // Of the batch whose turn the context has: the next rows, with one more column for each function. A long text can be the result for
+  // every row, so it goes by the bytes of these rows.
+  Batch MakePiece(QueryState& query, Context& context) const {
     const auto budget = query.budget();
     BudgetResource resource(budget);
-    auto& kept = *next.kept;
-    if (const auto& numbers = next.context->numbers)
-      for (auto& group : kept.groups) group = (*numbers)[group];
+    const auto& kept = *(*order_)[*context.turn].kept;
+    const auto& batch = *kept.batch;
+    const auto input = Columns(batch), results = Columns(*results_).subspan(groups_.keys.size());
+    const auto is_written = [&](size_t out) {
+      const bool takes_entries = (out < 64 && (output_->accepts_coded_text & (uint64_t{1} << out))) || (out < output_->gathers_text.size() && output_->gathers_text[out]);
+      return !takes_entries && Dictionary(input[pass_through_[out]]);
+    };
+    std::pmr::vector<StringColumnView> written(&resource), texts(&resource);
+    for (size_t out = 0; out < pass_through_.size(); ++out) if (is_written(out)) written.emplace_back(input[pass_through_[out]]);
+    for (size_t f = 0; f < results.size(); ++f) if (groups_.schema.fields[groups_.keys.size() + f].type.has_byte_offsets()) texts.emplace_back(results[f]);
+    const auto begin = context.begin;
+    auto end = std::min(batch.num_rows(), begin + kStep);
+    if (!written.empty() || !texts.empty()) {
+      const uint64_t most = std::clamp<uint64_t>(budget->state()->limit / 16 / ring_->size(), 16 << 10, 4 << 20);
+      uint64_t bytes = 0, row = begin;
+      for (; row < end; ++row) {
+        for (const auto& view : written) if (const auto text = view.Get(row)) bytes += text->size();
+        for (const auto& view : texts) if (const auto text = view.Get(kept.groups[row])) bytes += text->size();
+        if (bytes > most && row > begin) break;
+      }
+      end = row;
+    }
+    const auto rows = std::span(kept.groups).subspan(begin, end - begin);
     std::pmr::vector<Column> columns(&resource);
     columns.reserve(window_->schema.fields.size());
-    const auto input = Columns(*kept.batch);
-    for (const auto c : pass_through_) {
-      const auto out = columns.size();
-      const bool takes_entries = (out < 64 && (output_->accepts_coded_text & (uint64_t{1} << out))) || (out < output_->gathers_text.size() && output_->gathers_text[out]);
-      columns.push_back(takes_entries || !Dictionary(input[c]) ? input[c] : WrittenOut(query, window_->schema.fields[out], input[c], kept.batch->num_rows()));
+    std::pmr::vector<uint32_t> own(&resource);  // the rows of this piece in the batch, if somebody has to copy them
+    for (size_t out = 0; out < pass_through_.size(); ++out) {
+      const auto& column = input[pass_through_[out]];
+      if (!is_written(out)) {
+        columns.push_back(column);
+        columns.back().offset += begin;
+        continue;
+      }
+      if (own.empty()) own.resize(rows.size()), std::iota(own.begin(), own.end(), static_cast<uint32_t>(begin));
+      columns.push_back(GatherColumn(budget, window_->schema.fields[out], column, own, false));
     }
-    const auto results = Columns(*results_).subspan(groups_.keys.size());
     for (const auto& result : results)
-      columns.push_back(GatherColumn(budget, window_->schema.fields[columns.size()], result, kept.groups, true));
-    auto batch = MakeSinkBatch(budget, window_->schema, kept.batch->num_rows(), columns);
-    std::pmr::vector<uint32_t>(kept.groups.get_allocator()).swap(kept.groups);
-    kept.batch.reset();
-    return batch;
+      columns.push_back(GatherColumn(budget, window_->schema.fields[columns.size()], result, rows, true));
+    context.begin = end;
+    return MakeSinkBatch(budget, window_->schema, rows.size(), columns);
   }
 
   // The sort and the window behind it end now, also the output of the window. So this comes after the last batch.
@@ -350,14 +413,15 @@ class Totals final : public PartitionTotals {
     }
     for (bool passed = false;; passed = true) {
       std::optional<Phase> ended;
-      const bool taken = context.kept.empty() && Take(query, context, ended);
+      const auto has_more = [&] { return context.latest || (context.kept && !context.kept->empty()); };
+      const bool taken = !has_more() && Take(query, context, ended);
       if (ended) {
         FinishSort(query);
         return InvokeResult::Finished;
       }
-      if (context.kept.empty()) return passed ? InvokeResult::Ready : InvokeResult::Waiting;
+      if (!has_more()) return passed ? InvokeResult::Ready : InvokeResult::Waiting;
       if (taken) Done(0);
-      auto& next = context.kept.back();
+      auto& next = context.latest ? *context.latest : context.kept->back();
       std::pmr::vector<uint32_t>(next.groups.get_allocator()).swap(next.groups);
       {
         std::lock_guard lock(sort_->mutex);
@@ -368,7 +432,7 @@ class Totals final : public PartitionTotals {
         sort_->PushBatch(std::move(*next.batch), next.place);
         sort_->Notify();
       }
-      context.kept.pop_back();
+      context.latest ? context.latest.reset() : context.kept->pop_back();
       std::lock_guard lock(input_->mutex);
       --kept_;
     }
@@ -387,12 +451,12 @@ class Totals final : public PartitionTotals {
   uint64_t taken_rows_ = 0;
   bool ended_ = false;
   // Set by Finish() before the phase.
+  std::optional<BudgetResource> resource_;
   std::optional<Batch> results_;
-  std::vector<Next> order_;
-  std::atomic<size_t> claimed_{0};
-  std::mutex mutex_;  // For what follows.
-  std::vector<std::optional<Batch>> ready_;
-  size_t given_ = 0;
+  std::optional<std::pmr::vector<Next>> order_;
+  std::mutex mutex_;  // For what follows. How many batches have a context that gives them out, how many are out, and the pieces between them.
+  size_t claimed_ = 0, given_ = 0;
+  std::optional<std::pmr::vector<Piece>> ring_;
 };
 }  // namespace
 

@@ -2,7 +2,9 @@
 #include "command/print.h"
 
 #include <algorithm>
+#include <cstdint>
 #include <cstdio>
+#include <memory>
 #include <utility>
 #include <vector>
 
@@ -24,6 +26,23 @@ std::string ForTable(std::string_view text, bool nested) {
 // In characters. One that takes two places on the screen counts as one.
 std::size_t Width(std::string_view text) {
   return static_cast<std::size_t>(std::count_if(text.begin(), text.end(), [](char c) { return (c & 0xC0) != 0x80; }));
+}
+
+void AppendLine(std::string& out, const std::vector<std::string>& row, const std::vector<std::size_t>& widths, const std::vector<bool>& numbers) {
+  for (std::size_t c = 0; c < row.size(); ++c) {
+    const auto width = Width(row[c]), space = widths[c] - std::min(widths[c], width);
+    if (c) out += "  ";
+    if (numbers[c]) out.append(space, ' ');
+    out += row[c];
+    if (!numbers[c] && c + 1 < row.size()) out.append(space, ' ');
+  }
+  out += '\n';
+}
+
+std::vector<std::string> Dashes(const std::vector<std::size_t>& widths) {
+  std::vector<std::string> dashes;
+  for (const auto width : widths) dashes.emplace_back(width, '-');
+  return dashes;
 }
 
 // The columns stand below each other, numbers at the right. The widths come from the first rows, so that nothing has to wait for the
@@ -68,23 +87,12 @@ class TablePrinter final : public Printer {
         if (const auto width = Width(row[c]); width <= kMost) widths_[c] = std::max(widths_[c], width);
     }
     Line(out, first_[0]);
-    std::vector<std::string> dashes;
-    for (const auto width : widths_) dashes.emplace_back(width, '-');
-    Line(out, dashes);
+    Line(out, Dashes(widths_));
     for (std::size_t i = 1; i < first_.size(); ++i) Line(out, first_[i]);
     first_ = {};
   }
 
-  void Line(std::string& out, const std::vector<std::string>& row) const {
-    for (std::size_t c = 0; c < row.size(); ++c) {
-      const auto width = Width(row[c]), space = widths_[c] - std::min(widths_[c], width);
-      if (c) out += "  ";
-      if (numbers_[c]) out.append(space, ' ');
-      out += row[c];
-      if (!numbers_[c] && c + 1 < row.size()) out.append(space, ' ');
-    }
-    out += '\n';
-  }
+  void Line(std::string& out, const std::vector<std::string>& row) const { AppendLine(out, row, widths_, numbers_); }
 
   std::vector<std::vector<std::string>> first_;  // The names, and the rows before the widths are known.
   std::vector<bool> numbers_;
@@ -92,6 +100,20 @@ class TablePrinter final : public Printer {
   std::size_t bytes_ = 0;
   bool begun_ = false;
 };
+
+// The first characters, if there are more than `most`.
+std::string Cut(std::string text, std::size_t most) {
+  if (Width(text) <= most) return text;
+  std::size_t end = 0;
+  for (std::size_t characters = 0; characters <= most - 3; ++end) characters += (text[end] & 0xC0) != 0x80;
+  return text.substr(0, end - 1) + "...";
+}
+
+std::string WithCommas(uint64_t number) {
+  auto digits = std::to_string(number);
+  for (std::size_t i = digits.size(); i > 3; i -= 3) digits.insert(i - 3, ",");
+  return digits;
+}
 
 // As in RFC 4180, but with a plain end of line. A NULL has no characters, and an empty text has quotes.
 class CsvPrinter final : public Printer {
@@ -172,6 +194,51 @@ std::unique_ptr<Printer> MakePrinter(Format format, const ArrowSchema& schema) {
     case Format::Table: break;
   }
   return std::make_unique<TablePrinter>(schema);
+}
+
+std::string Preview(const Table& result) {
+  constexpr std::size_t kRows = 10, kMostCharacters = 40, kLine = 120;
+  struct Rows { Owned<ArrowSchema> schema; Owned<ArrowArray> array; };
+  std::vector<std::unique_ptr<Rows>> batches;
+  std::size_t shown = 0;
+  for (const auto& batch : result.batches()) {
+    if (shown == kRows) break;
+    if (!batch.num_rows()) continue;
+    auto& rows = *batches.emplace_back(std::make_unique<Rows>());
+    ExportArray(batch, &rows.schema, &rows.array);
+    shown += std::min<std::size_t>(batch.num_rows(), kRows - shown);
+  }
+  // The name, the type, and then the values of each column that fits.
+  std::vector<std::vector<std::string>> lines(2 + shown);
+  std::vector<bool> numbers;
+  std::vector<std::size_t> widths;
+  std::size_t line = 0;
+  const auto& fields = result.schema().fields;
+  for (std::size_t c = 0; c < fields.size(); ++c) {
+    std::vector<std::string> column{Visible(fields[c].name), Visible(fields[c].type.ToString())};
+    for (const auto& rows : batches)
+      for (int64_t i = 0; i < rows->array.length && column.size() < lines.size(); ++i)
+        // No character has more than four bytes, so what is left out here is cut below, too.
+        column.push_back(CellText(*rows->schema.children[c], *rows->array.children[c], i + rows->array.offset, ForTable, false, 4 * kMostCharacters));
+    std::size_t width = 0;
+    for (auto& text : column) width = std::max(width, Width(text = Cut(std::move(text), kMostCharacters)));
+    line += width + (c ? 2 : 0);
+    if (c && line > kLine) break;
+    const auto& type = fields[c].type;
+    numbers.push_back(type.integer_bits() || type.is_floating() || type.id() == TypeId::Decimal128);
+    widths.push_back(width);
+    for (std::size_t i = 0; i < lines.size(); ++i) lines[i].push_back(std::move(column[i]));
+  }
+  std::string out;
+  for (std::size_t i = 0; i < lines.size(); ++i) {
+    if (i == 2) AppendLine(out, Dashes(widths), widths, numbers);
+    AppendLine(out, lines[i], widths, numbers);
+  }
+  if (!shown) AppendLine(out, Dashes(widths), widths, numbers);
+  const auto total = result.num_rows();
+  out += (shown < total ? WithCommas(shown) + " of " : "") + WithCommas(total) + (total == 1 ? " row" : " rows");
+  if (widths.size() < fields.size()) out += ", " + WithCommas(widths.size()) + " of " + WithCommas(fields.size()) + " columns";
+  return out;
 }
 
 std::string Visible(std::string_view text, bool keep_lines) {

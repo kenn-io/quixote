@@ -72,6 +72,7 @@ struct JoinReplaySteps {
   uint32_t rows = 1024;
   bool always = false;  // For tests: with a directory, each join goes to disk, also if it would fit.
   std::atomic<size_t>* together = nullptr;  // Counts how often a context takes rows while those before them are not out yet.
+  bool (*refuses)() = nullptr;              // Whether there is no memory to join the pieces that a read has found.
 };
 inline thread_local JoinReplaySteps join_replay_steps;
 // For tests, as long as it lives: the joins of this thread go to disk.

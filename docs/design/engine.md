@@ -688,7 +688,10 @@ batch that a query reads.
 
 The numbers must earn their memory. `TextEntries::WorthKeeping` has the limits for a
 dictionary, and all numbers and dictionaries of a table together take at most a tenth of
-it, the longest texts first. That is decided when the rows of a statement are all there.
+it, the longest texts first. Beyond that, a column keeps numbers that take at most 2/7
+of its own texts and offsets: 2 bytes beside 3 characters. Without this, a table of
+one or two narrow columns had no numbers, and a grouping was four times faster once it had
+one more column. That is decided when the rows of a statement are all there.
 Until then the numbers are memory that the query gives up before anything fails
 (`BudgetState::AddSpare`). A sort writes texts only, because its rows mix dictionaries.
 
@@ -759,8 +762,9 @@ enough. So a stream alone keeps its reservation.
 - A stream takes the whole back before a context of it runs again. Finished batches are delivered without
   that. It waits for active queries and comes before queued ones.
 - A new stream must leave room for the largest amount that one idle stream has to take back, unless the two
-  can never fit together. So a stream that has begun can go on, whatever was started after it. Queries
-  that end by themselves need not leave that room.
+  can never fit together. So a stream can go on, whatever was started after it, unless several of them begin
+  with little and keep much later. To count what they may keep later would admit no more of them than
+  without this. Queries that end by themselves need not leave that room.
 - If all other reservations belong to idle streams and the whole is still not free, the stream goes on with what
   is there. An allocation beyond that takes more as soon as it is free, or fails with `ResourceLimit`.
 - The thread that waits cannot read at the same time. So streams that it has read last are idle at once, and

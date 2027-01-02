@@ -5,12 +5,10 @@
 
 #include <algorithm>
 #include <bit>
-#include <condition_variable>
+#include <chrono>
 #include <cstdint>
 #include <filesystem>
-#include <functional>
 #include <iostream>
-#include <mutex>
 #include <optional>
 #include <string>
 #include <utility>
@@ -19,6 +17,7 @@
 #include "array_fixture.h"
 #include "batches_source.h"
 #include "check.h"
+#include "stands_at_wakes.h"
 #include "quixote/query.h"
 #include "runtime_factory.h"
 #include "test_platform.h"
@@ -68,43 +67,39 @@ struct Answer {
   bool operator==(const Answer& other) const { return columns == other.columns; }
 };
 
-// The first contexts that take a batch wait here until there are so many. A query with so few rows would be over before a
-// second thread is awake.
-class Meeting {
- public:
-  explicit Meeting(int contexts) : missing_(contexts) {
-    detail::TotalsLimits().on_batch = &arrive_;
-  }
-  ~Meeting() { detail::TotalsLimits().on_batch = nullptr; }
-  Meeting(const Meeting&) = delete;
-  Meeting& operator=(const Meeting&) = delete;
-
- private:
-  void Arrive() {
-    std::unique_lock lock(mutex_);
-    if (missing_ > 0 && !--missing_) all_here_.notify_all();
-    all_here_.wait(lock, [&] { return missing_ == 0; });
-  }
-  std::mutex mutex_;
-  std::condition_variable all_here_;
-  int missing_;
-  const std::function<void()> arrive_ = [this] { Arrive(); };
+// A session whose steps run one after another, in an order that a seed chooses.
+struct Steps {
+  explicit Steps(RuntimeOptions options, uint64_t limit = 32 << 20)
+      : limit(limit), made(ChosenOrder::Make(options, ChosenOrder::Calls::AreSteps)), session(made.first, limit) {}
+  const uint64_t limit;
+  std::size_t workers = 1;  // that run the steps
+  const std::pair<std::shared_ptr<Runtime>, ChosenOrder*> made;
+  Session session;
+  Query From(const Table& input) { return session.FromSource(std::make_shared<BatchesSource>(input)); }
 };
 
-int threads_ = 1;  // Of the session.
-
-Answer Ask(Session& session, const Table& input, std::vector<std::string> partition = {"k"}) {
-  const auto windows = session.FromSource(std::make_shared<BatchesSource>(input)).Window(partition, {}, {Col("v").Sum().Alias("sum"), Col("v").Count().Alias("count"), CountRows().Alias("rows"),
-                                                                       Col("v").Min().Alias("min"), Col("v").Max().Alias("max"), Col("v").Avg().Alias("avg")});
-  ExecutionOptions options;
-  options.profile = true;
-  std::optional<Meeting> meeting;
-  if (input.num_rows() > kRows) meeting.emplace(threads_);
-  const auto result = windows.Select({Col("i"), Col("k"), Col("sum").Cast(Type::Int64).Alias("sum"), Col("count"), Col("rows"), Col("min"), Col("max"), Col("avg")})
-                          .Collect(options);
-  // In the order of `i`. The rows of a sort come in another one than those of the groups.
+Answer Ask(Steps& steps, const Table& input, std::vector<std::string> partition = {"k"}) {
+  const auto query = steps.From(input).Window(partition, {}, {Col("v").Sum().Alias("sum"), Col("v").Count().Alias("count"), CountRows().Alias("rows"),
+                                                              Col("v").Min().Alias("min"), Col("v").Max().Alias("max"), Col("v").Avg().Alias("avg")})
+                         .Select({Col("i"), Col("k"), Col("sum").Cast(Type::Int64).Alias("sum"), Col("count"), Col("rows"), Col("min"), Col("max"), Col("avg")});
+  auto stream = query.Stream(ExecutionOptions{.profile = true});
+  std::vector<Batch> batches;
+  for (;;) {
+    steps.made.second->RunAll(steps.workers);
+    if (!stream.WaitFor(std::chrono::milliseconds(0))) throw std::runtime_error("the query stands still");
+    auto batch = stream.Next();
+    if (!batch) break;
+    batches.push_back(std::move(*batch));
+  }
+  steps.made.second->RunAll();
+  const auto result = Table::FromBatches(query.schema(), std::move(batches));
   Answer answer;
+  const auto profile = stream.profile();
+  for (const auto& op : profile->operators)
+    if (op.name == "Sort") answer.sorted += op.rows_in;
+  // In the order of `i`. The rows of a sort come in another one than those of the groups, which keep that of the input.
   const auto places = Values(result, 0);
+  CHECK(answer.sorted || std::ranges::is_sorted(places));
   std::vector<size_t> order(places.size());
   for (size_t at = 0; at < order.size(); ++at) order[at] = at;
   std::ranges::sort(order, {}, [&](size_t at) { return *places[at]; });
@@ -113,9 +108,6 @@ Answer Ask(Session& session, const Table& input, std::vector<std::string> partit
     auto& sorted = answer.columns.emplace_back();
     for (const auto at : order) sorted.push_back(values[at]);
   }
-  const auto profile = result.profile();
-  for (const auto& op : profile->operators)
-    if (op.name == "Sort") answer.sorted += op.rows_in;
   return answer;
 }
 
@@ -147,18 +139,17 @@ Answer Expected(const Table& input) {
 template <class Test>
 void EachRuntime(const Test& test) {
   const auto directory = MakeTestDirectory("quixote-partition-totals");
-  for (const size_t threads : {1, 4}) {
+  for (const size_t threads : {1, 4})
     for (const bool spill : {false, true}) {
-      RuntimeOptions options{threads, 1, 64 << 20};
-      if (spill) {
-        options.spill_directory = directory;
-        options.max_spill_bytes = 64 << 20;
+      Steps steps({threads, 1, 64 << 20, spill ? directory : std::filesystem::path()});
+      for (uint64_t seed = 0; seed < (threads == 1 ? 1 : 4); ++seed) {
+        steps.made.second->Seed(seed);
+        // In some rounds, a step stands still after each wake until the others have gone as far as they can, for example with a batch in hand.
+        steps.made.second->StandAtWakes(seed % 2);
+        steps.workers = seed == 2 ? 4 : 1;  // And in one, several steps run at the same time.
+        test(steps);
       }
-      Session session(MakeTestRuntime(options), 32 << 20);
-      threads_ = static_cast<int>(threads);
-      test(session);
     }
-  }
   std::error_code ignored;
   std::filesystem::remove_all(directory, ignored);
 }
@@ -168,21 +159,25 @@ constexpr uint64_t kAll = kBatches * kRows;
 void GroupsAreNotSorted() {
   const auto input = Input();
   const auto expected = Expected(input);
-  EachRuntime([&](Session& session) {
-    const auto answer = Ask(session, input);
+  EachRuntime([&](Steps& steps) {
+    const auto answer = Ask(steps, input);
     CHECK(answer == expected && answer.sorted == 0);
   });
+  // Several threads at the same time. One can be with the last batch when another finds no more.
+  Steps steps({4, 1, 64 << 20});
+  steps.workers = 4;
+  for (int run = 0; run < 100; ++run) CHECK(Ask(steps, input) == expected);
 }
 
 // The sort takes over in the first batch, in each one after it, and in the last one.
 void TooManyPartitions() {
   const auto input = Input();
   const auto expected = Expected(input);
-  EachRuntime([&](Session& session) {
+  EachRuntime([&](Steps& steps) {
     // Twice the limit is too much.
     for (size_t limit = 1; limit <= 2 + kBatches / 2 + 1; ++limit) {
       const Limits limits(limit);
-      const auto answer = Ask(session, input);
+      const auto answer = Ask(steps, input);
       CHECK(answer == expected);
       // There are 16 partitions, but each of several threads can have found fewer.
       CHECK(answer.sorted == 0 || answer.sorted == kAll);
@@ -195,11 +190,11 @@ void TooManyPartitions() {
 void MemoryGetsShort() {
   const auto input = Input();
   const auto expected = Expected(input);
-  EachRuntime([&](Session& session) {
+  EachRuntime([&](Steps& steps) {
     // At the first row, at others up to the last one, and when the groups of all threads come together.
     for (const uint64_t row : {uint64_t{1}, uint64_t{kRows}, uint64_t{kRows + 1}, kAll / 2, kAll - 1, kAll, UINT64_MAX}) {
       const Limits limits(0, row);
-      const auto answer = Ask(session, input);
+      const auto answer = Ask(steps, input);
       CHECK(answer == expected && answer.sorted == kAll);
     }
   });
@@ -212,15 +207,14 @@ void FirstRowsTell() {
     for (int64_t i = 0; i < rows; ++i) for (size_t c = 0; c < 3; ++c) columns[c].push_back(c == 1 ? i * 7919 % partitions : i);
     return Table::FromBatches(kSchema, {FixtureBatch(kSchema, columns)});
   };
-  threads_ = 1;
-  Session session(MakeTestRuntime({1, 1, 64 << 20}), 32 << 20);
+  Steps steps({1, 1, 64 << 20});
   // All rows have a partition of their own, half of them are repeated, and there are few. The stage may find 60.
   for (const auto& [partitions, sorted] : {std::pair<int64_t, uint64_t>{50, 50}, {40, 50}, {10, 0}}) {
     const auto input = table(50, partitions);
     const auto expected = Expected(input);
     for (const uint64_t sample : {uint64_t{50}, uint64_t{51}}) {
       const Limits limits(60, 0, sample);
-      const auto answer = Ask(session, input);
+      const auto answer = Ask(steps, input);
       CHECK(answer == expected && answer.sorted == (sample == 50 ? sorted : 0));
     }
   }
@@ -228,10 +222,10 @@ void FirstRowsTell() {
 
 void NoRows() {
   const auto input = Table::FromBatches(kSchema, {FixtureBatch(kSchema, {{}, {}, {}})});
-  EachRuntime([&](Session& session) {
+  EachRuntime([&](Steps& steps) {
     for (const uint64_t row : {uint64_t{0}, UINT64_MAX}) {
       const Limits limits(0, row);
-      CHECK(Ask(session, input).columns[0].empty());
+      CHECK(Ask(steps, input).columns[0].empty());
     }
   });
 }
@@ -239,20 +233,44 @@ void NoRows() {
 // A limit behind the window ends the query while the stage still has rows.
 void NobodyWantsTheRest() {
   const auto input = Input();
-  EachRuntime([&](Session& session) {
+  EachRuntime([&](Steps& steps) {
     for (const size_t partitions : {0, 1, 9}) {
       const Limits limits(partitions);
-      for (int run = 0; run < 20; ++run)
-        CHECK(session.FromSource(std::make_shared<BatchesSource>(input)).Window({"k"}, {}, {CountRows().Alias("n")}).Limit(60).Collect().num_rows() == 60);
+      auto stream = steps.From(input).Window({"k"}, {}, {CountRows().Alias("n")}).Limit(60).Stream();
+      CHECK(steps.made.second->TakeAll(stream, steps.workers) == 60);
     }
   });
+}
+
+// The result of a partition can be a long text, which each of its rows gets: here 60 MB for 4 MB of memory. The caller takes a batch only
+// when all threads sleep. Then one more wake must find nothing to do. There are more batches than can be under way at a time.
+void LongTextsForASlowCaller() {
+  constexpr uint64_t kLong = 20'000, kAll = 3'000;
+  const auto made = Session(MakeTestRuntime({1, 1, 64 << 20}), 32 << 20).Sql("SELECT range AS i, range % 2 AS k, CASE WHEN range % 1000 = 7 THEN repeat('x', " + std::to_string(kLong) + ") ELSE 'a' END AS t FROM range(" + std::to_string(kAll) + ")").Collect();
+  std::vector<Batch> batches;
+  for (const auto& batch : made.batches())
+    for (uint64_t row = 0; row < batch.num_rows(); row += 200) {
+      std::vector<detail::Column> columns(detail::Columns(batch).begin(), detail::Columns(batch).end());
+      for (auto& column : columns) column.offset += row;
+      batches.push_back(detail::MakeBatch(std::make_shared<detail::QueryBudget>(std::make_shared<detail::MemoryLedger>(), 1 << 20), batch.schema(), std::min<uint64_t>(200, batch.num_rows() - row), columns));
+    }
+  const auto input = Table::FromBatches(made.schema(), std::move(batches));
+  for (const size_t threads : {1, 2, 4}) {
+    Steps steps({threads, 1, 64 << 20}, 4 << 20);
+    for (uint64_t seed = 0; seed < 3; ++seed) {
+      steps.made.second->Seed(seed);
+      const auto query = steps.From(input).Window({"k"}, {}, {Col("t").Max().Alias("m")}).Select({Col("i"), Col("m")});
+      CHECK(steps.made.second->RunForASlowCaller(steps.session, query, steps.limit, 1 + seed) == kAll);
+      CHECK(steps.made.first->stats().working_live_bytes == 0);
+    }
+  }
 }
 }  // namespace
 
 int main() {
   const std::pair<const char*, void (*)()> tests[]{
       {"groups", GroupsAreNotSorted}, {"partitions", TooManyPartitions}, {"memory", MemoryGetsShort},
-      {"first rows", FirstRowsTell}, {"no rows", NoRows}, {"limit", NobodyWantsTheRest},
+      {"first rows", FirstRowsTell}, {"no rows", NoRows}, {"limit", NobodyWantsTheRest}, {"long texts", LongTextsForASlowCaller},
   };
   int failed = 0;
   for (const auto& [name, test] : tests) {

@@ -101,17 +101,16 @@ def test_dictionaries_of_the_application(threads):
     rows = pa.Table.from_batches(pa.table({"row": range(5 * N), "odd": [i * 7 % 5 % 2 for i in range(5 * N)], "name": pa.array(names).dictionary_encode()}).to_batches(max_chunksize=500))
     with make_runtime(cpu_threads=threads) as rt, qe.Session(rt) as session:
         session.register("t", rows)
-        for query in (session.sql("SELECT *, max(name) OVER (PARTITION BY odd) AS most, min(name) OVER (PARTITION BY odd) AS least, count(*) OVER (PARTITION BY name) AS n FROM t"),
-                      session.sql("SELECT * FROM t").window(qe.count_rows().alias("n"), partition_by="name"),
-                      session.sql("SELECT * FROM t").window(qe.col("name").max().alias("most"), qe.col("name").min().alias("least"), partition_by="odd")):
+        both = session.sql("SELECT *, max(name) OVER (PARTITION BY odd) AS most, min(name) OVER (PARTITION BY odd) AS least, count(*) OVER (PARTITION BY name) AS n FROM t")
+        number = session.sql("SELECT * FROM t").window(qe.count_rows().alias("n"), partition_by="name")
+        ends = session.sql("SELECT * FROM t").window(qe.col("name").max().alias("most"), qe.col("name").min().alias("least"), partition_by="odd")
+        odds = [i * 7 % 5 % 2 for i in range(5 * N)]
+        wanted = {"name": names, "n": [N] * (5 * N), "most": ["b" if odd else "a text of more than twelve bytes" for odd in odds], "least": ["b" if odd else "" for odd in odds]}
+        for query, asked in ((both, ["name", "most", "least", "n"]), (number, ["name", "n"]), (ends, ["name", "most", "least"])):
             result = query.collect(profile=True)
             assert not sum(op["rows_in"] for op in result.profile.operators if op["name"] == "Sort")
             columns = pa.table(result).sort_by("row").to_pydict()
-            assert columns["name"] == names
-            assert columns.get("n", [N] * (5 * N)) == [N] * (5 * N)
-            if "most" in columns:
-                assert columns["most"] == ["b" if odd else "a text of more than twelve bytes" for odd in columns["odd"]]
-                assert columns["least"] == ["b" if odd else "" for odd in columns["odd"]]
+            assert {name: columns[name] for name in asked} == {name: wanted[name] for name in asked}
 
 
 @pytest.mark.parametrize("threads", [1, 4])
@@ -171,16 +170,16 @@ WHOLE = {"sum(i)": 'OVER (PARTITION BY "k text")', "count(*)": 'OVER (PARTITION 
     'count(DISTINCT i) OVER (PARTITION BY "k text")'])
 def test_several_windows(beside):
     windows = [f'{f} {over} AS "{f}"' for f, over in WHOLE.items()] + ([f"{beside} AS other"] if beside else [])
+    numbers = None
+    if "row_number" in beside:
+        seen = {}
+        numbers = [next(seen.setdefault(row[beside.split('"')[1]], itertools.count(1))) for row in ROWS]
     for order in itertools.permutations(windows):
         columns, sorted_ = ask(f"SELECT row, {', '.join(order)} FROM t", threads=2)
         assert same(columns["sum(i)"], expected("sum(i)", ["k text"])) and same(columns["count(*)"], expected("count(*)", ["k day"]))
         # The window by day never needs a sort.
         assert sorted_ == (N if beside else 0), beside
-    if "row_number" in beside:
-        key = beside.split('"')[1]
-        seen = {}
-        numbers = [seen.setdefault(row[key], itertools.count(1)) for row in ROWS]
-        assert columns["other"] == [next(number) for number in numbers]
+        assert numbers is None or columns["other"] == numbers
 
 
 def test_no_rows_and_one_partition():

@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 #include <atomic>
-#include <functional>
 #include <memory>
 
 #include "pipeline.h"
@@ -17,8 +16,6 @@ struct PartitionTotalsLimits {
   // For tests: with this row of the input, counted from one, memory gets short, or with the largest number when all rows are
   // grouped. Zero if it never does.
   std::atomic<uint64_t> failing_row{0};
-  // For tests: what a context calls when it has taken a batch, so that several can wait until each has one.
-  std::atomic<const std::function<void()>*> on_batch{nullptr};
 };
 PartitionTotalsLimits& TotalsLimits();
 
