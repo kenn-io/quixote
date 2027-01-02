@@ -195,7 +195,7 @@ class ScriptedPollSource final : public PollBatchSource {
   // Optional behavior overrides for state-machine tests.
   bool wake_synchronously_on_first_pending = false;
   bool drop_wake_synchronously_on_pending = false;
-  bool drop_wake_on_cancel = false;
+  bool drop_wake_on_cancel = false, call_wake_on_cancel = false;
   bool save_wake_on_batch = false;
 
   BatchPoll PollNext(SourceWake wake) override {
@@ -236,12 +236,13 @@ class ScriptedPollSource final : public PollBatchSource {
       std::lock_guard lock(mu_);
       cancel_thread_ = std::this_thread::get_id();
       cancelled_.store(true, std::memory_order_release);
-      if (drop_wake_on_cancel) {
+      if (drop_wake_on_cancel || call_wake_on_cancel) {
         if (static_cast<bool>(wake_)) wake_dropped_on_cancel_.store(true, std::memory_order_release);
         dropped = std::move(wake_);
       }
       cv_.notify_all();
     }
+    if (call_wake_on_cancel) dropped.Wake();
     // dropped runs ~SourceWake() outside mu_.
   }
 
@@ -1125,6 +1126,103 @@ void TestPollSourceContextReduction() {
   CHECK(contexts(text.Select({Col("x")}), true) == 8);
 }
 
+// The ends of a query while its source waits. Whoever ends the wait stands still once just then, as on a busy machine, and the others work
+// meanwhile. They can tell the source to stop, which may then drop its wake.
+void TestEndsWhileASourceWaits() {
+  static ChosenOrder* stands = nullptr;
+  static int stood = 0;
+  struct StandsStill {
+    StandsStill() {
+      detail::before_retire = []() noexcept {
+        if (auto* order = std::exchange(stands, nullptr)) ++stood, order->RunOthers();
+      };
+    }
+    ~StandsStill() { detail::before_retire = nullptr; }
+  } stands_still;
+  auto [rt, order] = ChosenOrder::Make({4, 1, 256ULL << 20}, ChosenOrder::Calls::AreSteps);
+  Session session(rt, 64ULL << 20);
+  auto helper_rt = MakeTestRuntime({1, 1, 32ULL << 20});
+  Session helper(helper_rt, 16ULL << 20);
+  const auto batch = MakeInt64Batch(helper, {1, 2});
+  const auto result = [&](detail::Collection& query) {
+    stands = order;
+    order->RunAll();
+    stands = nullptr;
+    std::string is = "stands still";
+    if (!query.WaitFor(std::chrono::milliseconds(0))) query.Cancel();
+    else is.clear();
+    order->RunAll();
+    try {
+      const auto rows = query.Finish().num_rows();
+      if (is.empty()) is = std::to_string(rows) + " rows";
+    } catch (const EngineError& error) {
+      if (is.empty()) is = error.what();
+    }
+    order->RunAll();
+    return is;
+  };
+
+  // The source has given the two rows that its own LIMIT wants, and waits. Somebody ends that wait. The others reach the LIMIT above.
+  for (const bool shared : {false, true}) {
+    stood = 0;
+    for (uint64_t seed = 0; seed < 50; ++seed) {
+      order->Seed(seed);
+      auto src = std::make_shared<ScriptedPollSource>(Int64Schema());
+      src->drop_wake_on_cancel = true;
+      src->PushBatch(batch);
+      const auto rows = session.FromSource(src);
+      const auto two = [&] { return rows.Limit(2).Select({Col("x").Add(Lit(int64_t{1})).Alias("y")}); };
+      auto query = detail::QueryAccess::StartCollect(shared ? two().UnionAll(two()).Limit(3) : two().GroupBy({Col("y")}, {}).Limit(1));
+      const auto is = result(query);
+      CHECK_MSG(is == (shared ? "3 rows" : "1 rows"), is + ", shared=" + std::to_string(shared) + ", seed " + std::to_string(seed));
+      CHECK(src->WakeDroppedOnCancel());
+    }
+    CHECK(stood == 50);
+  }
+
+  // By itself, or from outside after so many steps. When the source has to stop, it drops its wake or calls it, or a thread of the host
+  // still has it and calls or drops it once the query is over.
+  enum class End { Limit, Error, Cancel, Close };
+  enum class Wake { Dropped, Called, CalledLater, DroppedLater };
+  for (const auto end : {End::Limit, End::Error, End::Cancel, End::Close}) {
+    for (const auto wake_is : {Wake::Dropped, Wake::Called, Wake::CalledLater, Wake::DroppedLater}) {
+      int waited = 0;
+      for (uint64_t steps = 0; steps < 20; ++steps) {
+        order->Seed(steps);
+        auto src = std::make_shared<ScriptedPollSource>(Int64Schema());
+        src->drop_wake_on_cancel = wake_is == Wake::Dropped;
+        src->call_wake_on_cancel = wake_is == Wake::Called;
+        src->PushBatch(batch);
+        const auto rows = session.FromSource(src);
+        const auto add = [&](int64_t value) { return rows.Limit(5).Select({Col("x").Add(Lit(value)).Alias("y")}); };
+        auto query = detail::QueryAccess::StartCollect(end == End::Limit ? add(1).Limit(1) : end == End::Error ? add(INT64_MAX) : rows);
+        if (end == End::Cancel || end == End::Close) order->RunSteps(steps);
+        if (end == End::Cancel) query.Cancel();
+        std::string is;
+        if (end == End::Close) {
+          std::atomic<bool> closed{false};
+          Thread closes([&] { query.Close(), closed = true; });  // It waits for the steps.
+          while (!closed) order->RunAll(), std::this_thread::yield();
+          closes.join();
+        } else {
+          is = result(query);
+          query.Close();
+        }
+        waited += src->WakeDroppedOnCancel() || src->HasWake();
+        auto wake = src->TakeWake();
+        if (wake_is == Wake::CalledLater) wake.Wake();
+        wake = {};
+        order->RunAll();
+        const bool right = end == End::Limit ? is == "1 rows" : end == End::Error ? is.find("overflow") != std::string::npos : is == (end == End::Cancel ? "query cancelled" : "");
+        CHECK_MSG(right, is + ", end " + std::to_string(static_cast<int>(end)) + ", wake " + std::to_string(static_cast<int>(wake_is)) + ", steps " + std::to_string(steps));
+        CHECK(src->Cancelled() || !src->PollCount());
+        CHECK(rt->stats().held_bytes == 0 && rt->stats().active_reserved_bytes == 0);
+      }
+      CHECK(waited > 10);
+    }
+  }
+}
+
 void TestGroupedLimitStopsParkedPollWait() {
   // 1. Grouped poll-source + LIMIT 1 with StartPublish must retire any parked sibling poll wait
   // without needing another wake (both direct GroupBy+Limit and multi-stage GroupBy -> downstream Limit).
@@ -1234,6 +1332,7 @@ int main() {
   RUN(TestReservationAndWakeContracts);
   RUN(TestConcurrentWakeAndNoRepollAfterFailure);
   RUN(TestPollSourceContextReduction);
+  RUN(TestEndsWhileASourceWaits);
   RUN(TestGroupedLimitStopsParkedPollWait);
   if (g_failures) {
     std::cerr << g_failures << " failure(s)\n";
