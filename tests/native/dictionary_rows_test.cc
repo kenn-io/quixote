@@ -290,6 +290,8 @@ void LongTextsDoNotMakeShortSteps() {
 void SortsByRanks(size_t threads) {
   const auto directory = MakeTestDirectory("dictionary-rows");
   auto runtime = MakeTestRuntime({threads, 1, uint64_t{1} << 30, directory});
+  // So short steps that the threads share the work on the entries, and then that on the rows.
+  const auto steps = std::exchange(detail::sort_step_rows, detail::SortStepRows{.order = 32});
   {
     // Each batch has dictionaries of its own, where a word can be null and can be there twice.
     const Coded coded({.rows = 3000, .batches = 4, .words = 40}, 5);
@@ -306,12 +308,12 @@ void SortsByRanks(size_t threads) {
     // If there are ranks, and then no memory for an index of the rows, the ranks go and the sort begins again with the texts. It has no
     // directory to write to.
     const Both both(coded, MakeTestRuntime({threads, 1, uint64_t{1} << 30}));
-    const auto steps = std::exchange(detail::sort_step_rows, detail::SortStepRows{.refuses_ranked = true});
+    detail::sort_step_rows.refuses_ranked = true;
     const auto before = detail::SortsWithRanks().load();
     both.Check("SELECT d, e, i FROM t ORDER BY d DESC NULLS FIRST, i");
-    detail::sort_step_rows = steps;
     CHECK(detail::SortsWithRanks().load() == before + 1);
   }
+  detail::sort_step_rows = steps;
   std::error_code ignored;
   std::filesystem::remove_all(directory, ignored);
 }
