@@ -4962,9 +4962,9 @@ Relation CombineSetOp(PlannerState& st, const SetOpAst& op, Relation left, Relat
     // A bare NULL arm becomes a NULL of the target type; casting its placeholder Int32
     // would fail for types such as DATE.
     const auto as_target = [&](const ColumnRef& c, BoundVal& side) {
-      // Also if it has the right type by chance: that of a parameter is a guess until something decides it.
-      if (c.untyped_parts) RecordUntypedParams(st, c.untyped_parts, target, open);
       if (with_parts && (c.untyped_null || c.type != target)) return CastTo(st, std::move(side), target, op.pos, false, open).expr;
+      // It can have the right type by chance: that of a parameter is a guess until something decides it.
+      if (c.untyped_parts) RecordUntypedParams(st, c.untyped_parts, target, open);
       return c.untyped_null ? RewriteUntypedNullExpr(BareNullOf(c), target) : SqlCast(Col(c.physical), c.type, target, op.pos);
     };
     lproj.push_back(as_target(lc, sides[0]).Alias(name));

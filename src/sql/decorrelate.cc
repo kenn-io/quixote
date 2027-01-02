@@ -2122,7 +2122,8 @@ BoundVal CastTo(PlannerState& st, BoundVal val, Type target, Position pos, bool 
   if (open) RecordParamDefault(st, val, target);
   else RecordParamType(st, val, target);
   if (val.untyped_parts && !val.is_untyped_null && target.is_nested()) {
-    RecordUntypedParams(st, val.untyped_parts, target, open);
+    // What is known of a value already stays, also if the cast makes something else of it.
+    RecordUntypedParams(st, val.untyped_parts, ResolveUntyped(val.type, val.untyped_parts, target), open);
     const detail::PlaceScope here(PlaceOf(pos));
     return {CastUntyped(val.expr, val.type, val.untyped_parts, target, try_cast), target, false, nullptr, {}, val.has_param};
   }

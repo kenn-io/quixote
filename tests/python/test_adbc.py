@@ -648,6 +648,8 @@ def test_a_parameter_inside_of_a_value_takes_its_type_from_the_other_query_of_a_
                            ("(SELECT [?] AS l UNION ALL SELECT [[]]) UNION ALL SELECT [[[]]]", [pa.list_(pa.field("item", pa.list_(pa.field("item", pa.int32()))))]),
                            # The whole map is a parameter, and not one of its entries.
                            ("SELECT map_entries(coalesce(?, MAP {'k': NULL}))::STRUCT(key TEXT, value TEXT)[] AS e", [pa.map_(pa.string(), pa.int32())]),
+                           # A cast says only what nothing else has said.
+                           ("SELECT coalesce(?, {'a': 1, 'b': NULL})::STRUCT(a TEXT, b TEXT) AS r", [pa.struct([("a", pa.int64()), ("b", pa.string())])]),
                            # Nor what b is, but what a is.
                            ("(SELECT ? AS r UNION ALL SELECT {'a': NULL, 'b': NULL}) UNION ALL SELECT {'a': 'x', 'b': NULL}", [pa.struct([("a", pa.string()), ("b", pa.int32())])])):
             assert cur.adbc_prepare(sql).types == kinds, sql
