@@ -7033,7 +7033,8 @@ std::shared_ptr<const JoinPlan> BindJoin(JoinChild left, JoinChild right,
     auto x = KeyIndex(a, left_keys[i]), y = KeyIndex(b, right_keys[i]);
     if (a.fields[x].type.is_nested()) throw EngineError(ErrorCode::Type, "nested join keys are unsupported");
     if (a.fields[x].type != b.fields[y].type)
-      throw EngineError(ErrorCode::Invalid, "join key types must match");
+      throw EngineError(ErrorCode::Invalid, "join key types must match: " + left_keys[i] + " is " + a.fields[x].type.ToString() + " on the left, and " +
+          right_keys[i] + " is " + b.fields[y].type.ToString() + " on the right. Cast one of them");
     plan->left_keys.push_back(x);
     plan->right_keys.push_back(y);
   }

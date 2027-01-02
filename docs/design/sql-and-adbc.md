@@ -364,6 +364,12 @@ Parquet helpers in `include/quixote/parquet.h`:
     inner join, whose tables join the inner region around it. `OutcomesWithNulls`
     decides this from a list of operators that are null for a null operand.
     Anything else, such as `coalesce` or `CASE`, counts as possibly true.
+  - A `LEFT` or `RIGHT JOIN` becomes an anti join if `WHERE` leaves only the rows without
+    a match, as in `A LEFT JOIN B ON A.k = B.k WHERE B.k IS NULL`. The columns of the
+    other side are then typed `NULL`s above it. In a row with a match, a column is not
+    `NULL` if its input has no `NULL` there, or if `ON` is not true for one. The join
+    stays as it is if that could hide an error: of `ON`, of the other side, or of the
+    condition that decides and those before it. This does not apply to `FULL` and `ASOF`.
   - A conjunct that can fail only goes below the join when it would have seen each
     row of that side above it: the join keeps them all, and no earlier conjunct
     stays above. In the same way, the `ON` of a join that `WHERE` changed to another

@@ -32,6 +32,12 @@ __all__ = [
     "tables", "union_all", "unregister",
 ]
 
+
+def __getattr__(name: str) -> object:
+    hint = ". Count rows with quixote.count_rows()" if name == "count" else ""
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}{hint}", name=name)
+
+
 _state_lock = threading.Lock()
 _default_runtime: Runtime | None = None
 _default_session: Session | None = None
