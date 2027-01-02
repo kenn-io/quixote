@@ -49,6 +49,8 @@ struct SortStepRows {
   // A sort that just misses its memory divides its batches to write only the last rows to disk. To divide smaller batches than this, on
   // average, takes longer than to write all rows. So it does that then.
   std::size_t divided = 32 << 10;
+  // For tests: once the texts of the keys have their ranks (see TextRanks), the first index for the rows gets no memory.
+  bool refuses_ranked = false;
 };
 // The rows in a sample, one of every `stride`. Each lies somewhere else in its stretch of rows. Otherwise a key that repeats
 // at the same distance could show the sample only one of its values.

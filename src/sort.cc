@@ -933,6 +933,7 @@ class SortState {
         emit_collected_(collected_resource_.get()),
         emit_ring_(resource_.get()),
         emit_resources_(resource_.get()), sources_(budget_->state()), emit_chunk_rows_(std::max<std::size_t>(1, steps.output)) {
+    refuses_ranked_ = steps.refuses_ranked;
     if (!input_->channel) throw EngineError(ErrorCode::Internal, "sort requires a stage channel");
     heap_ = plan_->row_limit && *plan_->row_limit <= steps.heap;
     if (resource_->ledger()->spill) {
@@ -1086,7 +1087,13 @@ class SortState {
         return OrderStep(query);
       } catch (const EngineError& error) {
         if (error.code() != ErrorCode::ResourceLimit) throw;
-        // Others can have taken memory since the sort looked. Without rows there is nothing to write.
+        // Others can have taken memory since the sort looked. What it does not need goes first, and it begins again with the texts.
+        if (text_ranks_) {
+          keys_.reset();
+          text_ranks_.reset();
+          return InvokeResult::Ready;
+        }
+        // Without rows there is nothing to write.
         if (external_ && !heap_ && !external_->flush && cut_.rows) {
           ForgetOrder();
           WriteAll();
@@ -1206,6 +1213,7 @@ class SortState {
         if (text_ranks_ && !text_ranks_->done()) return InvokeResult::Ready;
         keys_.emplace(resource_.get(), text_ranks_ ? text_ranks_->keys() : std::span<const KeyOrder::Key>(order_keys_), RunBatches(), std::span<const uint64_t>(batch_numbers_), order_rows_);
       }
+      if (text_ranks_ && std::exchange(refuses_ranked_, false)) throw EngineError(ErrorCode::ResourceLimit, "a test has no memory for an index");
       const auto status = keys_->Step(order_.rows, parallel);
       if (keys_->has_index()) claims_.Needs(0);
       if (status == KeyOrder::Status::Parallel) return share(*keys_);
@@ -3695,6 +3703,7 @@ class SortState {
   std::vector<KeyOrder::Key> order_keys_;
   std::unique_ptr<TextRanks> text_ranks_;  // Until the rows are in order.
   bool asked_for_ranks_ = false;
+  bool refuses_ranked_ = false;  // See SortStepRows.
   std::optional<KeyOrder> keys_;
   std::atomic<std::size_t> order_available_{0}, order_remaining_{0};
   std::vector<std::size_t> order_slices_;  // For each context, one more than the slice it works on.
