@@ -126,6 +126,22 @@ def test_rows_without_a_condition_keep_their_order():
             assert next(iter(stream)).to_arrow()["id"][0].as_py() == 0
 
 
+def test_least_and_greatest_texts_of_groups_with_several_dictionaries():
+    """Each batch has its own dictionary, with the entries in another order, one of them twice and one a NULL."""
+    words = ["abcdefgh-2", "abcdefgh-10", "b", "", None, "b"]
+    batches = [pa.DictionaryArray.from_arrays(pa.array([(i * 7 + turn) % 6 if i % 11 else None for i in range(200)], pa.int32()), pa.array(words[turn:] + words[:turn])) for turn in range(3)]
+    codes, plain = pa.chunked_array(batches), pa.chunked_array([batch.cast(pa.string()) for batch in batches])
+    keys = [i % 4 for i in range(600)]
+    with make_runtime(cpu_threads=2) as runtime, qe.Session(runtime) as session:
+        session.register("codes", pa.table({"k": keys, "t": codes}))
+        session.register("plain", pa.table({"k": keys, "t": plain}))
+        answers = [pa.table(session.sql(f"SELECT k, min(t) AS a, max(t) AS b, count(t) AS n FROM {name} GROUP BY k ORDER BY k").collect()).to_pylist() for name in ("codes", "plain")]
+    assert answers[0] == answers[1]
+    for k, row in enumerate(answers[0]):
+        texts = [text for key, text in zip(keys, plain.to_pylist(), strict=True) if key == k and text is not None]
+        assert row == {"k": k, "a": min(texts), "b": max(texts), "n": len(texts)}
+
+
 def test_numbers_are_not_copied():
     numbers = pa.table({"id": pa.array(range(100), pa.int64())})
     with make_runtime(cpu_threads=2) as runtime, qe.Session(runtime) as session:
