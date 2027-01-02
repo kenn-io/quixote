@@ -34,7 +34,8 @@ def test_with_columns_adds_at_the_end_and_replaces_in_place(trips):
     assert rows(added)["double"] == [20, 40, 60, 80, 100, 120]
     assert rows(added)["total"] == [11, 22, None, 44, 55, 66]
     # Both read the columns as they were before.
-    swapped = trips.with_columns(fare=col("tip"), tip="fare", one=1)
+    swapped = trips.with_columns(one=1, tip="fare", fare=col("tip"))
+    assert swapped.schema.names == ("zone", "fare", "tip", "one")
     assert rows(swapped.head(2)) == {"zone": ["b", "a"], "fare": [1, 2], "tip": [10, 20], "one": [1, 1]}
     assert trips.with_columns().schema == trips.schema
 
@@ -82,12 +83,14 @@ def test_keywords_name_the_outputs_of_select_and_agg(trips):
 
 
 def test_sort_takes_sort_keys(trips):
-    by_zone = trips.sort(qe.SortKey("zone", descending=True), "fare")
-    assert rows(by_zone)["fare"] == [40, 60, 10, 30, 20, 50]
+    # The fares are 10, 20, 30, 0, 10 and 20, so those of zone a have to change places.
+    by_zone = trips.with_columns(fare=col("fare") % 40).sort(qe.SortKey("zone", descending=True), "fare")
+    assert rows(by_zone)["fare"] == [0, 20, 10, 30, 10, 20]
     assert rows(trips.sort(qe.SortKey("tip", descending=True, nulls_first=True)))["tip"] == [None, 6, 5, 4, 2, 1]
-    for other in ({"descending": True}, {"descending": [True, False]}, {"nulls_first": True}):
+    for other in ({"descending": True}, {"descending": False}, {"descending": [True, False]}, {"nulls_first": True}, {"nulls_first": False}):
         with pytest.raises(ValueError, match="or in each SortKey, not both"):
-            trips.sort(qe.SortKey("zone"), "fare", **other)
+            trips.sort(qe.SortKey("zone", descending=True, nulls_first=True), "fare", **other)
+    assert rows(trips.sort("tip", descending=None, nulls_first=None))["tip"] == rows(trips.sort("tip"))["tip"] == [1, 2, 4, 5, 6, None]
     with pytest.raises(TypeError, match="column names or SortKey objects"):
         trips.sort(col("zone"))
 

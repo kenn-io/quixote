@@ -1727,7 +1727,7 @@ void Bind(nb::module_& module) {
     }, "expressions"_a, nb::kw_only(), "partition_by"_a = nb::none(), "order_by"_a = nb::none(),
        "frame"_a = nb::none(),
        "Append named window functions over a partition, optional ordering and frame.")
-    .def("sort", [](const PyQuery& self, nb::args names, nb::object descending, bool nulls_first) {
+    .def("sort", [](const PyQuery& self, nb::args names, nb::object descending, std::optional<bool> nulls_first) {
       std::vector<SortKey> keys;
       bool own_order = false;
       for (nb::handle name : names) {
@@ -1735,15 +1735,17 @@ void Bind(nb::module_& module) {
           keys.push_back(nb::cast<SortKey>(name));
           own_order = true;
         } else if (PyUnicode_Check(name.ptr())) {
-          keys.push_back({Text(name), false, nulls_first});
+          keys.push_back({Text(name), false, nulls_first.value_or(false)});
         } else throw nb::type_error("sort keys must be column names or SortKey objects");
       }
       if (own_order) {
-        if (nulls_first || descending.ptr() != Py_False)
+        if (nulls_first || !descending.is_none())  // Also a False, which could contradict a key.
           throw nb::value_error("sort() takes descending and nulls_first either for all keys or in each SortKey, not both");
         return std::make_unique<PyQuery>(self.value->Sort(std::move(keys)), self.session);
       }
-      if (PyBool_Check(descending.ptr())) {
+      if (descending.is_none()) {
+        // All of them ascend.
+      } else if (PyBool_Check(descending.ptr())) {
         for (auto& key : keys) key.descending = descending.ptr() == Py_True;
       } else {
         nb::object directions = nb::steal(PySequence_Fast(descending.ptr(), "descending must be a bool or a sequence of bools"));
@@ -1757,8 +1759,9 @@ void Bind(nb::module_& module) {
         }
       }
       return std::make_unique<PyQuery>(self.value->Sort(std::move(keys)), self.session);
-    }, "by"_a, nb::kw_only(), "descending"_a = false, "nulls_first"_a = false,
-       "Stable sort by column names. A sequence of directions must match the keys. A SortKey has its own direction.\nConsumes all input before output. A sort that does not fit the query budget needs a spill directory.")
+    }, "by"_a, nb::kw_only(), "descending"_a = nb::none(), "nulls_first"_a = nb::none(),
+       "Stable sort by column names, ascending and with nulls last unless the options say otherwise. A sequence of directions\n"
+       "must match the keys. A SortKey has its own options, and then there can be none for all keys.\nConsumes all input before output. A sort that does not fit the query budget needs a spill directory.")
     .def("explain", [](const PyQuery& self) { return self.value->Explain(); },
          "Describe the bound plan without pulling source batches.")
     .def("sink_parquet", [](const PyQuery& self, nb::handle path,
