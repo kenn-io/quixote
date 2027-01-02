@@ -34,6 +34,9 @@ def struct(**fields):
     ("SELECT x, upper($2) AS b FROM (SELECT $1 AS x) l JOIN (SELECT $2 AS x) r USING (x)", pa.string()),
     ("SELECT x FROM (SELECT $1 AS x) l SEMI JOIN (SELECT $2 AS x) r USING (x) WHERE upper($2) IS NULL", pa.string()),
     ("SELECT x FROM (SELECT $1 AS x) l ANTI JOIN (SELECT $2 AS x) r USING (x) WHERE upper($2) IS NULL", pa.string()),
+    ("VALUES ($1, upper($1)), ($2, 'x')", pa.string()),
+    ("SELECT coalesce($1, $2) AS a, coalesce($1, [NULL]) AS b", pa.list_(pa.field("item", pa.int32()))),
+    ("SELECT coalesce($1, $2) AS a, coalesce($1, {'a': 'x', 'b': NULL}) AS b", struct(a=pa.string(), b=pa.int32())),
     # hex takes more than texts. They are only its first choice.
     ("SELECT coalesce($1, $2) AS a, hex($1) AS b", pa.string()),
 ])
@@ -96,6 +99,14 @@ def test_two_parameters_that_each_have_two_places(cursor):
         assert cursor.adbc_prepare(sql).types == kinds, sql
         cursor.execute(sql, (None,) * len(kinds))
         assert cursor.fetchall()[0][:2] == ({"a": 1.0, "b": None}, {"a": 2.5, "b": "x"}), sql
+
+
+def test_an_integer_if_the_guess_does_not_fit(cursor):
+    """The guess for hex() is a text, but it takes numbers too."""
+    sql = "SELECT $1 = ANY($2) AS a, hex($1) AS b, coalesce($2, [CAST(1 AS INTEGER)]) AS c"
+    assert cursor.adbc_prepare(sql).types == [pa.int32(), pa.list_(pa.field("item", pa.int32()))]
+    cursor.execute(sql, (10, None))
+    assert cursor.fetchall() == [(False, "A", [1])]
 
 
 def test_places_that_take_no_common_type_are_refused(cursor):

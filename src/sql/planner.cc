@@ -583,6 +583,7 @@ Relation PlanValues(PlannerState& st, const std::vector<std::vector<ExprAst>>& r
       for (size_t r = 0; r < bound_rows.size(); ++r) {
         CollectUntypedParams(bound_rows[r][c], col_untyped_params);
       }
+      if (col_untyped_params.size() > 1) st.types_depend = true;
     }
     const Type fallback =
         (!col_untyped_params.empty() && st.inferred_params && st.params.empty()) ? st.placeholder_type : Type::Int32;
@@ -6904,11 +6905,12 @@ std::vector<std::optional<Type>> PlanForTypesAs(
         ++open;
       }
     }
-    for (size_t i = 0; !more && open > 1 && i < given.size(); ++i) {
-      if (given[i] || !last.types[i] || last.types[i]->is_nested() || *last.types[i] == Type::Int32) continue;
-      given[i] = typed_null(last.types[i]);
-      more = true;
-    }
+    for (const bool nested : {false, true})  // A list or a struct can have open parts, which another guess can fill.
+      for (size_t i = 0; !more && open > 1 && i < given.size(); ++i) {
+        if (given[i] || !last.types[i] || last.types[i]->is_nested() != nested || *last.types[i] == Type::Int32) continue;
+        given[i] = typed_null(last.types[i]);
+        more = true;
+      }
     if (!more || !open) break;
     try {
       auto next = FindTypes(statement, session, stmt, tables, &given, resolver, nullptr);
@@ -6951,6 +6953,11 @@ std::vector<std::optional<Type>> PlanForTypesAs(
     if (rest) break;
     if (plans(types)) return types;
   }
+  // An INTEGER can fit where a guess does not. The guess for hex($1) is a text, but hex takes numbers too.
+  auto integers = found.types;
+  for (size_t i = 0; i < integers.size(); ++i)
+    if (!found.certain[i] && integers[i] && !integers[i]->is_nested()) integers[i] = Type::Int32;
+  if (integers != found.types && plans(integers)) return integers;
   return found.types;
 }
 }  // namespace
