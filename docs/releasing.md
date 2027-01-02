@@ -215,6 +215,9 @@ After that commit, only documents, examples, tests and the version may change, a
   same code as those of a run of `wheels.yml` at the same commit. The files themselves always differ, because they have times inside.
 - **What the changelog says about behavior:** `claims.py` prints what a release answers where something has changed. Run it with the last
   release and with the new wheel, and compare. Each line that differs has to be in the changelog. Add the cases of the new release first.
+- **The same question in other words:** `changed_queries.py OLD NEW TABLES` asks about twenty questions in several ways each, over tables of
+  TPC-H as they are, in random order, with gaps in the keys, with `DECIMAL` keys and with NULLs. It finds what is slower than in the last
+  release, and ways that do not agree. Run it before each freeze. With `--parallel 3` and 24 free processors it takes two to three minutes.
 - **Old numbers in the guide:** `check_site.py FOLDER --mentions <last version>` shows where the website still names the last release.
 - **If a job of the publish run fails,** read why. Only a fault of the machine may be answered with `gh run rerun RUN --failed`, once, and
   then step 4 again. The tag stays where it is. Repair anything else on `main` and release it as the next version.
