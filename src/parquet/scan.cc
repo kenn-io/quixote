@@ -2178,6 +2178,7 @@ class Plan final : public ScanPlan {
       high = known ? std::max(high, by.second) : by.second;
       known = true;
     };
+    const FileLayout& first = file ? static_cast<const FileLayout&>(metadata) : bound->parts.front()->layout;
     const bool any = std::ranges::find(survives, true) != survives.end();
     const bool all = step == 1 && !positions && out.surviving_groups == out.total_groups;
     // If all row groups are left, each footer says it at once.
@@ -2198,7 +2199,7 @@ class Plan final : public ScanPlan {
     for (size_t c = 0; c < ncols; ++c) {
       const auto& type = metadata.schema.fields[c].type;
       if (!wanted[c] || !HasIntegerBounds(type)) continue;
-      keep(c);  // Others ask for its ranges too.
+      if (HasIntegerBounds(type, first.encodings[c])) keep(c);  // Others ask for its ranges too.
       if (ScanColumnStats together; all && of_all(c, type, together)) {
         out.columns[c] = together;
         continue;

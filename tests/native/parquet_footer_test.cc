@@ -1048,6 +1048,7 @@ void TheFootersTogetherDecideAsEach(const std::string& dir) {
   WriteParquet(session.Sql("SELECT CASE WHEN i // 20 = 5 THEN 7 + i % 2 ELSE i * 7 % 20 END AS spread, i AS sorted, "
                            "CASE WHEN i // 20 <> 3 AND i % 3 > 0 THEN i * 7 % 20 END AS some, "
                            "CASE WHEN i // 20 = 8 THEN 0.5 ELSE (i * 7 % 20)::DOUBLE END AS real, "
+                           "CASE WHEN i // 20 = 9 THEN CASE WHEN i % 2 = 0 THEN 'NaN'::DOUBLE END ELSE (i * 7 % 20)::DOUBLE END AS gaps, "
                            "CASE WHEN i // 20 = 4 THEN 'same' ELSE 'text ' || (i * 7 % 20) END AS text, "
                            "DATE '2026-01-01' + (i * 7 % 20)::INTEGER AS day, ((i * 7 % 20) / 10)::DECIMAL(20, 1) AS price FROM range(240) AS r(i)"),
                path, {.row_group_rows = 20, .page_rows = 20});
@@ -1060,6 +1061,7 @@ void TheFootersTogetherDecideAsEach(const std::string& dir) {
            {"sorted = 77", 1}, {"sorted < 50", 3}, {"sorted >= 0", 12}, {"sorted < 50 AND spread = 3", 3}, {"sorted < 50 OR spread = 3", 11},
            {"some IS NULL", 12}, {"some IS NOT NULL", 11}, {"some < 100", 11}, {"spread IS NULL", 0}, {"spread IS NOT NULL", 12},
            {"real > 0.5", 11}, {"real = 0.5", 12}, {"real < 0.0", 0},
+           {"gaps < 100.0", 11}, {"gaps > 5.0", 12}, {"substr(text, 1, 4) = 'text'", 11},
            {"text = 'text 11'", 11}, {"text LIKE 'text%'", 11}, {"text NOT LIKE 'same%'", 11}, {"text <> 'same'", 11},
            {"day < DATE '2026-01-05'", 12}, {"day = DATE '2025-12-31'", 0}, {"price >= 1.9", 12}, {"price > 1.9", 0}}) {
     const auto query = session.Sql("SELECT count(*) AS n FROM t WHERE " + condition);

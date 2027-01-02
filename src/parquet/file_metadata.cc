@@ -1141,11 +1141,21 @@ struct StatsOfFilters {
 };
 }  // namespace
 
+// Whether a condition reads a part of a text. A bound that is cut inside of a character says nothing about that, and the one of each row group
+// has to be looked at.
+static bool ReadsPartOfText(const BoundExpr& expr) {
+  CheckStack();
+  const auto reads = [](const auto& part) { return part && ReadsPartOfText(*part); };
+  return expr.op == Op::Substr || expr.op == Op::Left || reads(expr.left) || reads(expr.right) || reads(expr.otherwise) || std::ranges::any_of(expr.fields, reads);
+}
+
+// Whether a condition can be tested by statistics at all depends on its form alone. So one that is dropped here has an answer in each row group,
+// and could not have kept the conditions behind it from counting, see Excluding().
 std::vector<std::shared_ptr<const BoundExpr>> ThatMayExclude(const FileLayout& file, std::span<const size_t> filters,
                                                               std::span<const std::shared_ptr<const BoundExpr>> predicates) {
   std::vector<std::shared_ptr<const BoundExpr>> out(predicates.begin(), predicates.end());
   std::erase_if(out, [&](const auto& expr) {
-    bool known = true;
+    bool known = !ReadsPartOfText(*expr);
     VisitColumnRefs(*expr, [&](size_t slot) {
       const auto* together = file.columns->TogetherOf(filters[slot]);
       known = known && together && together->shared;
@@ -2983,7 +2993,8 @@ static FooterColumns::Together Combine(const FooterColumns::Source& source, std:
     any_without |= range.null_count == 0;
     any_unknown |= range.null_count < 0;
     any_without_nan |= range.nan_count == 0;
-    comparable = comparable && range.null_count != rows[g] && fits(range.lower) && fits(range.upper);
+    const bool only_nan = range.null_count >= 0 && range.nan_count == rows[g] - range.null_count;  // Or only NULLs.
+    comparable = comparable && range.null_count != rows[g] && !only_nan && fits(range.lower) && fits(range.upper);
     if (!comparable) continue;
     if (range.lower && (!shared.lower || less(*shared.lower, *range.lower))) shared.lower = range.lower;
     if (range.upper && (!shared.upper || less(*range.upper, *shared.upper))) shared.upper = range.upper;
