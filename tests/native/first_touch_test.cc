@@ -1,0 +1,64 @@
+// SPDX-License-Identifier: MIT
+#include "first_touch.h"
+#include "check.h"
+#include <algorithm>
+#include <thread>
+#include <vector>
+
+using quixote::detail::FirstTouch;
+
+namespace {
+std::vector<size_t> Offsets(size_t step, size_t bytes) {
+  std::vector<size_t> offsets;
+  FirstTouch::ForPages(step, bytes, [&](size_t offset) { offsets.push_back(offset); });
+  return offsets;
+}
+
+void TouchesEachPage() {
+  CHECK(FirstTouch::Steps(1) == 2);
+  CHECK(Offsets(0, 1) == std::vector<size_t>{0});
+  CHECK(Offsets(1, 1) == std::vector<size_t>{0});
+
+  // One byte more than 4 MiB: a page in each of three large ones, then the page of the last byte, then what is before it.
+  constexpr size_t kBytes = (size_t{4} << 20) + 1;
+  CHECK(FirstTouch::Steps(kBytes) == 3 + 65);
+  CHECK(Offsets(0, kBytes) == std::vector<size_t>{0});
+  CHECK(Offsets(1, kBytes) == std::vector<size_t>{2097152});
+  CHECK(Offsets(2, kBytes) == std::vector<size_t>{4194304});
+  CHECK(Offsets(3, kBytes) == std::vector<size_t>{4194304});
+  CHECK(Offsets(4, kBytes).front() == 4194304 - 65536);
+  std::vector<int> visits(1025);
+  for (size_t step = 3; step < 68; ++step)
+    for (const auto offset : Offsets(step, kBytes)) {
+      CHECK(offset % 4096 == 0);
+      ++visits.at(offset / 4096);
+    }
+  CHECK(std::ranges::all_of(visits, [](int count) { return count == 1; }));
+}
+
+// Each thread writes its share of the values, which lie all over the array, while others may still touch it.
+void KeepsWhatThreadsWrite() {
+  constexpr uint32_t kValues = 100000, kThreads = 4;
+  std::vector<uint32_t> memory(kValues + 2, 7);
+  const std::span values(memory.data() + 1, kValues);
+  FirstTouch touch;
+  std::vector<std::jthread> threads;
+  for (uint32_t thread = 0; thread < kThreads; ++thread)
+    threads.emplace_back([&, thread] {
+      touch.Share(values);
+      for (uint32_t i = kValues; i-- > 0;)
+        if (i % 8 == thread) std::atomic_ref(values[i]).store(i, std::memory_order_relaxed);
+    });
+  threads.clear();
+  for (uint32_t i = 0; i < kValues; ++i) CHECK(values[i] == (i % 8 < kThreads ? i : 7));
+  CHECK(memory.front() == 7 && memory.back() == 7);
+
+  FirstTouch none;
+  none.Share({});
+}
+}  // namespace
+
+int main() {
+  TouchesEachPage();
+  KeepsWhatThreadsWrite();
+}
