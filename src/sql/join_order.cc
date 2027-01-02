@@ -788,10 +788,11 @@ Relation OrderAndExecuteInnerJoins(PlannerState& st,
     for (size_t i = 0; i < n; ++i) leaf_stats[i] = EstimateQueryStats(leaves[i].query, compared[i], true);
   }
   // To look into a file takes longer. If only one table is large, the join keeps the others anyway.
-  if (second >= static_cast<double>(RowsWorthALook().load(std::memory_order_relaxed)))
+  const auto large = [least = static_cast<double>(RowsWorthAFileLook().load(std::memory_order_relaxed))](const QueryStats& leaf) { return leaf.rows_to_read >= least; };
+  if (std::ranges::count_if(leaf_stats, large) >= 2)
     for (size_t i = 0; i < n; ++i) {
-      if (!leaf_stats[i].has_parquet_probe || !filtered(leaf_stats[i])) continue;
-      leaf_stats[i] = EstimateQueryStats(leaves[i].query, compared[i], true, true);
+      if (!leaf_stats[i].has_parquet_probe || !filtered(leaf_stats[i]) || !large(leaf_stats[i])) continue;
+      leaf_stats[i] = EstimateQueryStats(leaves[i].query, compared[i], true, &st.statement.file_looks);
       if (leaf_stats[i].seen.first) leaves[i].query = detail::QueryAccess::WithSeen(leaves[i].query, leaf_stats[i].seen);
     }
   // The number of values of a column, if somebody has counted them. Otherwise it is a guess, as for the key of a grouping.

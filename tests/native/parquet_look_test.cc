@@ -60,12 +60,16 @@ struct Trips {
 };
 
 struct FewRowsMatter {
-  FewRowsMatter() { sql::RowsWorthALook() = 1000; }
-  ~FewRowsMatter() { sql::RowsWorthALook() = rows, sql::MemoryOfFileLook() = memory; }
-  const uint64_t rows = sql::RowsWorthALook(), memory = sql::MemoryOfFileLook();
+  FewRowsMatter() { sql::RowsWorthAFileLook() = 6000; }
+  ~FewRowsMatter() { sql::RowsWorthAFileLook() = rows, sql::MemoryOfFileLook() = memory; }
+  const uint64_t rows = sql::RowsWorthAFileLook(), memory = sql::MemoryOfFileLook();
 };
 
-double Guess(Session& session, const std::string& sql, bool files = true) { return sql::EstimateQueryStats(session.Sql(sql), {}, true, files).rows; }
+double Guess(const Query& query, bool files = true) {
+  sql::FileLooks looks;
+  return sql::EstimateQueryStats(query, {}, true, files ? &looks : nullptr).rows;
+}
+double Guess(Session& session, const std::string& sql, bool files = true) { return Guess(session.Sql(sql), files); }
 
 // Each refund has one trip. A join that expects as many of both can keep any of them, so it is tried both ways round.
 void TheFewAreKept(const std::shared_ptr<Runtime>& runtime, const Trips& trips) {
@@ -154,7 +158,7 @@ void NothingFailsWhilePlanning(const std::shared_ptr<Runtime>& runtime, const Tr
   const auto usual = Guess(session, sql, false), seen = Guess(session, sql);
   CHECK(seen < usual / 10);
   const auto planned = session.Sql(sql);
-  const auto guess = [&] { return sql::EstimateQueryStats(planned, {}, true, true).rows; };
+  const auto guess = [&] { return Guess(planned); };
 
   // A page does not fit into the memory that a look may take.
   sql::MemoryOfFileLook() = 1000;
@@ -226,12 +230,36 @@ void FilesOfTheApplication(const std::shared_ptr<Runtime>& runtime, const Trips&
   CHECK(reads == before);
 }
 
+// The planner looks at most eight times for a statement, and not again for the same conditions on the same scan.
+void OneLookForEach(const std::shared_ptr<Runtime>& runtime, const Trips& trips) {
+  Session session(runtime, 256 << 20);
+  trips.Open(session, "months");
+  const auto query = session.Sql("SELECT * FROM trips WHERE total < 0"), other = session.Sql("SELECT * FROM trips WHERE miles > 20");
+  sql::FileLooks looks;
+  const auto first = sql::EstimateQueryStats(query, {}, true, &looks).rows;
+  CHECK(looks.done.size() == 1 && sql::EstimateQueryStats(query, {}, true, &looks).rows == first && looks.done.size() == 1);
+  (void)sql::EstimateQueryStats(other, {}, true, &looks);
+  CHECK(looks.done.size() == 2);
+  while (looks.done.size() < sql::FileLooks::kMost) looks.done.push_back({});
+  CHECK(sql::EstimateQueryStats(query, {}, true, &looks).rows == first);
+  CHECK(sql::EstimateQueryStats(session.Sql("SELECT * FROM trips WHERE fare > 90"), {}, true, &looks).rows == Guess(session, "SELECT * FROM trips WHERE fare > 90", false));
+  // Ten tables. Their conditions differ, so eight are looked at.
+  std::string from = "trips AS t0", where = "t0.total > 0";
+  for (int i = 1; i < 10; ++i) {
+    const auto name = "t" + std::to_string(i);
+    from += " JOIN trips AS " + name + " ON t0.id = " + name + ".id", where += " AND " + name + ".total > " + std::to_string(i);
+  }
+  CHECK(Count(session.Sql("SELECT count(*) AS n FROM " + from + " WHERE " + where).Explain(), " rows that the planner has seen passed)") == 8);
+}
+
 // A plan says which numbers come from rows that the planner has seen.
 void PlansSayIt(const std::shared_ptr<Runtime>& runtime, const Trips& trips) {
   Session session(runtime, 256 << 20);
   trips.Open(session, "months");
   const auto join = session.Sql("SELECT count(*) AS n FROM trips AS a JOIN trips AS b ON a.id = b.id + 1 WHERE a.total < 0 AND b.total > 0").Explain();
   CHECK(Count(join, " -> filter (") == 2 && Count(join, " rows that the planner has seen passed)") == 2);
+  // The footers leave too few rows of one table, so the query is short.
+  CHECK(Count(session.Sql("SELECT count(*) AS n FROM trips AS a JOIN trips AS b ON a.id = b.id WHERE a.total < 0 AND b.total > 0 AND b.id BETWEEN 5 AND 70").Explain(), "the planner") == 0);
   // A single large table gives no choice, and a join of a small one neither.
   CHECK(Count(session.Sql("SELECT count(*) AS n FROM trips WHERE total < 0").Explain(), "the planner") == 0);
   session.Execute("CREATE TABLE places AS SELECT range AS place, 'place ' || range AS name FROM range(250)");
@@ -250,6 +278,7 @@ int main() {
   RUN(NothingFailsWhilePlanning(runtime, trips));
   RUN(DamagedPages(runtime, trips));
   RUN(FilesOfTheApplication(runtime, trips));
+  RUN(OneLookForEach(runtime, trips));
   RUN(PlansSayIt(runtime, trips));
   return 0;
 }

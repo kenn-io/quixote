@@ -18,6 +18,7 @@
 #include "active_statement.h"
 #include "plan_work.h"
 #include "sql/ast.h"
+#include "sql/cardinality.h"
 #include "sql/catalog.h"
 #include "sql/host_write.h"
 #include "sql/types.h"
@@ -281,6 +282,7 @@ struct StatementFileCache {
 // so does a statement whose parameters get their types. It ends with the last planning. The statement itself
 // lives until it has run, and the snapshot would keep dropped tables in memory for that long.
 struct StatementState {
+  FileLooks file_looks;  // All passes of the planner share what one has seen.
   // `ast` is null if nobody wrote the statement. `time_us` is its time, or now.
   StatementState(const detail::ActiveStatement& active, const StatementAst* ast, std::optional<int64_t> time_us = {});
   // For a text in another language that is planned as a whole.

@@ -1793,6 +1793,7 @@ class Plan final : public ScanPlan {
     std::unique_ptr<LocalFile> opened;  // Of several files.
     size_t opened_index = SIZE_MAX;
     std::vector<SomeOfFile> out;
+    std::vector<size_t> begun;  // Row groups of which the first rows were read.
     for (uint64_t bytes = 0; const auto place : order) {
       if (!all || (out.size() >= kFewest && bytes > kMostBytes)) break;
       // The row in the middle of each eighth.
@@ -1805,8 +1806,12 @@ class Plan final : public ScanPlan {
       }
       const auto& group = metadata.groups[g];
       const auto& layout = Layout(group);
-      // To the middle of a row group it goes from page to page. With enough groups their first rows are as good.
-      if (groups >= 2 * kPlaces) row = 0;
+      // To the middle of a row group it goes from page to page, and each can be a read from the disk. With enough groups their first rows do.
+      if (groups >= kFewest) {
+        row = 0;
+        if (std::ranges::find(begun, g) != begun.end()) continue;
+        begun.push_back(g);
+      }
       row = std::min<uint64_t>(row, std::max<int64_t>(0, group.rows - rows));
       const File* input = file.get();
       if (!input) {
