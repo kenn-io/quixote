@@ -209,7 +209,8 @@ After that commit, only documents, examples, tests and the version may change, a
   see a loss of less than about a fifth in a single case, and not what happens with little memory or several files.
 - **A release that only repairs the last one** comes from a branch of its tag, such as `release/0.10.1`, so that nothing else has to be
   tested. No workflow starts there by itself: start all five with `gh workflow run NAME --ref BRANCH`, and call `github_release.sh` with
-  `QUIXOTE_RELEASE_BRANCH=<branch>`. Afterwards, bring its notes and its version to `main`.
+  `QUIXOTE_RELEASE_BRANCH=<branch>`. Such runs build without a cache, so a job of the sanitizers can reach its time limit before any test
+  has run. Start that job again with `gh run rerun RUN --failed`. Afterwards, bring its notes and its version to `main`.
 - **Measured before the tag?** The tag builds all packages anew. `publish_check.sh RUN COMMIT VERSION EARLIER_RUN` says whether they hold the
   same code as those of a run of `wheels.yml` at the same commit. The files themselves always differ, because they have times inside.
 - **What the changelog says about behavior:** `claims.py` prints what a release answers where something has changed. Run it with the last
