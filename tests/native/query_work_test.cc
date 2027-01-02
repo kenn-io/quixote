@@ -241,6 +241,50 @@ void OnlyKnownWorkIsEstimated() {
   // Nobody has counted these rows, or what these steps do.
   CHECK(!seconds("WITH RECURSIVE r AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM r WHERE n < 10) SELECT count(*) FROM r"));
 }
+
+// The estimate runs before a query, on one thread. A file can have thousands of row groups, so it looks at some of them, and at none
+// more once the work is enough for all threads.
+void LooksAtFewRowGroups() {
+  struct LargeScan final : detail::ScanPlan {
+    const Schema fields{{{"k", Type::Int64, false, {}}, {"v", Type::Int64, false, {}}}, {}};
+    double bytes = 0;
+    mutable std::vector<size_t> looks;  // The row groups that each estimate may look at.
+    const Schema& schema() const override { return fields; }
+    std::optional<uint64_t> EstimatedRows() const override { return 1'000'000; }
+    std::optional<detail::ScanCosts> CostsOf(std::span<const size_t> columns) const override {
+      detail::ScanCosts costs{.rows = 1e6, .parts = 5000, .columns = {}};
+      for (size_t i = 0; i < columns.size(); ++i) costs.columns.push_back({.bytes = bytes, .plain = bytes / 2});
+      return costs;
+    }
+    std::optional<detail::ScanFilterEstimate> EstimateScan(std::span<const std::shared_ptr<const detail::BoundExpr>>, const std::vector<bool>& wanted,
+                                                           size_t most_groups) const override {
+      looks.push_back(most_groups);
+      detail::ScanFilterEstimate out{1'000'000, 1'000'000, 5000, 5000, std::vector<detail::ScanColumnStats>(wanted.size())};
+      for (size_t c = 0; c < wanted.size(); ++c) if (wanted[c]) out.columns[c] = {.has_int_bounds = true, .min_int = 1, .max_int = 1'000'000};  // Each key once.
+      return out;
+    }
+    std::unique_ptr<detail::ScanState> Open(std::shared_ptr<detail::QueryBudget>, const detail::ScanProjection&, size_t, std::span<const detail::ScanKeyFilter>) const override {
+      throw std::logic_error("an estimate opened a scan");
+    }
+  };
+  Session session(MakeTestRuntime({2, 1, 1 << 30}));
+  const auto scan = std::make_shared<LargeScan>();
+  session.RegisterQuery("t", detail::QueryAccess::Make(session, std::make_shared<detail::Input>(scan)));
+  const auto join = session.Sql("SELECT a.k, count(*) FROM t AS a JOIN t AS b ON a.k = b.k WHERE a.v > 5 GROUP BY a.k");
+  const auto estimate = [&](double bytes, double enough) {
+    scan->bytes = bytes;
+    scan->looks.clear();
+    return detail::EstimateWork(detail::QueryAccess::Data(join), enough);
+  };
+  CHECK(estimate(1e6, 100) && !scan->looks.empty());
+  CHECK(std::ranges::all_of(scan->looks, [](size_t groups) { return groups <= 256; }));
+  const auto all = scan->looks.size();
+  // 10 GB of columns take seconds to read. To ask for the values of the keys would change nothing.
+  CHECK(!estimate(1e10, 1) && scan->looks.size() < all);
+  CHECK(estimate(1e10, 1000) && scan->looks.size() == all);
+  // What is enough for 64 threads gives a query all of them.
+  CHECK(WorthThreads(detail::QueryWork{detail::EnoughWork(64) * 1.001, true}, 64, 64) == 64 && WorthThreads(detail::QueryWork{detail::EnoughWork(64) * 0.9, true}, 64, 64) < 64);
+}
 // A new operation, type or step is unknown until somebody puts it on the list. So this looks at all of them.
 void WhatIsNotOnTheListIsUnknown() {
   Files files;
@@ -315,5 +359,6 @@ int main() {
   RUN(AQueryOverAFileTakesWhatItIsWorth());
   RUN(SomeOfTheThreadsFinishAQuery());
   RUN(OnlyKnownWorkIsEstimated());
+  RUN(LooksAtFewRowGroups());
   RUN(WhatIsNotOnTheListIsUnknown());
 }

@@ -509,7 +509,7 @@ Contexts QueryContexts(const QueryData& data, ExecutionOptions options, bool col
   const bool can_take_fewer = usual > kFewestThreads && !options.max_contexts && RowsPerContext() == kRowsPerContext;
   // To count them takes up to some milliseconds on a large machine, once in a process.
   if (const auto cores = can_take_fewer ? PhysicalCores() : 0; cores > kFewestThreads) {
-    const auto work = EstimateWork(data);
+    const auto work = EstimateWork(data, EnoughWork(std::min(usual, cores)));
     const auto worth = WorthThreads(work, usual, cores);
     if (work && worth < std::min(usual, cores)) seconds = work->seconds;
     usual = worth;

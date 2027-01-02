@@ -56,6 +56,8 @@ constexpr double kTextValueByte = 0.6;
 constexpr double kGroupedRow = 60;    // to find the group of a row, and half as much for each further key
 constexpr double kText = 80;          // more for a text in a key, to hash it and to compare it, and for each of its bytes:
 constexpr double kTextByte = 3;
+constexpr size_t kLooks = 256;        // row groups of a scan that stand for all
+constexpr double kMergingThread = 0.0008, kThread = 0.0001;  // seconds that each further thread takes, see WorthThreads()
 constexpr double kBuiltRow = 50, kProbedRow = 20, kPair = 10, kSortedRow = 60, kSortedColumn = 10, kBestRow = 1;
 
 struct Part {
@@ -66,6 +68,7 @@ struct Part {
 
 class Work {
  public:
+  explicit Work(double enough) : enough_(enough) {}
   std::optional<Part> Of(const Input& input, const BoundPlan& plan) {
     CheckStack();
     if (!parts_left_) return {};
@@ -86,7 +89,7 @@ class Work {
       const auto left = Of(*join.left.input, *join.left.plan);
       if (!left) return {};
       const auto right = Of(*join.right.input, *join.right.plan);
-      if (!right) return {};
+      if (!right || left->seconds + right->seconds > enough_) return {};
       // Each row meets all others with the same key. If nobody knows how many keys there are, those are all. So a join is only
       // little work if a key is known to have many values. Of several keys the best one counts: they can repeat together.
       double keys = 1, each = kPair;
@@ -134,9 +137,9 @@ class Work {
     while (!stages.empty()) {
       const auto* stage = stages.back();
       stages.pop_back();
-      if (!Step(input, *stage, OnlyFirstRows(*stage, stages.empty() ? nullptr : stages.back()), out)) return {};
+      if (out.seconds > enough_ || !Step(input, *stage, OnlyFirstRows(*stage, stages.empty() ? nullptr : stages.back()), out)) return {};
     }
-    return out;
+    return out.seconds > enough_ ? std::nullopt : std::optional(std::move(out));
   }
 
  private:
@@ -164,7 +167,7 @@ class Work {
     if (!costs) return {};
     double left = 1;
     if (!plan.predicates.empty())
-      if (const auto known = input.scan->EstimateScan(plan.predicates, std::vector<bool>(width, false)); known && known->total_rows)
+      if (const auto known = input.scan->EstimateScan(plan.predicates, std::vector<bool>(width, false), kLooks); known && known->total_rows)
         left = static_cast<double>(known->surviving_rows) / static_cast<double>(known->total_rows);
     Part out{.rows = costs->rows * left, .text = std::vector<std::optional<double>>(width)};
     for (size_t i = 0; i < columns.size(); ++i) {
@@ -237,7 +240,7 @@ class Work {
     if (IsInMemory(input)) {
       rows = static_cast<double>(RowsInMemory(input));
       SeeSome(input, wanted, [&](std::span<const Column> columns, uint64_t row, uint64_t count) { AddIntBounds(columns[column], input.schema.fields[column].type, row, count, found); });
-    } else if (const auto known = input.scan->EstimateScan({}, wanted); known && column < known->columns.size()) {
+    } else if (const auto known = input.scan->EstimateScan({}, wanted, kLooks); known && column < known->columns.size()) {
       found = known->columns[column];
       rows = static_cast<double>(known->total_rows);
     }
@@ -369,6 +372,7 @@ class Work {
 
   // Expressions and plans can share parts. To count must not take longer than the threads save.
   size_t parts_left_ = 256, exprs_left_ = 16384;
+  double enough_;
 };
 }  // namespace
 
@@ -377,12 +381,14 @@ std::size_t WorthThreads(std::optional<QueryWork> work, std::size_t threads, std
   const auto most = std::min(threads, cores);
   if (!work || most <= kFewestThreads) return most;
   // With n threads a query takes seconds / n + n * each, which is least here:
-  const double each = work->merges ? 0.0008 : 0.0001;
+  const double each = work->merges ? kMergingThread : kThread;
   return static_cast<std::size_t>(std::clamp(std::sqrt(work->seconds / each), static_cast<double>(kFewestThreads), static_cast<double>(most)));
 }
 
-std::optional<QueryWork> EstimateWork(const QueryData& query) {
-  const auto part = Work().Of(*query.input, *query.plan);
+double EnoughWork(std::size_t threads) { return static_cast<double>(threads) * static_cast<double>(threads) * kMergingThread; }
+
+std::optional<QueryWork> EstimateWork(const QueryData& query, double enough) {
+  const auto part = Work(enough).Of(*query.input, *query.plan);
   return part ? std::optional(QueryWork{part->seconds, part->merges}) : std::nullopt;
 }
 }  // namespace quixote::detail

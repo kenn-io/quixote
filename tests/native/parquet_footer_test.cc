@@ -1009,6 +1009,10 @@ void EstimatesPrunedGroups(const std::string& dir) {
       CHECK((column.has_int_bounds ? Bounds({column.min_int, column.max_int}) : Bounds()) == surviving[c]);
       CHECK(column.null_count == (literal && groups && c == 1 ? 0 : -1));
     }
+    // A sample of every second row group stands for all of them.
+    const auto sample = scan->EstimateScan(predicates, std::vector<bool>(4, true), 5);
+    CHECK(sample->total_rows == 1000 && sample->total_groups == 10 && sample->surviving_groups % 2 == 0);
+    CHECK(sample->surviving_rows == sample->surviving_groups * 100 && sample->surviving_groups + 1 >= groups && sample->surviving_groups <= groups + 1);
     // Leaving a column out changes nothing about the others.
     for (size_t left_out = 0; left_out < total.size(); ++left_out) {
       std::vector<bool> wanted(total.size(), true);
