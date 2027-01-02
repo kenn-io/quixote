@@ -236,8 +236,11 @@ def same_rows(old, new, ordered: bool) -> bool:
             continue
         if not pc.is_null(a).equals(pc.is_null(b)):
             return False
+        # Everything is within a billionth of an infinity, so only two finite numbers may differ a little.
         most = pc.multiply(1e-9, pc.max_element_wise(pc.abs(a), pc.abs(b)))
-        if pc.all(pc.less_equal(pc.abs(pc.subtract(a, b)), most)).as_py() is False:
+        little = pc.and_(pc.and_(pc.is_finite(a), pc.is_finite(b)), pc.less_equal(pc.abs(pc.subtract(a, b)), most))
+        equal = pc.or_(pc.equal(a, b), pc.and_(pc.is_nan(a), pc.is_nan(b)))
+        if pc.all(pc.or_(equal, little)).as_py() is False:
             return False
     return True
 
@@ -357,12 +360,12 @@ class Releases:
         print(json.dumps((*self.answers, ordered)), file=self.judge.stdin, flush=True)
         return bool(self.hear(self.judge))
 
-    def wrong(self, sql: str, times: int, old: int | str, new: int | str) -> str:
-        """What is wrong with the answer of the new release, if anything. An old one does not know all of SQL, but an error of the new one always is."""
+    def wrong(self, sql: str, times: int, old: int | str, new: int | str, worked: bool) -> str:
+        """What is wrong with the two answers, if anything. An old release does not know all of SQL, but if it `worked` before, it may not fail now."""
         if isinstance(new, str):
-            return new
+            return f"the new release fails with {new}"
         if isinstance(old, str):
-            return ""
+            return f"the old release fails with {old}, and did not before" if worked else ""
         if old != new:
             return f"{old:,} and {new:,} rows"
         ordered = bool(re.search(r"ORDER BY [^()]*$", sql))
@@ -370,19 +373,18 @@ class Releases:
             return ""
         return "" if self.same(ordered) else "other rows"
 
-    def measure(self, *case, tries: int = 3) -> tuple[list, bool, bool, str]:
+    def measure(self, *case, tries: int = 3, worked: bool = False) -> tuple[list, bool, bool, str]:
         """The best times of both, whether the new one was slower in each try, whether it was so by the clock alone, and what is wrong with its answers."""
         first = self.ask(*case, 0)
         nothing = [list(x[:2]) for x in first]
-        if (wrong := self.wrong(case[0], 0, first[0][2], first[1][2])) or isinstance(first[0][2], str):
+        if (wrong := self.wrong(case[0], 0, first[0][2], first[1][2], worked)) or isinstance(first[0][2], str):
             return nothing, False, False, wrong
         rows: list = []
         both = clock = True
         times = min(50, max(1, math.ceil(ENOUGH / max(0.05, min(wall for wall, *_ in first)))))
         while clock and len(rows) < tries:
             old, new = self.ask(*case, times)
-            # It worked the first time, so no release may fail now.
-            if wrong := (old[2] if isinstance(old[2], str) else self.wrong(case[0], times, old[2], new[2])):
+            if wrong := self.wrong(case[0], times, old[2], new[2], True):
                 return nothing, False, False, wrong
             rows.append((old, new))
             both_now, clock = slower(old, new)
@@ -411,7 +413,7 @@ def confirm(start, cases: list[dict]) -> None:
     for case in cases:
         for _ in range(2):
             releases = start()
-            times, both, clock, wrong = releases.measure(*case["run"], tries=2)
+            times, both, clock, wrong = releases.measure(*case["run"], tries=2, worked=True)
             releases.close()
             case["slower"] &= both
             case["clock"] &= clock
@@ -423,20 +425,22 @@ def confirm(start, cases: list[dict]) -> None:
 
 def report(cases: list[dict], first: int) -> int:
     """Prints what is left of the cases, of which `first` were slower at first, and returns the exit status."""
+    compared = [case for case in cases if case["wrong"] or case["times"][0][0]]  # The old release cannot run the others.
     bad = [case for case in cases if case["wrong"]]
     worst = sorted((case for case in cases if case["slower"]), key=ratio, reverse=True)
     waits = sorted((case for case in cases if case["clock"] and not case["slower"] and case.get("again")), key=ratio, reverse=True)
-    print(f"\n{len(worst)} of {len(cases)} cases are slower, and {len(bad)} wrong. {first - len(worst)} others were slower only in one process.")
+    print(f"\n{len(worst)} of {len(compared)} cases are slower, and {len(bad)} wrong. {first - len(worst)} others were slower only in one process."
+          + f" The old release cannot run {len(cases) - len(compared)} more." * (len(compared) < len(cases)))
     for case in bad:
         print(f"WRONG  {case['name']}: {case['wrong']}\n       {case['run'][0]}")
     for case in worst:
         print(line(case))
     for case in waits[:1]:
         print(f"By the clock alone, the worst is\n{line(case)}")
-    ratios = sorted(ratio(case) for case in cases if not case["wrong"] and case["times"][0][0])
+    ratios = sorted(ratio(case) for case in compared if not case["wrong"])
     if ratios:
         print(f"The middle case takes {ratios[len(ratios) // 2]:.2f} times as long, one in ten less than {ratios[len(ratios) // 10]:.2f}, and one in ten more than {ratios[-1 - len(ratios) // 10]:.2f}.")
-    return int(bool(worst or bad))
+    return int(bool(worst or bad or not compared))
 
 
 def compare(folder: pathlib.Path, options: argparse.Namespace) -> int:
