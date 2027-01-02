@@ -764,6 +764,9 @@ struct ScanProjection {
   bool scalar_reduction = false;
   bool grouped_reduction = false;
   std::span<const std::shared_ptr<const BoundExpr>> predicates{};
+  // Each is a condition on one physical column that all rows pass which the consumer needs. The scan may leave out others if it knows them
+  // without a look at each row, and hands on the rest.
+  std::vector<std::shared_ptr<const BoundExpr>> hints;
   // Physical columns whose output slots receive Int64 byte lengths or UTF-8 character lengths.
   // Filter slots continue to see the original column.
   std::vector<size_t> byte_lengths;

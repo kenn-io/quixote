@@ -938,19 +938,21 @@ bool ReadBounds(const File& file, const ColumnRange& chunk, IndexBlock bounds, i
 }
 
 void SelectPages(const File& file, const FileLayout& layout, const RowGroup& group,
-                 std::span<const size_t> selected, size_t eager,
-                 std::span<const std::shared_ptr<const BoundExpr>> predicates,
-                 std::span<const ScanKeyFilter> keys, PageSelection& out, int64_t begin, int64_t limit,
+                 std::span<const size_t> selected, std::span<const size_t> bounded,
+                 std::span<const std::shared_ptr<const BoundExpr>> predicates, std::span<const ScanKeyFilter> keys,
+                 std::span<const std::shared_ptr<const BoundExpr>> hints, PageSelection& out, int64_t begin, int64_t limit,
                  const HiddenRows* hidden, const std::function<void()>& before_rest) {
   auto* resource = out.ranges.get_allocator().resource();
   std::pmr::vector<FilterIndex> filters(resource);
-  filters.reserve(eager);
+  const auto places = bounded.empty() ? 0 : std::ranges::max(bounded) + 1;
+  filters.reserve(places);
+  while (filters.size() < places) filters.emplace_back(resource);
   out.locations.resize(selected.size());
   bool indexed = false;
-  for (size_t i = 0; i < eager; ++i) {
+  for (const auto i : bounded) {
     const auto c = selected[i];
     const auto& chunk = group.Column(c);
-    auto& f = filters.emplace_back(resource);
+    auto& f = filters[i];
     const auto& indexes = group.Indexes(c);
     if (indexes.bounds.valid(layout.footer_start) &&
         ReadLocations(file, chunk, indexes, layout.footer_start, group.rows, out.locations[i]) &&
@@ -968,7 +970,7 @@ void SelectPages(const File& file, const FileLayout& layout, const RowGroup& gro
   uint64_t runtime_pruned = 0;
   for (int64_t start = begin; start < limit;) {
     int64_t end = limit;
-    for (size_t i = 0; i < eager; ++i) {
+    for (const auto i : bounded) {
       auto& f = filters[i];
       if (f.stats.empty()) continue;
       const auto& pages = out.locations[i];
@@ -977,7 +979,7 @@ void SelectPages(const File& file, const FileLayout& layout, const RowGroup& gro
       end = std::min(end, page.first_row + page.rows);
     }
     const auto rows = end - start;
-    for (size_t i = 0; i < eager; ++i) {
+    for (const auto i : bounded) {
       auto& f = filters[i];
       auto& stats = f.segment;
       if (!f.stats.empty()) stats = f.stats[f.page];
@@ -1000,6 +1002,10 @@ void SelectPages(const File& file, const FileLayout& layout, const RowGroup& gro
       if (s.all_null) match = false;
       if (const auto bounds = IntegerBounds(s.lower, s.upper, layout.encodings[c], layout.schema.fields[c].type);
           bounds && !key.filter->MayMatchRange(bounds->first, bounds->second)) match = false;
+    }
+    for (const auto& hint : hints) {
+      const auto result = Matches(*hint, layout, rows, selected, stats_at);
+      if (result && !*result) match = false;
     }
     if (static_match && !match)
       runtime_pruned += rows - (hidden ? hidden->Count(group.ordinal + start, group.ordinal + end) : 0);

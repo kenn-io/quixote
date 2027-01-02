@@ -1935,6 +1935,62 @@ class BuildStore {
     return true;
   }
 
+  // A few texts are a list, and of more only the least and the greatest count. Nothing for a large table, where it takes longer and seldom
+  // excludes anything, or for long texts, which nobody accounts for here. Reads each of them, so not under a lock.
+  void TellTexts(JoinTextKeys& to) const {
+    constexpr size_t kMostRows = 32768, kMostTexts = 64, kLongest = 256;
+    // Whoever reads this drops all rows with other texts. So it has to know every one of them, also if the store has only the keys.
+    const auto stored = key_columns_.empty() ? batches_.size() : key_columns_.size() / plan_.right_keys.size();
+    if (rows_.size() > kMostRows || stored != rows_.batches()) return;
+    for (auto& key : to.keys) {
+      std::vector<std::string_view> texts;  // In their order, as long as there are few.
+      std::string_view least, greatest;
+      bool any = false, few = true, fits = true;
+      for (size_t batch = 0; batch < stored; ++batch) {
+        const auto& col = BuildKey(batch, key.key);
+        for (uint64_t row = 0; row < rows_.count(batch); ++row) {
+          if (!Valid(col, row)) continue;
+          const auto text = KeyText(col, row);
+          if (!std::exchange(any, true)) least = greatest = text;
+          else if (text < least) least = text;
+          else if (text > greatest) greatest = text;
+          fits &= text.size() <= kLongest;
+          if (!few) continue;
+          const auto at = std::ranges::lower_bound(texts, text);
+          if (at != texts.end() && *at == text) continue;
+          few = texts.size() < kMostTexts;
+          if (few) texts.insert(at, text);
+        }
+      }
+      if (!fits) continue;
+      auto column = std::make_shared<BoundExpr>();
+      column->op = Op::Column;
+      column->type = key.type;
+      column->column = key.source_column;
+      auto condition = std::make_shared<BoundExpr>();
+      condition->type = Type::Boolean;
+      condition->left = std::move(column);
+      if (few) {  // Or none: then no row has a partner.
+        auto list = std::make_shared<InList>();
+        list->strings.assign(texts.begin(), texts.end());
+        condition->op = Op::IsIn;
+        condition->membership = std::move(list);
+      } else {
+        const auto literal = [&](std::string_view text) {
+          auto value = std::make_shared<BoundExpr>();
+          value->op = Op::Literal;
+          value->type = key.type;
+          value->text = text;
+          return value;
+        };
+        condition->op = Op::Between;
+        condition->right = literal(least);
+        condition->otherwise = literal(greatest);
+      }
+      key.condition = std::move(condition);
+    }
+  }
+
   void MakeFilters(JoinFilters& filters, const std::shared_ptr<BudgetResource>& resource,
                    QueryState& query, Lookup& scratch) const {
     // Divide the optional bitmap allowance across keys. Larger ranges use
@@ -5415,8 +5471,11 @@ class JoinState {
           output.Hold(resource_, store_->OwnedBytes(*budget_));
           PrepareToTake(output);
           if (only_row_ && store_->row_count() == 1) only_row_->Set(plan_.right.plan->schema, store_->FirstRow());
-          // This reads each row, and the caller may have the lock. So it is a phase of its own, and the left side waits for that.
-          if (build_range_ && build_range_->Wants(store_->row_count())) build_phase_.store(BuildPhase::Range, std::memory_order_release);
+          // To look at each text takes as long as to join some rows, and often nothing comes of it. So the left side has to have many more.
+          tells_texts_ = left.text_keys && !left.text_keys->keys.empty() && (!known_probe_rows || store_->row_count() <= known_probe_rows / 32);
+          tells_range_ = build_range_ && build_range_->Wants(store_->row_count());
+          // These read each row, and the caller may have the lock. So it is a phase of its own, and the left side waits for that.
+          if (tells_texts_ || tells_range_) build_phase_.store(BuildPhase::Tell, std::memory_order_release);
           else open();
         }
       };
@@ -5685,10 +5744,11 @@ class JoinState {
           }
           wake = true;
         }
-      } else if (phase_state == BuildPhase::Range) {
-        if (range_taken_.exchange(true, std::memory_order_relaxed)) return InvokeResult::Waiting;
+      } else if (phase_state == BuildPhase::Tell) {
+        if (tell_taken_.exchange(true, std::memory_order_relaxed)) return InvokeResult::Waiting;
         ProfileScope phase(output.op, "HashJoin.Build", ProfilePhase::Build);
-        build_range_->Set(store_->batches(), query, budget_);
+        if (tells_texts_) store_->TellTexts(*left.text_keys);
+        if (tells_range_) build_range_->Set(store_->batches(), query, budget_);
         if (query.IsTerminal()) return InvokeResult::Cancelled;
         open();
         wake = true;
@@ -6994,7 +7054,7 @@ class JoinState {
   bool left_in_memory_ = false;
   bool tests_runs_ = false;  // whether the filter allows ExpandRuns in place of Expand
   enum class BuildPhase : uint8_t {
-    Ingest, Extract, MembershipZero, MembershipInsert, Build, Merge, FilterZero, FilterInsert, Range
+    Ingest, Extract, MembershipZero, MembershipInsert, Build, Merge, FilterZero, FilterInsert, Tell
   };
   std::atomic<bool> received_build_batch_{false};
   std::atomic<BuildPhase> build_phase_{BuildPhase::Ingest};
@@ -7012,7 +7072,8 @@ class JoinState {
   JoinBounds bounds_;
   std::shared_ptr<OnlyRow> only_row_;  // Who waits for the right side wants to know it.
   std::shared_ptr<BuildRange> build_range_;  // The same.
-  std::atomic<bool> range_taken_{false};  // by the context that computes it
+  bool tells_texts_ = false, tells_range_ = false;  // What the phase Tell says to the left side.
+  std::atomic<bool> tell_taken_{false};             // by the context that does it
   // Each range changes these under the lock. They are next to it, so that few
   // cache lines move to the next context.
   alignas(64) std::mutex mutex_;

@@ -280,10 +280,12 @@ struct PageSelection {
 };
 bool ReadLocations(const File&, const ColumnRange&, const ColumnIndexes&, int64_t footer_start,
                    int64_t rows, std::pmr::vector<PageLocation>&);
-// `before_rest` runs if rows are left, before the pages of the columns behind the first `eager` ones are read.
+// `bounded` are the places in `columns` of those that the predicates, the filters and the hints ask about. `before_rest` runs if rows are
+// left, before the pages of the other columns are read.
 void SelectPages(const File&, const FileLayout&, const RowGroup&, std::span<const size_t> columns,
-                 size_t eager, std::span<const std::shared_ptr<const BoundExpr>> predicates,
-                 std::span<const ScanKeyFilter>, PageSelection&, int64_t begin, int64_t end,
+                 std::span<const size_t> bounded, std::span<const std::shared_ptr<const BoundExpr>> predicates,
+                 std::span<const ScanKeyFilter>, std::span<const std::shared_ptr<const BoundExpr>> hints, PageSelection&,
+                 int64_t begin, int64_t end,
                  const HiddenRows* hidden = nullptr,
                  const std::function<void()>& before_rest = {});
 bool ContradictoryRanges(const ScanProjection&);
