@@ -2780,6 +2780,15 @@ void StringPoolKeepsStringsInPlace() {
     CHECK(appended != a && pool.Get(appended) == "left" && pool.Intern("left", 42) == a);
     const auto unseen = pool.Append("appended only", 9);
     CHECK(pool.Intern("appended only", 9) != unseen);
+    // Many at once get the same IDs as one after the other, also if a string comes twice among them.
+    StringPool many(&resource, &resource), single(&resource, &resource);
+    std::vector<std::string_view> texts;
+    std::vector<uint64_t> hashes;
+    for (size_t i = 0; i < 30000; ++i) texts.push_back(first[i % 3 ? i * 7 % 10007 : i / 50 * 50]), hashes.push_back(HashText(texts.back()));
+    many.InternAll(texts, hashes);
+    for (size_t i = 0; i < texts.size(); ++i) single.Intern(texts[i], hashes[i]);
+    CHECK(many.size() == single.size() && many.size() > 9000);
+    for (size_t i = 0; i < many.size(); ++i) CHECK(many.Get(i) == single.Get(i) && many.HashOf(i) == single.HashOf(i));
     // Another pool takes a string with its hash.
     StringPool other(&resource, &resource);
     CHECK(other.Intern(pool, 5) == 0 && other.Get(0) == text(5) && other.HashOf(0) == pool.HashOf(5));
