@@ -257,6 +257,9 @@ class ColumnReader {
   Column Coded(MutableBuffer numbers, MutableBuffer validity);
   int64_t coded_rows_ = 0;
   bool coded_stay_ = false;
+  static constexpr uint32_t kSampledRows = 1024;
+  bool EntriesRepeat(uint32_t count, size_t rows) const;
+  bool NumbersTakeLess(uint32_t count, size_t rows, double text_of_row) const;
   std::optional<double> text_of_row_;  // How many bytes the text of a row has, about, once somebody has asked.
   std::shared_ptr<const NestedColumns> shared_dictionary_;  // Of string_dictionary_, once a batch refers to it.
   std::optional<uint32_t> longest_entry_;  // Of string_dictionary_, once somebody has asked.

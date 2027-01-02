@@ -85,6 +85,10 @@ void NumbersWhereTheyTakeLess(const Directory& directory) {
   // Ten different texts, and some that are all different.
   WriteParquet(session.Sql("SELECT 'text ' || i % 10 AS few, 'number ' || i AS own, i * 7919 % 4000 AS i FROM range(4000) AS q(i)"), path, {.row_group_rows = 1000, .page_rows = 500});
   session.RegisterQuery("t", ScanParquet(session, path));
+  session.RegisterTable("plain", session.Sql("SELECT few || '' AS few, i FROM t").Collect());
+  const auto long_path = (directory.path / "half_long.parquet").string();
+  WriteParquet(session.Sql("SELECT CASE WHEN i % 2 = 0 THEN 'a' || i % 3 ELSE repeat('word ', 2000) END AS few, i FROM range(4000) AS q(i)"), long_path, {.row_group_rows = 1000, .page_rows = 500});
+  session.RegisterQuery("long", ScanParquet(session, long_path));
   const auto dictionaries = [&](const std::string& sql) {
     const auto before = parquet_scan::DictionariesThatStay().load();
     session.Sql(sql).Collect();
@@ -97,6 +101,15 @@ void NumbersWhereTheyTakeLess(const Directory& directory) {
   // A few rows could keep all dictionaries.
   CHECK(dictionaries("SELECT few, i FROM t ORDER BY few, i LIMIT 20") == 0);
   CHECK(dictionaries("SELECT few, i FROM t ORDER BY few, i LIMIT 3000") == 0);
+  // A condition on the text itself has read the rows before anybody asks how long their texts are.
+  for (const std::string where : {"few <> 'text 3'", "few LIKE '%5' OR few LIKE '%6'", "few > 'text 4'", "few <> 'text 3' AND i % 3 = 1"}) {
+    const auto rows = [&](const std::string& table) { return Rows(session.Sql("SELECT few, i FROM " + table + " WHERE " + where + " ORDER BY i").Collect()); };
+    const auto before = parquet_scan::DictionariesThatStay().load();
+    CHECK(rows("t") == rows("plain") && parquet_scan::DictionariesThatStay() == before + 4);
+  }
+  // What counts is how long the texts are that stay, and not those that the condition drops.
+  CHECK(dictionaries("SELECT few, i FROM long WHERE few > 'b' ORDER BY i") == 4);
+  CHECK(dictionaries("SELECT few, i FROM long WHERE few < 'b' ORDER BY i") == 0);
   // Nothing keeps these.
   CHECK(dictionaries("SELECT few, count(*) AS n FROM t GROUP BY few") == 0);
 }
