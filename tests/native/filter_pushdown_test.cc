@@ -137,6 +137,7 @@ const std::vector<Case> kCases = {
 
     // A window has nothing to do for days that nobody wants.
     {"SELECT day, price FROM " + kLast + " WHERE day = 5 AND place = 1", {{5, 180}}, {8}},
+    {"SELECT day, price FROM " + kLast + " WHERE day = (SELECT max(day) - 19 FROM days) AND place = 1", {{5, 180}}, {8, 25}},
     {"SELECT day, price FROM " + kLast + " WHERE place = 1 AND (day = 5 OR day IS NULL)", {{null, 199}, {5, 180}}, {16}},
     // Also if that drops few rows, or takes longer than one comparison.
     {"SELECT max(place) FROM " + kLast + " WHERE day >= 1", {{8}}, {184, 184}},

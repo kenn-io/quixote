@@ -117,6 +117,52 @@ std::optional<RowCount> CountInSample(const Input& input, const std::vector<Expr
   return looked ? std::optional(out) : std::nullopt;
 }
 
+// Some rows of a file, for conditions of which the footers do not say how many rows they drop.
+class RowsOfFile {
+ public:
+  RowsOfFile(const ScanPlan& scan, std::span<const ExprPtr> own, const Conditions& conditions, bool inside) {
+    std::vector<bool> wanted(scan.schema().fields.size());
+    const auto want = [&](const ExprPtr& expr) { VisitColumnRefs(*expr, [&](size_t c) { wanted[c] = true; }); };
+    for (const auto& expr : own) want(expr);
+    for (const auto& condition : conditions) want(condition.expr);
+    try {
+      places_ = scan.ReadSome(wanted, own, kRowsOfPlace, sql::MemoryOfFileLook().load(std::memory_order_relaxed), inside);
+    } catch (const std::exception&) {
+      places_.clear();  // If it matters, the query fails by itself.
+    }
+  }
+  // The share of the rows passing all conditions but the last one that pass this one too. None if that are too few rows to tell, or if a
+  // condition of the query fails on one.
+  std::optional<double> ShareOfLast(std::vector<ExprPtr> conditions) const {
+    const auto with = Passing(conditions);
+    conditions.pop_back();
+    const auto without = Passing(conditions);
+    constexpr double kLeastRows = 16;
+    return with && without && *without >= kLeastRows ? std::optional(*with / *without) : std::nullopt;
+  }
+
+ private:
+  static constexpr uint32_t kRowsOfPlace = 1024;
+  std::optional<double> Passing(const std::vector<ExprPtr>& conditions) const {
+    BoundPlan test;
+    test.predicates = conditions;
+    std::pmr::monotonic_buffer_resource memory;
+    KernelScratch scratch(&memory);
+    std::pmr::vector<uint32_t> selection(&memory);
+    double passing = 0.0;
+    try {
+      for (const auto& place : places_) {
+        const auto rows = conditions.empty() ? place.rows : SelectRows(scratch, test, place.columns, 0, place.rows, selection, nullptr).size();
+        passing += place.places * static_cast<double>(rows);
+      }
+    } catch (const std::exception&) {
+      return {};
+    }
+    return passing;
+  }
+  std::vector<ScanPlan::SomeOfFile> places_;
+};
+
 // The copies that save time where the rows come from. A condition itself is tested once for each group, and its copy
 // for each row. Some groupings take no longer than a few comparisons. So a copy has to drop many of the rows that `own`
 // conditions and other copies leave, and that has to be known before.
@@ -132,6 +178,8 @@ std::vector<ExprPtr> ChooseCopies(const Input& input, const std::vector<ExprPtr>
     return estimate ? std::optional<RowCount>({estimate->total_rows, estimate->surviving_rows}) : std::nullopt;
   };
   std::optional<uint64_t> before;  // How many rows pass so far.
+  struct Undecided { ExprPtr expr; uint64_t cost, saves; };
+  std::vector<Undecided> undecided;  // by the footers of a file
   int looks = 0;
   for (const auto& condition : conditions) {
     const auto& expr = condition.expr;
@@ -157,7 +205,28 @@ std::vector<ExprPtr> ChooseCopies(const Input& input, const std::vector<ExprPtr>
     // In a file, only the rows that are left are tested, and the others are not even read.
     if (left <= *before / 2 && *cost * (in_memory ? *before : left) < saves * (*before - left)) before = left;
     // A calendar is read in no time, and a join with a few of its days leaves few rows of a large table.
-    else if (!(!in_memory && below_join && rows->all <= 4 * kRowsPerContext && *cost <= kMostCostInCalendar)) tested.pop_back();
+    else if (!(!in_memory && below_join && rows->all <= 4 * kRowsPerContext && *cost <= kMostCostInCalendar)) {
+      tested.pop_back();
+      if (!in_memory) undecided.push_back({expr, *cost, saves});
+    }
+  }
+  // Some rows of the file may tell it of these. What the footers say comes first, in whatever order the conditions are: it leaves fewer rows,
+  // and maybe too few for a look. That takes some milliseconds. It saves more here than before a join, so a tenth of the rows is enough.
+  if (!undecided.empty() && *before >= sql::RowsWorthAFileLook().load(std::memory_order_relaxed) / 10) {
+    // To read a third of the rows from all over the file takes as long as to group all, for that needs most of the pages.
+    constexpr double kMost = 0.25;
+    const RowsOfFile starts(*input.scan, own, conditions, false);
+    std::optional<RowsOfFile> insides;
+    for (const auto& [expr, cost, saves] : undecided) {
+      tested.push_back(expr);
+      const auto share = starts.ShareOfLast(tested);
+      bool pays = share && *share <= kMost && static_cast<double>(cost) * *share < static_cast<double>(saves) * (1.0 - *share);
+      if (pays) {
+        if (!insides) insides.emplace(*input.scan, own, conditions, true);
+        pays = insides->ShareOfLast(tested).value_or(0.0) <= kMost;
+      }
+      if (!pays) tested.pop_back();
+    }
   }
   tested.erase(tested.begin(), tested.begin() + own.size());
   return tested;

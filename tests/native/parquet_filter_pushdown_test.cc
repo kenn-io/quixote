@@ -8,6 +8,7 @@
 #include "quixote/profile.h"
 #include "quixote/sql.h"
 #include "runtime_factory.h"
+#include "sql/cardinality.h"
 #include "test_platform.h"
 #include <algorithm>
 #include <filesystem>
@@ -167,6 +168,48 @@ void TotalsAboveUnions(Session& session, const std::filesystem::path& dir) {
   CHECK(fails("SELECT count(*)" + all) && fails("SELECT max(day)" + all) && fails("SELECT max(day), sum(price)" + all));
 }
 
+// The footers do not say how many rows such a condition drops: every row group can have some of them. So the query looks at a few rows.
+void ConditionsThatFootersCannotJudge(Session& session, const std::filesystem::path& dir) {
+  const auto path = (dir / "orders.parquet").string();
+  WriteParquet(session.Sql("SELECT range % 8 AS shop, 'shop ' || range % 8 AS name, range AS number, range % 3 AS kind, "
+                           "range % 2000 // 400 AS part, CASE WHEN range = 9 THEN 'none' ELSE '5' END AS amount FROM range(16000)"), path, {.row_group_rows = 2000, .page_rows = 400});
+  session.RegisterQuery("orders", ScanParquet(session, path));
+  const auto run = [&](const std::string& keys, const std::string& condition, const std::string& own = "") {
+    return Run(session, "SELECT CAST(sum(n) AS BIGINT) FROM (SELECT " + keys + ", count(*) AS n FROM orders " + own + " GROUP BY " + keys + ") WHERE " + condition);
+  };
+  const auto grouped = [&](const std::string& keys, const std::string& condition, const std::string& own = "") {
+    const auto read = run(keys, condition, own);
+    return std::pair(read.result, read.grouped);
+  };
+  using Expected = std::pair<int64_t, uint64_t>;  // The sum, and how many rows were grouped: those of the file, and the groups for the sum.
+  CHECK(grouped("shop", "shop = 1") == Expected(2000, 16000 + 1));
+  const auto usual = sql::RowsWorthAFileLook().exchange(10);
+  CHECK(grouped("shop", "shop = 1") == Expected(2000, 2000 + 1));
+  CHECK(grouped("shop", "shop IN (1, 5) AND shop % 4 = 1") == Expected(4000, 4000 + 2));
+  CHECK(grouped("name", "name = 'shop 3'") == Expected(2000, 2000 + 1));
+  // Most of the rows pass, so they are tested when they are groups.
+  CHECK(grouped("shop", "shop < 6") == Expected(12000, 16000 + 6));
+  CHECK(grouped("name", "name IN ('shop 1', 'shop 2', 'shop 3', 'shop 4', 'shop 5')") == Expected(10000, 16000 + 5));
+  // Of the rows that the query wants anyway.
+  CHECK(grouped("number, shop", "shop = 2", "WHERE kind < 2") == Expected(1333, 1333 + 1333));
+  CHECK(grouped("shop, kind", "kind = 1", "WHERE shop < 4") == Expected(2666, 8000 + 4));
+  // What the footers say of a condition counts, whatever the rows say of the others, also if none of the few rows passes these.
+  for (const auto& [own, rows] : std::vector<std::pair<std::string, uint64_t>>{{"WHERE shop = 1", 250}, {"WHERE kind = 1 AND shop < 2", 167}, {"WHERE amount = 'none'", 1}}) {
+    const auto read = run("number, shop", "number < 2000", own);
+    CHECK(read.result == static_cast<int64_t>(rows) && read.grouped == 2 * rows && read.groups_pruned == 7);
+  }
+  for (const std::string condition : {"number < 8000 AND shop = 2", "shop = 2 AND number < 8000"}) {
+    const auto both = run("number, shop", condition);
+    CHECK(both.result == 1000 && both.grouped == 1000 + 1000 && both.groups_pruned == 4);
+  }
+  // Each row group is sorted by its parts, and begins with the first one. That is not how many rows have it.
+  CHECK(grouped("part", "part >= 1") == Expected(12800, 16000 + 4));
+  CHECK(grouped("part", "part = 4") == Expected(3200, 3200 + 1));
+  // The look also sees a row that the query does not want, and on which its other condition fails.
+  CHECK(grouped("shop, kind", "shop = 2", "WHERE shop <> 1 AND CAST(amount AS INTEGER) = 5").first == 2000);
+  sql::RowsWorthAFileLook() = usual;
+}
+
 int main() {
   detail::RowsWorthFiltering() = 1;
   const auto dir = MakeTestDirectory("quixote-filter-pushdown");
@@ -191,5 +234,6 @@ int main() {
   const auto week = Run(session, "SELECT n FROM (SELECT week, count(*) AS n FROM sales JOIN days USING (day) GROUP BY week) WHERE week = 0");
   CHECK(week.result == 56 && week.grouped == 56);
   ConditionsAboveUnions(session, dir);
+  ConditionsThatFootersCannotJudge(session, dir);
   TotalsAboveUnions(session, dir);
 }
