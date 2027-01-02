@@ -688,7 +688,10 @@ batch that a query reads.
 
 The numbers must earn their memory. `TextEntries::WorthKeeping` has the limits for a
 dictionary, and all numbers and dictionaries of a table together take at most a tenth of
-it, the longest texts first. That is decided when the rows of a statement are all there.
+it, the longest texts first. Beyond that, a column keeps numbers that take at most 2/7
+of its own texts and offsets: 2 bytes beside 3 characters. Without this, a table of
+one or two narrow columns had no numbers, and a grouping was four times faster once it had
+one more column. That is decided when the rows of a statement are all there.
 Until then the numbers are memory that the query gives up before anything fails
 (`BudgetState::AddSpare`). A sort writes texts only, because its rows mix dictionaries.
 
