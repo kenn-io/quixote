@@ -40,9 +40,9 @@ class PieceFilter {
       : resource_(resource), beyond_(beyond), earliest_(earliest), latest_(latest), words_(resource_.get()), right_rows_(right_rows) {}
   // Whether there is memory for a copy of these rows of the batch in its place.
   bool MayCopy(const QueryBudget& budget, const Schema& schema, const Batch& batch, std::span<const uint32_t> chosen) const;
-  // Chooses the rows that pass, in their order. Returns how many, or nothing if they are too many to be worth it.
+  // Chooses the ones of the first `rows` rows that pass, in their order. Returns how many, or nothing if they are too many to be worth it.
   std::optional<size_t> Choose(const std::shared_ptr<BudgetResource>& resource, const Schema& schema, std::span<const size_t> keys, size_t time, const Batch& batch,
-                std::span<uint32_t> chosen) const;
+                uint64_t rows, std::span<uint32_t> chosen) const;
 
   static constexpr int kPatience = 8;
   const std::shared_ptr<BudgetResource> resource_;

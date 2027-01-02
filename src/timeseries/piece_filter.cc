@@ -186,12 +186,13 @@ class OneOfEach {
     uint32_t row;
   };
   std::span<const Kept> kept() const { return kept_; }
-  // False if there are too many. `same(a, b)` tells whether two rows have equal keys.
-  template <class Same>
-  bool Add(const Kept& row, bool newest, Same same) {
+  // False if there are too many. `same(a, b)` tells whether two rows have equal keys, and `counts()` whether a series does that is not there yet.
+  template <class Same, class Counts>
+  bool Add(const Kept& row, bool newest, Same same, Counts counts) {
     for (auto slot = Number(row.series, row.piece);; ++slot) {
       auto& at = slots_[slot & (slots_.size() - 1)];
       if (!at) {
+        if (!counts()) return true;
         kept_.push_back(row);
         at = static_cast<uint32_t>(kept_.size());
         if (2 * kept_.size() > slots_.size()) Grow();
@@ -232,10 +233,9 @@ bool ShareValues(const Column& a, const Column& b) {
 }  // namespace
 
 std::optional<size_t> PieceFilter::Choose(const std::shared_ptr<BudgetResource>& resource, const Schema& schema, std::span<const size_t> keys, size_t time,
-                           const Batch& batch, std::span<uint32_t> chosen) const {
+                           const Batch& batch, uint64_t rows, std::span<uint32_t> chosen) const {
   constexpr uint64_t kOutside = uint64_t{1} << 63;  // No piece has this number, as they are longer than one unit of time if this is needed.
   const auto columns = Columns(batch);
-  const auto rows = batch.num_rows();
   std::array<uint64_t, kStep> series;
   std::array<int64_t, kStep> times;
   std::array<uint8_t, kStep> valid;
@@ -275,9 +275,8 @@ std::optional<size_t> PieceFilter::Choose(const std::shared_ptr<BudgetResource>&
   const bool fits = go([&](size_t i, uint32_t row, uint64_t piece) {
     // On the other side of all ranges nobody takes a row.
     if (newest ? times[i] > latest_ : times[i] < earliest_) return true;
-    if (!all && !has(series[i], kSeries)) return true;
     if (newest ? times[i] < earliest_ : times[i] > latest_) piece = kOutside;
-    return each.Add({series[i], piece, times[i], row}, newest, same);
+    return each.Add({series[i], piece, times[i], row}, newest, same, [&] { return all || has(series[i], kSeries); });
   });
   if (!fits) return {};
   // Puts these rows between the others, from the end on. So nothing has to move twice.
@@ -319,11 +318,17 @@ std::optional<Batch> PieceFilter::Select(const std::shared_ptr<QueryBudget>& bud
                                          std::span<const size_t> keys, size_t time, const Batch& batch) const {
   // To test a row takes far less than to keep it and to sort it, so it is worth it if a quarter of the rows can go. Once it was not for some
   // batches, it only looks at one of sixteen, until that changes.
+  const auto rows = batch.num_rows();
+  // A few rows tell if a batch has other series than the left rows.
+  constexpr uint64_t kFew = 256;
+  if (only_series_ && beyond_ == Ends::Beyond::Nothing && rows > 4 * kFew) {
+    std::array<uint32_t, kFew + 1> few;
+    if (*Choose(resource, schema, keys, time, batch, kFew, few) > kFew * 3 / 4) return {};
+  }
   const auto patience = patience_.load(std::memory_order_relaxed);
   if (batches_.fetch_add(1, std::memory_order_relaxed) % 16 && !patience) return {};
-  const auto rows = batch.num_rows();
   std::pmr::vector<uint32_t> chosen(rows + 1, resource.get());
-  const auto some = Choose(resource, schema, keys, time, batch, chosen);
+  const auto some = Choose(resource, schema, keys, time, batch, rows, chosen);
   chosen.resize(some.value_or(0));
   const bool drops = some && 4 * (rows - *some) >= rows && MayCopy(*budget, schema, batch, chosen);
   patience_.store(drops ? std::min(patience + 3, kPatience) : std::max(patience - 1, 0), std::memory_order_relaxed);
