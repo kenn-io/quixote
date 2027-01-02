@@ -552,7 +552,7 @@ void SetsThatFitStayInMemory() {
 void TextsThatFitStayInMemory() {
   Rows rows(2, false, 300'000);
   const std::string count = "SELECT count(DISTINCT u), count(*), sum(v) FROM t";
-  const auto hold = [&](const std::string& text) { rows.answers.clear(), rows.stored = rows.session.Sql("SELECT v, " + text + " AS u FROM stored").Collect(); };
+  const auto hold = [&](const std::string& text, const std::string& where = "true") { rows.answers.clear(), rows.stored = rows.session.Sql("SELECT v, " + text + " AS u FROM stored WHERE " + where + " ORDER BY v").Collect(); };
   hold("repeat('x', 91) || (100000000 + v * 7919 % 100003)");
   CHECK(!rows.WrittenBy(count, 32 << 20));
   CHECK(rows.WrittenBy(count, 31 << 20));  // With less than 16 MiB for each thread a few long texts are too much.
@@ -561,8 +561,10 @@ void TextsThatFitStayInMemory() {
   CHECK(rows.WrittenBy("SELECT count(DISTINCT u || 'x'), count(*), sum(v) FROM t", 32 << 20));
   hold("repeat('x', 91) || (100000000 + v)");
   CHECK(rows.WrittenBy(count, 32 << 20));
-  // At the end comes one that is so long that the others have to go to disk before it.
-  hold("CASE WHEN v < 299999 THEN repeat('x', 91) || (100000000 + v % 180000) ELSE repeat('y', 12000000) END");
+  // 160,000 different ones fit as well. At the end comes one that is so long that the others have to go to disk before it.
+  hold("repeat('x', 91) || (100000000 + v)", "v < 160000");
+  CHECK(!rows.WrittenBy(count, 32 << 20));
+  hold("CASE WHEN v < 160000 THEN repeat('x', 91) || (100000000 + v) ELSE repeat('y', 14000000) END", "v <= 160000");
   CHECK(rows.WrittenBy(count, 32 << 20));
 }
 

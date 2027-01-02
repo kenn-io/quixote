@@ -185,6 +185,28 @@ void RepeatsDoNotPileUp() {
   }
 }
 
+// Texts take more than their rows. If they ask for their memory, few rows may wait once their texts take a quarter of what is free: here one of
+// 4 MiB. The 4,000 different texts take almost one, and without that rule 32,000 rows could wait for a pass, with more than twice the limit.
+void TextsDoNotPileUp() {
+  const Input input{"repeats", Kind::Text, 80'000, [](size_t i) { const auto bytes = std::string(200, 'x') + std::to_string(i * 7919 % 4'000); return Row{{}, 0, bytes, HashText(bytes)}; }, 32, 8, 1};
+  constexpr uint64_t limit = 4 << 20;
+  for (const bool asks : {true, false}) {
+    Counted memory;
+    DistinctParts parts(&memory, Budget(limit), input.kind, false, input.contexts, input.partitions, input.block_rows, 4'096);
+    GrowthRoom room(0);
+    if (asks) parts.AskForRoom(&room);
+    size_t most = 0;
+    for (size_t begin = 0; begin < input.rows; begin += input.batch) {
+      Add(parts, input.kind, begin / input.batch % input.contexts, Batch(input, begin));
+      most = std::max<size_t>(most, memory.live);
+    }
+    CHECK(asks ? most < limit : most > 2 * limit);
+    for (size_t c = 0; c < input.contexts; ++c) parts.Flush(c);
+    parts.AskForRoom(nullptr);
+    Finish(input, parts);
+  }
+}
+
 // The same for a long input with few different numbers. Far more rows come than may wait, so this needs one pass after the other.
 void FewNumbersOfManyRows() {
   for (const size_t pass_rows : {1, 64}) {
@@ -364,7 +386,7 @@ int main() {
       const char* name;
       void (*run)();
     };
-    for (const auto& [name, run] : {Test{"each row once", FindsEachRowOnce}, Test{"repeats do not pile up", RepeatsDoNotPileUp}, Test{"few numbers of many rows", FewNumbersOfManyRows}, Test{"each text is worth a pass", EachTextIsWorthAPass}, Test{"texts are freed", TextsThatRepeatAreFreed}, Test{"to disk", SpillsAllRows},
+    for (const auto& [name, run] : {Test{"each row once", FindsEachRowOnce}, Test{"repeats do not pile up", RepeatsDoNotPileUp}, Test{"few numbers of many rows", FewNumbersOfManyRows}, Test{"texts do not pile up", TextsDoNotPileUp}, Test{"each text is worth a pass", EachTextIsWorthAPass}, Test{"texts are freed", TextsThatRepeatAreFreed}, Test{"to disk", SpillsAllRows},
                                     Test{"without room", WithoutRoomRowsWait}, Test{"without room for texts", WithoutRoomTextsStay}, Test{"after an error", FreesAllAfterAnError}, Test{"growth", SaysWhatItTakes}}) {
       std::cerr << name << "\n";
       run();

@@ -205,6 +205,7 @@ class DistinctParts {
   void LeaveTexts(Block& block);
   size_t Share(size_t part) const;
   bool IsDue(size_t part, size_t waiting);
+  bool TextsPileUp(size_t part, size_t waiting) const;
   size_t DifferentRows(size_t part) const;
   size_t ExpectedRows(size_t part, size_t waiting) const;
   void MakePass(Context& c, size_t part);
@@ -234,7 +235,7 @@ class DistinctParts {
   // one that is due begins a round for all.
   std::atomic<uint32_t> round_{0};
   std::atomic<size_t> text_length_{0};  // On average, of those that were new in the last pass.
-  alignas(64) std::atomic<uint64_t> waiting_bytes_{0}, text_bytes_{0};
+  alignas(64) std::atomic<uint64_t> waiting_bytes_{0}, text_bytes_{0}, kept_text_bytes_{0};  // Of all texts, and of those that partitions have copied.
   size_t spill_part_ = 0;
   Progress spill_;
 };

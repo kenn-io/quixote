@@ -306,6 +306,7 @@ bool DistinctParts::IsDue(size_t p, size_t waiting) {
   if (!waiting) return false;
   const size_t kept = KeptRows(p), share = Share(p);
   if (p < scouts_ && waiting >= std::max(pass_rows_ / 2, kept / (share > 1 ? share : 2))) return true;
+  if (TextsPileUp(p, waiting)) return true;
   if (waiting < pass_rows_) return false;
   const auto round = round_.load(std::memory_order_relaxed);
   if (parts_[p].round.load(std::memory_order_relaxed) != round) return true;
@@ -315,11 +316,15 @@ bool DistinctParts::IsDue(size_t p, size_t waiting) {
     if (kind_ == Kind::Text) round_.store(round + 1, std::memory_order_relaxed);
     return true;
   }
-  const auto room = budget_->state()->Room(), waiting_bytes = waiting_bytes_.load(std::memory_order_relaxed);
-  if (waiting >= kept / 2) return waiting_bytes + text_bytes_.load(std::memory_order_relaxed) >= room / 8;
-  // Rows that wait have copies of their texts. To look at all that is kept once more costs far less than the disk.
-  return kind_ == Kind::Text && room_ && waiting >= kept / 8 &&
-      waiting_bytes + waiting_bytes / RowBytes(kind_) * text_length_.load(std::memory_order_relaxed) >= room / 4;
+  return waiting >= kept / 2 && waiting_bytes_.load(std::memory_order_relaxed) + text_bytes_.load(std::memory_order_relaxed) >= budget_->state()->Room() / 8;
+}
+
+// Whether the rows that wait take much of the memory with their texts. Then a pass is worth it also for few of them. To look at all that
+// is kept once more costs far less than the disk.
+bool DistinctParts::TextsPileUp(size_t p, size_t waiting) const {
+  if (kind_ != Kind::Text || !room_ || waiting < std::max(block_rows_, KeptRows(p) / 8)) return false;
+  const auto texts = text_bytes_.load(std::memory_order_relaxed), kept = kept_text_bytes_.load(std::memory_order_relaxed);
+  return waiting_bytes_.load(std::memory_order_relaxed) + texts - std::min(texts, kept) >= budget_->state()->Room() / 4;
 }
 
 // One repeat for so many different rows makes a pass worth it. A pass reads only the hashes of the texts that are kept. So it takes
@@ -430,6 +435,7 @@ void DistinctParts::Keep(Context& c, Part& part) {
       text_length_.store(bytes / count, std::memory_order_relaxed);
       part.kept_texts.reserve(part.kept_texts.size() + 1);
       auto& texts = *part.kept_texts.emplace_back(NewTextBlock(bytes));
+      kept_text_bytes_.fetch_add(texts.size, std::memory_order_relaxed);
       each([&](Text& text) { text.bytes = Write(texts, text.View()); });
     }
     for (auto& block : c.pass) LeaveTexts(block);
