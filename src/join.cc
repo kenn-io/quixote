@@ -1765,9 +1765,9 @@ class BuildStore {
 
   // Whether an exact bitmap of the build keys can settle the join in the probe
   // scan, with no index and nothing of the build side in the output.
-  bool MaySettleInScan(const JoinFilters* filters) const { return filters && !filters->probe_gate && ScanMaySettle(); }
-  bool ScanMaySettle() const {
-    if (!plan_.left.input->scan || plan_.filter || !integer_.enabled || plan_.right_keys.size() != 1) return false;
+  bool MaySettleInScan(const JoinFilters* filters) const {
+    if (!filters || filters->probe_gate || !plan_.left.input->scan || plan_.filter ||
+        !integer_.enabled || plan_.right_keys.size() != 1) return false;
     if (plan_.type == JoinType::LeftSemi) return true;
     return plan_.type == JoinType::Inner && (plan_.schema.fields.empty() || (!plan_.output_columns.empty() &&
         plan_.output_columns.back() < plan_.left.plan->schema.fields.size()));
@@ -5329,7 +5329,7 @@ bool CannotFail(const JoinChild& child) {
 class JoinState {
  public:
   JoinState(std::shared_ptr<BudgetResource> resource, std::shared_ptr<QueryBudget> budget,
-            const JoinPlan& plan, std::size_t contexts, const OutputState& output)
+            const JoinPlan& plan, std::size_t contexts, const OutputState& output, const JoinFilters* filters = nullptr)
       : resource_(std::move(resource)), budget_(std::move(budget)), plan_(plan),
         coded_mask_(output.accepts_coded_text), counted_mask_(output.counted_text),
         store_(std::in_place, plan, resource_.get(), budget_->state()), matched_build_(resource_.get()), locals_(contexts, resource_.get()),
@@ -5347,7 +5347,7 @@ class JoinState {
     RebuildOutputSizing();
     if (!resource_->ledger()->spill && !LeftOnly(plan.type) && plan.right_keys.size() == 1 &&
         IntegerKey(plan.right.plan->schema.fields[plan.right_keys.front()].type) &&
-        (plan.schema.fields.empty() || !store_->ScanMaySettle()))
+        (plan.schema.fields.empty() || !store_->MaySettleInScan(filters)))
       sequence_.emplace();
   }
 
@@ -7118,7 +7118,7 @@ Invocation MakeJoinPipeline(std::shared_ptr<const JoinPlan> plan, std::shared_pt
         return;
       }
       lazy->state = std::allocate_shared<JoinState>(ResourceAllocator<JoinState>(r),
-          r, query.budget(), *plan, contexts, *output);
+          r, query.budget(), *plan, contexts, *output, filters.get());
       lazy->state->SetBounds(bounds);
       lazy->state->SetOnlyRow(only_row);
       lazy->state->SetBuildRange(build_range);
