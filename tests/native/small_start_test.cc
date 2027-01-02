@@ -32,6 +32,7 @@ constexpr uint64_t kMiB = 1 << 20;
 constexpr uint64_t kAll = 256 * kMiB, kLimit = kAll / 64 * 15;  // And so 1 MiB is the small part.
 const std::string kLookup = "SELECT v FROM t WHERE k = 500";
 const std::string kSomeRows = "SELECT v + 1 AS a FROM large WHERE v < 100000";  // less than 1 MiB, in several batches
+const std::string kLong = "SELECT sum(range % 7) AS s FROM range(1000000000000)";  // Nobody waits for its end.
 const std::string kGroups = "SELECT v % 50000 AS g, count(*) AS n FROM large GROUP BY g";  // takes some MiB
 
 // A query that takes `bytes` and does nothing until it is told to end. It never begins with less.
@@ -64,11 +65,26 @@ class Holder {
 };
 
 struct World {
-  explicit World(size_t threads = 4, uint64_t limit = kLimit) : runtime(MakeTestRuntime({threads, 2, kAll})), session(runtime, limit) {
-    Session maker(MakeTestRuntime({4, 1, uint64_t{1} << 30}), uint64_t{1} << 29);
-    session.RegisterTable("t", maker.Sql("SELECT range AS k, range * 3 AS v FROM range(1000)").Collect());
-    session.RegisterTable("large", maker.Sql("SELECT range * 7919 % 1000003 AS v FROM range(400000)").Collect());
-    for (const auto* sql : {&kLookup, &kGroups}) expected.push_back(Sums(session.Sql(*sql).Collect()));
+  // Made once, in a runtime of their own.
+  struct Tables {
+    Table small, large;
+    std::vector<RowSums> expected;  // of both queries
+  };
+  static const Tables& Made() {
+    static const Tables made = [] {
+      Session maker(MakeTestRuntime({4, 1, uint64_t{1} << 30}), uint64_t{1} << 29);
+      Tables out{maker.Sql("SELECT range AS k, range * 3 AS v FROM range(1000)").Collect(),
+                 maker.Sql("SELECT range * 7919 % 1000003 AS v FROM range(400000)").Collect(), {}};
+      maker.RegisterTable("t", out.small);
+      maker.RegisterTable("large", out.large);
+      for (const auto* sql : {&kLookup, &kGroups}) out.expected.push_back(Sums(maker.Sql(*sql).Collect()));
+      return out;
+    }();
+    return made;
+  }
+  explicit World(size_t threads = 4, uint64_t limit = kLimit) : runtime(MakeTestRuntime({threads, 2, kAll})), session(runtime, limit), expected(Made().expected) {
+    session.RegisterTable("t", Made().small);
+    session.RegisterTable("large", Made().large);
   }
   static RowSums Sums(const Table& table) {
     RowSums out;
@@ -88,7 +104,7 @@ struct World {
   uint64_t Reserved() const { return runtime->stats().active_reserved_bytes; }
   std::shared_ptr<Runtime> runtime;
   Session session;
-  std::vector<RowSums> expected;  // of both
+  const std::vector<RowSums>& expected;
 };
 
 RowSums Read(ResultStream stream) {
@@ -333,18 +349,37 @@ void AQueryThatStillTriesCountsToo() {
   while (stream.Next()) {}
 }
 
+// The older one needs just as much as becomes free, but for the small part that a younger one has. Then that one has to stop. Otherwise it
+// would get the memory, since it lacks less, and the older one would wait for all of its time.
+void AYoungerOneDoesNotOvertake() {
+  World world;
+  auto first = std::make_unique<Holder>(world.session, kAll / 2);
+  const Holder second(world.session, kAll / 2 - kMiB);
+  auto older = std::make_unique<Holder>(world.session, kAll / 2 + kMiB);
+  const auto before = SmallStart::begun_again.load();
+  auto younger = QueryAccess::StartCollect(world.session.Sql(kLong));
+  while (world.Reserved() != kAll) std::this_thread::yield();
+  CHECK(!older->HasBegun());
+  first.reset();
+  CHECK(older->BeginsWithin(10s));
+  older.reset();
+  while (SmallStart::begun_again == before || world.Reserved() != kAll / 2 - kMiB + kLimit) std::this_thread::yield();
+  younger.Close();
+}
+
 // A long query can do with little memory, but only a few threads run it then. It begins for real at the same moment as if it had waited.
 void ALongOneGetsAllOfItsMemory() {
   for (const bool stream : {false, true}) {
     World world;
     auto large = world.Fill(8 * kMiB);
     const auto reserved = world.Reserved();
-    const auto query = world.session.Sql("SELECT sum(range % 7) AS s FROM range(1000000000000)");
+    const auto query = world.session.Sql(kLong);
+    const auto before = SmallStart::begun_again.load();
     const auto check = [&](auto running) {
       while (world.Reserved() == reserved) std::this_thread::yield();
       CHECK(world.Reserved() <= reserved + kMiB);
       large.clear();
-      while (world.Reserved() != kLimit) std::this_thread::yield();
+      while (SmallStart::begun_again == before || world.Reserved() != kLimit) std::this_thread::yield();
       running.Close();
     };
     stream ? check(query.Stream()) : check(QueryAccess::StartCollect(query));
@@ -464,6 +499,7 @@ int main() {
     RUN(SmallStreamsLeaveRoomForAnOlderQuery());
     RUN(StreamsCountBeforeTheyRun());
     RUN(AQueryThatStillTriesCountsToo());
+    RUN(AYoungerOneDoesNotOvertake());
     RUN(ALongOneGetsAllOfItsMemory());
     RUN(SmallOnesAreNotInTheWayOfALargeOne());
     RUN(AnErrorComesAtOnce());

@@ -659,6 +659,24 @@ struct RuntimeState : MemoryObserver {
     return Plus(Plus(promised.held, waits_most), small) <= all && FindMemoryLocked(query, bytes, Plus(promised.held, promised.reserved), false, look);
   }
 
+  // For a query that waits for `bytes` beside the `taken` ones. If nothing but the small parts of younger queries is in its way, these stop
+  // and begin again at their place in the queue: the youngest first, and no more of them than it takes. Otherwise the free memory would go
+  // to one of them, since it lacks less than the older query, and that would wait for all of its time.
+  void StopYoungerSmallLocked(const QueryState& query, uint64_t bytes, uint64_t taken, OpenLook& look) noexcept {
+    const auto free = options.memory_limit - std::min(options.memory_limit, taken);
+    if (!small_starts || bytes > Plus(Plus(free, small_bytes), look.unused.value_or(0))) return;
+    uint64_t parts = 0;
+    for (auto other = queries.rbegin(); other->get() != &query; ++other) parts += (*other)->begun_small_ ? (*other)->small_bytes_ : 0;
+    if (!parts || !FindMemoryLocked(query, bytes, taken - std::min(taken, parts), query.has_reader_, look)) return;
+    auto lacks = bytes - std::min(bytes, free);
+    for (auto other = queries.rbegin(); lacks && other->get() != &query; ++other) {
+      if (!(*other)->begun_small_) continue;
+      (*other)->budget_->StopSmall();
+      WakeLocked(**other);
+      lacks -= std::min(lacks, (*other)->small_bytes_);
+    }
+  }
+
   void AdmitLocked() noexcept {
     OpenLook look;
     const uint64_t missing = givers ? ReturnMemoryLocked(look) : 0;
@@ -715,6 +733,7 @@ struct RuntimeState : MemoryObserver {
         if (query->begins_again_ || (!fits && !small)) {
           waits_most = std::max(waits_most, query->reservation_);
           wants_most = std::max(wants_most, query->reservation_);
+          StopYoungerSmallLocked(*query, needed, Plus(Plus(held, reserved), missing), look);
           KeepWaitingLocked(*query, look);
           continue;
         }

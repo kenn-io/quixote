@@ -201,7 +201,7 @@ struct BudgetState {
   std::atomic<uint64_t> given_back{0};
   // The query has begun with a small part of its grant, and `given_back` is the rest. Once that is not enough it is `too_small`: see
   // QueryState::BeginAgain. Whoever asks how much is free hears of the whole, so that its steps go about their work as they would with
-  // it. Both change under the mutex of the ledger.
+  // it. `begins_small` changes under the mutex of the ledger.
   std::atomic<bool> begins_small{false}, too_small{false};
   // Odd while a thread changes `announced` and the sum of the ledger, and higher after each change.
   std::atomic<uint32_t> announcements{0};
@@ -287,6 +287,7 @@ class QueryBudget {
   // TakeBack() can give it the whole. EndSmall() leaves it a little beside that for good. See BudgetState::begins_small.
   void BeginSmall(uint64_t rest) noexcept;
   bool TakeRest() noexcept;
+  void StopSmall() noexcept { state_->too_small.store(true, std::memory_order_release); }  // As if that were not enough.
   void BeginAgain() noexcept;
   void EndSmall(uint64_t additional_bytes) noexcept;
   const std::shared_ptr<BudgetState>& state() const noexcept { return state_; }

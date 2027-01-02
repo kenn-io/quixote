@@ -780,6 +780,8 @@ result.
 - It gets the whole reservation at the moment when it would have got it without this, also if the small pipeline
   still runs then. That one has few threads, and for a stream it collects all rows before the first. So nothing
   begins later than without a small start, and only work is lost that would not have been done yet.
+- If nothing but small parts of younger requests is in the way of an older one, the youngest of them stop and wait at their place.
+  Otherwise the free memory would go to one of them, since it lacks less.
 - All small parts together are at most R/16. And a request begins with one only if the largest older request still fits
   beside them once all others have ended. So small starts never keep a large request waiting. The rows of a small stream can stay for
   ever. So one begins only if, beside what all streams can keep, there is room for the older request or stream that wants the most.
