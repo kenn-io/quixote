@@ -15,7 +15,7 @@ class BudgetResource;
 class QueryBudget;
 
 // Tells which right rows of a window join or an as-of join can count for some left row. Time is cut into pieces of one length, and the
-// filter has the pieces that the range of each left row touches, each together with its series. All rows in these can count. Some others
+// filter has the pieces that the range of each left row touches, each together with its series. If they touch most of the time, it has the series alone. All rows in these can count. Some others
 // pass too, and the join itself finds that out.
 class PieceFilter {
  public:
@@ -49,8 +49,10 @@ class PieceFilter {
   const Ends::Beyond beyond_;
   const int64_t earliest_, latest_;  // of all ranges
   int shift_ = 0;                    // of a time, for the number of its piece
-  // Two bits for each piece. Empty if the ranges touch most pieces: then every row from the earliest to the latest time passes.
+  // Two bits for each piece, and for each series that a left row has. If the ranges touch most pieces, only the series are there, and every row of
+  // these from the earliest to the latest time passes. Empty if there are no keys either.
   std::pmr::vector<uint64_t> words_;
+  bool only_series_ = false;
   int word_shift_ = 0;
   const uint64_t right_rows_;
   // How many more batches it tests although only few rows of the last ones could go. Each batch of which more could go adds some.

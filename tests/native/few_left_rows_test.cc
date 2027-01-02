@@ -93,7 +93,7 @@ void TheRightSideGivesWhatCounts(Session& session) {
     const auto held = [](FrameBound age) { return TimeRange{.start = Seconds(-30), .end = Seconds(0), .valid_at_start = true, .valid_for = std::move(age)}; };
     // The trades need the symbols 0 and 1, and only a number has a range. So two of three quotes are left: 94 of the 141 from 10:09:30 to 10:11:50.
     Check({{"a window", window(trades, {Seconds(-30), Seconds(0)}), 94, 27},
-           {"a window by a text", window(trades, {Seconds(-30), Seconds(0)}, "sym"), 141, 27},
+           {"a window by a text", window(trades, {Seconds(-30), Seconds(0)}, "sym"), 94, 27},
            {"a window by one text", window(one, {Seconds(-30), Seconds(0)}, "sym"), 44, 27},
            {"a window without a start", window(trades, {{}, Seconds(0)}), 474, 22},
            {"a window without an end", window(trades, {Seconds(0), {}}), 1600, 6},

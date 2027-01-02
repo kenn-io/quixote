@@ -56,6 +56,8 @@ uint64_t Number(uint64_t series, uint64_t piece) {
   const auto mixed = (series + piece * UINT64_C(0xbf58476d1ce4e5b9)) * UINT64_C(0x94d049bb133111eb);
   return mixed ^ (mixed >> 29);
 }
+// In place of a piece, for all time of a series. No piece has this number or kOutside if it is longer than one unit of time.
+constexpr uint64_t kSeries = uint64_t{1} << 63 | 1;
 uint64_t Bits(uint64_t place) { return uint64_t{1} << (place & 63) | uint64_t{1} << ((place >> 6) & 63); }
 // The sum, or the largest or smallest number if it is too large or too small.
 int64_t Add(int64_t a, int64_t b) {
@@ -135,17 +137,20 @@ std::shared_ptr<const PieceFilter> PieceFilter::Make(const std::shared_ptr<Budge
   // range or up to twice that, so a range touches two pieces at most in the average. If one row is enough of all others, longer pieces are
   // better, as long as the ranges touch few of them.
   const auto count = static_cast<double>(ranges), average = length / count;
-  const auto span = Length(earliest, latest) * static_cast<double>(CountSeries(schema, keys, batches).value_or(ranges));
+  const auto known = CountSeries(schema, keys, batches).value_or(ranges);
+  const auto span = Length(earliest, latest) * static_cast<double>(known);
   const auto pieces = takes_one ? std::min<uint64_t>(right_rows / ranges / 8, 64) : 0;
   const auto shortest = std::max(average, pieces ? span / count / static_cast<double>(pieces) : 0.0);
   out->shift_ = std::clamp(std::ilogb(std::max(shortest, 0.5)) + 1, int(takes_one), 62);
   // With few right rows for each left one, no piece has enough of them to drop some. And if the touched pieces lie anywhere, half of the time
   // is free of them as long as they are seven tenths as long together.
   const bool most = (takes_one && pieces < 4) || count * (average + std::ldexp(1.0, out->shift_)) > 0.7 * span;
-  if (most) return inside ? nullptr : out;
+  // The right side can still have many series that no left row has.
+  if (most && keys.empty()) return inside ? nullptr : out;
+  out->only_series_ = most;
 
-  // Sixteen bits or more for each piece. So one in a hundred rows passes by chance.
-  const auto words = std::bit_ceil(std::max<uint64_t>(ranges / 2, 16));
+  // Sixteen bits or more for each piece. So one in a hundred rows passes by chance. Of the series there can be more than a few rows have shown.
+  const auto words = std::bit_ceil(std::max<uint64_t>((most ? std::min<uint64_t>(4 * known, ranges) : ranges) / 2, 16));
   out->words_.resize(words);
   out->word_shift_ = 64 - std::countr_zero(words);
   std::array<uint64_t, kStep> series;
@@ -156,11 +161,14 @@ std::shared_ptr<const PieceFilter> PieceFilter::Make(const std::shared_ptr<Budge
       HashSeries(schema, keys, columns, begin, rows, series.data(), named.data());
       for (size_t i = 0; i < rows; ++i) {
         if (!(valid[i] & named[i])) continue;
-        const auto piece = static_cast<uint64_t>(first[i] >> out->shift_), after = static_cast<uint64_t>(last[i] >> out->shift_) + 1;
-        for (uint64_t p = piece; p != after; ++p) {
-          const auto place = Number(series[i], p);
+        const auto add = [&](uint64_t piece) {
+          const auto place = Number(series[i], piece);
           out->words_[place >> out->word_shift_] |= Bits(place);
-        }
+        };
+        if (most || takes_one) add(kSeries);
+        if (most) continue;
+        const auto piece = static_cast<uint64_t>(first[i] >> out->shift_), after = static_cast<uint64_t>(last[i] >> out->shift_) + 1;
+        for (uint64_t p = piece; p != after; ++p) add(p);
       }
     });
   }
@@ -233,6 +241,10 @@ std::optional<size_t> PieceFilter::Choose(const std::shared_ptr<BudgetResource>&
   std::array<uint8_t, kStep> valid;
   const bool all = words_.empty(), takes_one = beyond_ != Ends::Beyond::Nothing, newest = beyond_ == Ends::Beyond::Newest;
   size_t some = 0;
+  const auto has = [&](uint64_t a_series, uint64_t piece) {
+    const auto place = Number(a_series, piece), bits = Bits(place);
+    return (words_[place >> word_shift_] & bits) == bits;
+  };
   // Calls visit(row, place, piece) for the rows that no range touches, and gives all others to `chosen`.
   const auto go = [&](auto visit) {
     for (uint64_t begin = 0; begin < rows; begin += kStep) {
@@ -243,10 +255,7 @@ std::optional<size_t> PieceFilter::Choose(const std::shared_ptr<BudgetResource>&
       for (size_t i = 0; i < count; ++i) {
         const auto piece = static_cast<uint64_t>(times[i] >> shift_);
         bool touched = times[i] >= earliest_ && times[i] <= latest_;
-        if (!all) {
-          const auto place = Number(series[i], piece), bits = Bits(place);
-          touched &= (words_[place >> word_shift_] & bits) == bits;
-        }
+        if (!all) touched &= has(series[i], only_series_ ? kSeries : piece);
         chosen[some] = static_cast<uint32_t>(begin + i);
         some += size_t(touched & bool(valid[i]));
         if constexpr (!std::is_same_v<decltype(visit), std::nullptr_t>)
@@ -266,6 +275,7 @@ std::optional<size_t> PieceFilter::Choose(const std::shared_ptr<BudgetResource>&
   const bool fits = go([&](size_t i, uint32_t row, uint64_t piece) {
     // On the other side of all ranges nobody takes a row.
     if (newest ? times[i] > latest_ : times[i] < earliest_) return true;
+    if (!all && !has(series[i], kSeries)) return true;
     if (newest ? times[i] < earliest_ : times[i] > latest_) piece = kOutside;
     return each.Add({series[i], piece, times[i], row}, newest, same);
   });
