@@ -687,7 +687,10 @@ struct RuntimeState : MemoryObserver {
   // has lent or never had. Queries that run and end by themselves are not in the way of these, who have to wait for them anyway.
   bool FindSmallPartLocked(const QueryState& query, MemoryLedger::Commitments promised, uint64_t waits_most, uint64_t wants_most, OpenLook& look) noexcept {
     const auto bytes = query.small_bytes_, all = options.memory_limit, small = Plus(small_bytes, bytes);
-    if (!bytes || (small > all / kSmallShare && !begin_small_with)) return false;
+    // One small part less than what these four leave. Programs nearly always hold some results, and if the next large query lacked just
+    // their bytes, a small one would have to stop each time a large one begins, and wait behind all of those.
+    const auto most = all / kSmallShare;
+    if (!bytes || (small > std::max(bytes, most - std::min(most, bytes)) && !begin_small_with)) return false;
     if (query.has_reader_) {
       if (!look.streams) {
         look.streams.emplace(0, 0);

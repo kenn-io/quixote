@@ -202,7 +202,8 @@ A limit that you set stays exact: `qe.Session(query_memory_limit="2 GiB")` for a
 nearly all the memory. A query that does not find enough then begins with a small part: 1/256 of
 `runtime.memory_limit`, and at least 1 MiB. To look up a few rows takes no more than that. If it is not
 enough, the query begins again as soon as all of its memory is free, at its old place in the
-queue. So it never runs later than if it had waited. Some queries always wait for all of their
+queue. So it never begins later than if it had waited. But all queries that run share the threads, so a
+large one takes longer while many small ones run beside it. Some queries always wait for all of their
 memory:
 
 - a query that writes a file, an `INSERT` and a `CREATE TABLE ... AS`

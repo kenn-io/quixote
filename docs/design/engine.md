@@ -808,7 +808,9 @@ result.
 - Rows that are there are the caller's: they count in H from then on, in a table and in a stream, also before the caller comes for them.
   So the request can end, and does not wait for its caller.
 - One that tries still wants its whole reservation, so no budget grows meanwhile.
-- All small parts together are at most R/16. And a request begins with one only if the largest limit of an older request still fits
+- All small parts together are at most R/16 less one of them. Four requests with the default Q leave R/16, and so the next one of these still
+  fits beside what callers hold, up to one small part. Otherwise a small one would have to stop for a few bytes each time a large one
+  begins, and then wait behind all large ones. And a request begins with one only if the largest limit of an older request still fits
   beside them once all others have ended. So small starts never keep a large request waiting. The rows of a small stream can stay for
   ever. So one begins only if, beside what all streams can keep, there is room for the older request or stream that wants the most.
   That includes requests that still try with a small part.

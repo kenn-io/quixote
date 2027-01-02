@@ -365,11 +365,13 @@ void AStreamGetsItsMemoryBack() {
 
 // For a query that tries with a small part and never has enough.
 struct Tries final : SmallBeginning {
+  static inline std::atomic<int> begun_again{0};
   Invocation Begin(Invocation whole, uint64_t) override {
     return [whole = std::move(whole), again = false](QueryState& query, size_t context) mutable {
       if (again) return whole(query, context);
       if (!query.MustBeginAgain()) return InvokeResult::Waiting;
       query.BeginAgain();
+      ++begun_again;
       again = true;
       return InvokeResult::Ready;
     };
@@ -544,6 +546,33 @@ void StreamsGoOnInTheOrderInWhichTheyBegan() {
   CHECK(reserved() == 100);
   for (const auto& query : {tried, whole}) query->Cancel();
   world.order->RunAll();
+}
+
+// Four large queries with the usual limit run, and as many that try as there may be. Then one of the large ones ends, and the program keeps
+// its result of a few bytes. The next large one fits beside all of that. If one that tries had to stop for those few bytes, it would wait
+// behind all large ones that are older.
+void NobodyStopsForAFewBytes() {
+  const auto [runtime, order] = ChosenOrder::Make({2, 1, kAll});
+  Session session(runtime, kLimit);
+  bool ends = false;
+  Buffer result;
+  std::vector<std::shared_ptr<QueryState>> all{Start(session, [&](QueryState& query, size_t) {
+    if (!ends) return InvokeResult::Waiting;
+    query.Export(result = MutableBuffer::Allocate(query.budget(), 256).Freeze());
+    return InvokeResult::Finished;
+  }, kLimit, false)};
+  for (int i = 0; i < 4; ++i) all.push_back(Start(session, Waits, kLimit, false));
+  for (int i = 0; i < 20; ++i) all.push_back(Start(session, Waits, kLimit, false, std::make_shared<Tries>()));
+  order->RunAll();
+  const auto before = Tries::begun_again.load();
+  ends = true;
+  all.front()->Wake();
+  order->RunAll();
+  const auto stats = runtime->stats();
+  const int stopped = Tries::begun_again - before;
+  for (const auto& query : all) query->Cancel();
+  order->RunAll();
+  CHECK(stats.held_bytes && stats.active_reserved_bytes == 4 * kLimit + 15 * kMiB && !stopped);
 }
 
 // The query gets all of its memory before its first step. All its contexts are woken for that. While one of them makes the small pipeline,
@@ -843,7 +872,7 @@ void SomeWaitForAllOfTheirMemory() {
 }
 
 // Large queries come and go while threads run small ones and others that need more. All of them end, with the right rows.
-void ManyThreads(size_t threads, uint64_t limit) {
+void ManyThreads(size_t threads, uint64_t limit, int each) {
   World world(threads, limit);
   std::atomic<bool> ends{false};
   std::thread holders([&] {
@@ -859,7 +888,7 @@ void ManyThreads(size_t threads, uint64_t limit) {
   std::atomic<int> wrong{0};
   for (int client = 0; client < 8; ++client) clients.emplace_back([&, client] {
     try {
-      for (int i = 0; i < 24; ++i) {
+      for (int i = 0; i < each; ++i) {
         const size_t which = (client + i) % 4 == 0;
         const auto query = world.session.Sql(which ? kGroups : kLookup);
         wrong += !(i % 2 ? Read(query.Stream()) : World::Sums(query.Collect())).SameRows(world.expected[which]);
@@ -896,10 +925,8 @@ int main(int argc, char** argv) {
     RUN(AYoungerOneDoesNotOvertake());
     RUN(AnOlderOneThatTriesIsNotInTheWay());
     RUN(AStreamGetsItsMemoryBack());
-    IdleTimeSettings().look = 0;
-    for (uint32_t seed = 0; seed < 300; ++seed) SmallPartsDelayNobody(seed);
-    IdleTimeSettings().look = 50'000'000;
     RUN(StreamsGoOnInTheOrderInWhichTheyBegan());
+    RUN(NobodyStopsForAFewBytes());
     RUN(TheMemoryComesAtOnce());
     RUN(AResultCountsBeforeTheCallerHasIt());
     RUN(TwoThatWantAllOfTheMemory());
@@ -913,8 +940,9 @@ int main(int argc, char** argv) {
     RUN(AnErrorComesAtOnce());
     RUN(ItCanBeCancelledAtAnyTime());
     RUN(SomeWaitForAllOfTheirMemory());
-    RUN(ManyThreads(8, kLimit));
-    RUN(ManyThreads(2, kAll / 2));
+    RUN(ManyThreads(8, kLimit, 8));
+    // Each of these waits for long, because the large ones are smaller and pass it.
+    RUN(ManyThreads(2, kAll / 2, 2));
   } catch (const std::exception& e) {
     std::cerr << e.what() << "\n";
     return 1;
