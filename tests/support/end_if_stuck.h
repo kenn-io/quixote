@@ -27,6 +27,8 @@
 #include <ctime>
 #include <mach/mach.h>
 #include <pthread.h>
+#elif defined(_WIN32)
+#include "windows_threads.h"
 #endif
 
 #include "native_thread_id.h"
@@ -73,8 +75,25 @@ inline std::optional<std::vector<ThreadState>> OtherThreads() {
   }
   vm_deallocate(mach_task_self(), reinterpret_cast<vm_address_t>(ports), count * sizeof(*ports));
   return threads;
+#elif defined(_WIN32)
+  const auto all = WindowsThreads();
+  if (!all) return {};
+  for (const auto& thread : *all)
+    if (thread.id != quixote::detail::NativeThreadID() && !thread.IdlesInPool()) threads.push_back({thread.id, thread.switches, thread.Wants()});
+  return threads;
 #else
   return {};
+#endif
+}
+
+// What all threads of this process together have used of the processors.
+inline std::chrono::nanoseconds ProcessorTime() {
+#if defined(_WIN32)
+  return WindowsProcessorTime();
+#else
+  timespec used{};
+  clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &used);
+  return std::chrono::seconds(used.tv_sec) + std::chrono::nanoseconds(used.tv_nsec);
 #endif
 }
 
@@ -116,24 +135,29 @@ class EndIfStuck {
   }
 
  private:
-  // macOS writes a report with the stacks of all threads then, which CI keeps.
+  // macOS writes a report with the stacks of all threads then, which CI keeps. On Windows they come here.
   static void Abort(const std::string& why) {
     std::fprintf(stderr, "%s\n", why.c_str());
+#if defined(_WIN32)
+    std::fprintf(stderr, "%s", WindowsStacks().c_str());
+    std::fflush(stderr);
+    std::_Exit(3);
+#else
     std::abort();
+#endif
   }
 
   void Watch([[maybe_unused]] const Limits& limits, [[maybe_unused]] const std::function<void(const std::string&)>& then) {
-#if defined(__linux__) || defined(__APPLE__)
+#if defined(__linux__) || defined(__APPLE__) || defined(_WIN32)
     QuietLooks quiet;
     std::unique_lock lock(mutex_);
     while (!ended_.wait_for(lock, limits.between, [&] { return over_; })) {
       std::string why;
       if (quiet.Look(OtherThreads()) >= limits.looks)
         why = "This test is stuck. No thread of it has run or wanted to run at " + std::to_string(limits.looks) + " looks.";
-      timespec used{};
-      clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &used);
-      if (std::chrono::seconds(used.tv_sec) + std::chrono::nanoseconds(used.tv_nsec) > limits.processor)
-        why = "This test does not come to an end. It has used the processors for " + std::to_string(used.tv_sec) + " seconds.";
+      if (const auto used = ProcessorTime(); used > limits.processor)
+        why = "This test does not come to an end. It has used the processors for " +
+              std::to_string(std::chrono::duration_cast<std::chrono::seconds>(used).count()) + " seconds.";
       if (why.empty()) continue;
       lock.unlock();
       then(why);
