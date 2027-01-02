@@ -15,6 +15,7 @@
 #include <fcntl.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include "memory.h"
@@ -138,6 +139,28 @@ void ThreadsWriteTogether() {
   Need(!wrong, std::to_string(wrong) + " parts have other bytes");
 }
 
+// A forked child lets go of what it has got from its parent. Both have the same file open, and the parent still reads its regions.
+void AChildTakesNothingAway() {
+  const Limits limits(0);
+  const Disk disk;
+  const auto bytes = Bytes(30'000, 3);
+  std::optional<SpillFile> file(std::in_place, disk.ledger);
+  file->Append(bytes);
+  const auto child = ::fork();
+  if (child == 0) {
+    ::alarm(10);  // Only a child that waits for ever gets there.
+    file->Truncate(5000, 0);
+    file.reset();
+    ::_exit(0);
+  }
+  int status = 1;
+  while (::waitpid(child, &status, 0) != child) {}
+  Need(child > 0 && !status, "the child has not ended well: " + std::to_string(status));
+  std::vector<std::byte> got(bytes.size());
+  file->Read(0, got);
+  Need(got == bytes, "the child has changed the bytes of its parent");
+}
+
 // The application has opened all files that the process may have.
 void NoFileIsLeft() {
   const Disk disk;
@@ -193,6 +216,7 @@ int main() {
   for (int fd = STDERR_FILENO + 1; fd < 1024; ++fd) ::close(fd);
   RUN(EachHasItsOwnBytes());
   RUN(ThreadsWriteTogether());
+  RUN(AChildTakesNothingAway());
   RUN(NoFileIsLeft());
   RUN(OneQueryWithManyCounts());
 }

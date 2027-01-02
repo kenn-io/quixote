@@ -48,6 +48,7 @@ class SharedSpillFile {
  private:
   const int fd_;
   const uint64_t region_bytes_;
+  const uint64_t epoch_;  // See CurrentForkEpoch(). A child only has a copy of `taken_`, and the file itself belongs to its parent.
   std::mutex mutex_;
   std::vector<bool> taken_;  // For each region up to the last one that somebody has.
 };

@@ -201,7 +201,7 @@ SharedSpillFile* SpillDirectory::SharedIfCrowded(int error) const {
   return shared_.get();
 }
 
-SharedSpillFile::SharedSpillFile(int fd) : fd_(fd), region_bytes_(TestSpillLimits().region_bytes) {}
+SharedSpillFile::SharedSpillFile(int fd) : fd_(fd), region_bytes_(TestSpillLimits().region_bytes), epoch_(CurrentForkEpoch()) {}
 SharedSpillFile::~SharedSpillFile() { ::close(fd_); }
 
 SharedSpillFile::Regions::Place SharedSpillFile::Regions::At(uint64_t offset) {
@@ -222,6 +222,7 @@ SharedSpillFile::Regions::Place SharedSpillFile::Regions::At(uint64_t offset) {
 }
 
 void SharedSpillFile::Regions::KeepFirst(uint64_t bytes) {
+  if (file_.epoch_ != CurrentForkEpoch()) return;
   std::lock_guard lock(mutex_);
   const auto keep = bytes / file_.region_bytes_ + (bytes % file_.region_bytes_ != 0);
   if (numbers_.size() <= keep) return;
