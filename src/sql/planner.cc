@@ -234,7 +234,7 @@ Query RenameToFresh(PlannerState& st, const Query& q, std::string qualifier,
       auto type = column.is_struct ? Type::Struct({{column.name, Type::Boolean, true, {}}}) : Type::Boolean;
       proj.push_back(detail::ExprAccess::Unreadable(type, column.why).Alias(phys));
       const std::string disp = i < named ? (*override_names)[i] : column.name;
-      out_cols.push_back({qualifier, fq, disp, detail::FoldAscii(disp), phys, std::move(type)});
+      out_cols.push_back({qualifier, fq, disp, detail::FoldAscii(disp), phys, std::move(type), column.nullable, false});
       out_cols.back().unreadable = {unread, &column};
       continue;
     }
@@ -5152,8 +5152,10 @@ Table BuildDescribe(const Relation& rel, const std::vector<std::string>& key = {
   for (const auto& c : rel.columns) {
     if (c.hidden) continue;
     bool nullable = c.nullable;
-    for (const auto& f : fields) {
-      if (f.name == c.physical) nullable = f.nullable;
+    if (!c.unreadable) {
+      for (const auto& f : fields) {
+        if (f.name == c.physical) nullable = f.nullable;
+      }
     }
     const bool in_key = std::ranges::find(key, c.physical) != key.end();
     rows.push_back({c.name, c.unreadable ? c.unreadable->type + " (cannot be read)" : c.type.ToString(), nullable ? "YES" : "NO", in_key ? "PRI" : ""});

@@ -264,6 +264,9 @@ class QuixoteCopies(Quixote):
         return self.copies
 
     def query(self, sql):
+        # Catalog metadata inspects the session's own tables, views and keys, not their copies.
+        if re.search(r"\binformation_schema\b", sql, re.I) or re.match(r"\s*DESCRIBE\b", sql, re.I):
+            return super().query(sql)
         return self.collect(self.copy(), sql)
 
     def program(self, test):

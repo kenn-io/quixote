@@ -5765,8 +5765,9 @@ void RegisterExpandedParquet(Session& session, std::string name, std::vector<std
   if (expanded.empty()) throw EngineError(ErrorCode::Invalid, "RegisterParquet requires at least one path");
   EnableParquetSql(session);
   // First what can fail without harm. Once the name reads the new files, this must not throw.
-  const auto schema = OpenAndKeepParquet(session, expanded)->schema();
-  detail::CatalogAccess::RegisterFileEntry(session, "parquet", std::move(name), std::move(expanded), schema, false, primary_key);
+  const auto scan = OpenAndKeepParquet(session, expanded);
+  detail::CatalogAccess::RegisterFileEntry(session, "parquet", std::move(name), std::move(expanded), scan->schema(),
+                                           false, primary_key, scan->unread());
 }
 
 }  // namespace

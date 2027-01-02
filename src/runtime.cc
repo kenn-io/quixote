@@ -1998,9 +1998,11 @@ void CatalogAccess::SetFormatHooks(Session& session, std::string format, FileFor
 }
 void CatalogAccess::RegisterFileEntry(Session& session, std::string format, std::string name,
                                       std::vector<std::string> paths, Schema schema, bool temporary,
-                                      const std::vector<std::string>& primary_key) {
-  session.state_->catalog->Register(temporary, std::move(name),
-                                    FileCatalogEntry{std::move(format), std::move(paths), std::move(schema)}, primary_key);
+                                      const std::vector<std::string>& primary_key,
+                                      std::shared_ptr<const std::vector<UnreadColumn>> unread) {
+  session.state_->catalog->Register(
+      temporary, std::move(name),
+      FileCatalogEntry{std::move(format), std::move(paths), std::move(schema), std::move(unread)}, primary_key);
 }
 }  // namespace detail
 }  // namespace quixote

@@ -21,8 +21,8 @@ using Lines = std::vector<std::string>;
 using Repetition = format::FieldRepetitionType;
 const std::string kUnread = "cannot read the Parquet column 'x'", kAmbiguous = "ambiguous column reference";
 
-PageColumn Wide(const std::string& name = "x") {
-  auto type = PageType(name, format::Type::FIXED_LEN_BYTE_ARRAY, true);
+PageColumn Wide(const std::string& name = "x", bool nullable = true) {
+  auto type = PageType(name, format::Type::FIXED_LEN_BYTE_ARRAY, nullable);
   type.__set_type_length(32);
   type.__set_converted_type(format::ConvertedType::DECIMAL);
   type.__set_precision(70);
@@ -146,8 +146,22 @@ void NoStarLeavesItOut() {
     tables.Unread(query);
   const auto described = Rows(*tables.session.Execute("DESCRIBE t").table);
   CHECK(described.size() == 3);
-  const std::string columns[] = {"i|int64", "x|FIXED_LEN_BYTE_ARRAY(32) with the annotation DECIMAL (cannot be read)", "s|utf8"};
-  for (size_t i = 0; i < 3; ++i) CHECK(described[i].starts_with(columns[i]));
+  const std::string columns[] = {"i|int64|YES|", "x|FIXED_LEN_BYTE_ARRAY(32) with the annotation DECIMAL (cannot be read)|YES|", "s|utf8|YES|"};
+  for (size_t i = 0; i < 3; ++i) CHECK(described[i] == columns[i]);
+  tables.Is("SELECT column_name, CAST(ordinal_position AS BIGINT), data_type, is_nullable "
+            "FROM information_schema.columns WHERE table_name = 't' ORDER BY ordinal_position",
+            {"i|1|int64|YES",
+             "x|2|FIXED_LEN_BYTE_ARRAY(32) with the annotation DECIMAL (cannot be read)|YES",
+             "s|3|utf8|YES"});
+  // A required (non-nullable) unread Parquet column reports is_nullable = 'NO' in both DESCRIBE and information_schema.
+  {
+    Tables required(Made(Wide("x", false)));
+    CHECK(Rows(*required.session.Execute("DESCRIBE t").table)[1] ==
+          "x|FIXED_LEN_BYTE_ARRAY(32) with the annotation DECIMAL (cannot be read)|NO|");
+    required.Is("SELECT column_name, CAST(ordinal_position AS BIGINT), is_nullable "
+                "FROM information_schema.columns WHERE table_name = 't' ORDER BY ordinal_position",
+                {"i|1|YES", "x|2|NO", "s|3|YES"});
+  }
   tables.Is("SELECT u.* FROM t JOIN u USING (i)", {"1|7"});
   tables.Is("SELECT * EXCLUDE (t.x, s) FROM t JOIN u USING (i)", {"1|7"});
   tables.Is("SELECT * EXCLUDE (a.x, b.x, s) FROM t AS a, t AS b WHERE a.i + b.i = 6", {"3|3"});

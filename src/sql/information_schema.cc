@@ -15,6 +15,7 @@
 #include "batch.h"
 #include "memory.h"
 #include "nested.h"
+#include "query.h"
 #include "quixote/error.h"
 #include "scan.h"
 #include "sql/catalog.h"
@@ -289,9 +290,15 @@ Table BuildColumns(const Session& session, const detail::ActiveStatement& active
     const Schema obj_schema = obj.kind() == CatalogObjectKind::View
                                   ? ListedViewSchema(session, active, snapshot, obj, is_temp)
                                   : obj.table_schema();
+    std::shared_ptr<const detail::UnreadColumns> query_unread;
     const detail::UnreadColumns* unread = nullptr;
     if (const auto* table = std::get_if<detail::TableCatalogEntry>(&obj.payload)) {
       unread = table->unread.get();
+    } else if (const auto* file = std::get_if<detail::FileCatalogEntry>(&obj.payload)) {
+      unread = file->unread.get();
+    } else if (const auto* query = std::get_if<detail::QueryCatalogEntry>(&obj.payload)) {
+      query_unread = detail::QueryAccess::UnreadOf(query->query);
+      unread = query_unread.get();
     }
     const size_t others = unread ? unread->size() : 0;
     const size_t total = obj_schema.fields.size() + others;
@@ -300,7 +307,8 @@ Table BuildColumns(const Session& session, const detail::ActiveStatement& active
       const auto ordinal = static_cast<int32_t>(i + 1);
       if (other < others && (*unread)[other].place == i) {
         const auto& col = (*unread)[other++];
-        rows.push_back({obj.catalog, obj.schema, obj.name, col.name, ordinal, "YES",
+        rows.push_back({obj.catalog, obj.schema, obj.name, col.name, ordinal,
+                        col.nullable ? "YES" : "NO",
                         col.type + " (cannot be read)", {}, {}, {}, {}, "NO"});
         continue;
       }
