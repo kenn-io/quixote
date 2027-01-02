@@ -73,7 +73,7 @@ struct QueryData {
   std::shared_ptr<const SourceTexts> texts = JoinTexts(left ? left->texts : nullptr, right ? right->texts : nullptr);
   std::shared_ptr<const DeferredFilter> filter = {};
   // A recursion has its seed on the left, no right side and nothing to bind.
-  bool IsRecursion() const { return left && !right && !bind && !filter; }
+  bool IsRecursion() const { return input && input->iterate && left && !right && !bind && !filter; }
   // Stage properties that a filter does not change (schema, upstream, sort/limit/aggregate/values).
   const BoundPlan& StageShape() const { return filter ? *filter->base : *plan; }
   // Full bound plan, materializing a deferred filter chain once in O(chain).

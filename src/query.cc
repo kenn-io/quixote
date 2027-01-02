@@ -823,7 +823,10 @@ Query detail::QueryAccess::WithSeen(const Query& query, std::pair<uint32_t, uint
   };
   auto copy = std::make_shared<QueryData>(data);
   copy->plan = note(note, *data.Plan());
-  copy->filter.reset();
+  if (data.filter) {
+    copy->bind = [exprs = data.filter->exprs](const BoundPlan& plan) { return BindFilter(plan, exprs); };
+    copy->filter.reset();
+  }
   return Query(std::move(copy));
 }
 Query detail::QueryAccess::WithSchema(const Query& query, Schema schema) {
