@@ -2416,6 +2416,12 @@ DiagnosticsSnapshot RuntimeAccess::SnapshotDiagnostics(const SessionBinding& bin
   return out;
 }
 
+std::vector<ExecutionInfo> RuntimeAccess::SnapshotExecutions(const SessionBinding& binding) {
+  const bool allow_runtime = binding.session->runtime_diagnostics.load(std::memory_order_acquire);
+  return binding.runtime->state_->Executions(
+      allow_runtime ? std::nullopt : std::optional<uint64_t>{binding.session->id});
+}
+
 ActiveStatements& RuntimeAccess::Statements(const Session& session) { return session.runtime_->state_->statements; }
 const SessionState* RuntimeAccess::State(const Session& session) noexcept { return session.state_.get(); }
 bool RuntimeAccess::IsForkedChild(const Session& session) noexcept { return session.runtime_->state_->IsForkedChild(); }

@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <cstdint>
 #include <limits>
 #include <memory>
@@ -23,13 +24,23 @@
 namespace quixote::sql {
 namespace {
 
-enum class DiagnosticsKind : uint8_t { Memory, Spill, Settings };
+enum class DiagnosticsKind : uint8_t { Memory, Spill, Settings, Queries };
 
 std::string_view KindName(DiagnosticsKind kind) noexcept {
   switch (kind) {
     case DiagnosticsKind::Memory: return "quixote_memory";
     case DiagnosticsKind::Spill: return "quixote_spill";
     case DiagnosticsKind::Settings: return "quixote_settings";
+    case DiagnosticsKind::Queries: return "quixote_queries";
+  }
+  return "";
+}
+
+std::string_view StateName(ExecutionState state) noexcept {
+  switch (state) {
+    case ExecutionState::Queued: return "queued";
+    case ExecutionState::Admitted: return "admitted";
+    case ExecutionState::Stopping: return "stopping";
   }
   return "";
 }
@@ -39,6 +50,9 @@ int64_t ClampInt64(uint64_t value) noexcept {
 }
 
 detail::CellValue Int64Cell(int64_t value) noexcept { return {true, value, {}, {}}; }
+detail::CellValue Float64Cell(double value) noexcept {
+  return {true, std::bit_cast<uint64_t>(value), {}, {}};
+}
 detail::CellValue TextCell(std::string_view text) noexcept { return {true, 0, text, {}}; }
 
 const Schema& SchemaFor(DiagnosticsKind kind) {
@@ -75,6 +89,19 @@ const Schema& SchemaFor(DiagnosticsKind kind) {
           {"value", Type::Utf8, false, {}},
           {"scope", Type::Utf8, false, {}},
           {"unit", Type::Utf8, false, {}},
+      }};
+      return kSchema;
+    }
+    case DiagnosticsKind::Queries: {
+      static const Schema kSchema{{
+          {"execution_id", Type::Int64, false, {}},
+          {"session_id", Type::Int64, false, {}},
+          {"state", Type::Utf8, false, {}},
+          {"elapsed_ms", Type::Float64, false, {}},
+          {"admission_wait_ms", Type::Float64, false, {}},
+          {"memory_limit", Type::Int64, false, {}},
+          {"reserved_bytes", Type::Int64, false, {}},
+          {"tag", Type::Utf8, false, {}},
       }};
       return kSchema;
     }
@@ -146,12 +173,16 @@ std::string_view SettingField(const SettingRow& row, size_t col) noexcept {
 class DiagnosticsScanState final : public detail::ScanState {
  public:
   DiagnosticsScanState(DiagnosticsKind kind, detail::DiagnosticsSnapshot snapshot,
+                       std::vector<ExecutionInfo> queries,
                        std::shared_ptr<detail::QueryBudget> budget,
                        detail::ScanProjection projection, std::size_t contexts)
       : kind_(kind),
         snapshot_(std::move(snapshot)),
         settings_(kind == DiagnosticsKind::Settings ? BuildSettingRows(snapshot_) : std::vector<SettingRow>{}),
-        total_rows_(kind == DiagnosticsKind::Settings ? settings_.size() : 1),
+        queries_(std::move(queries)),
+        total_rows_(kind == DiagnosticsKind::Settings
+                        ? settings_.size()
+                        : (kind == DiagnosticsKind::Queries ? queries_.size() : 1)),
         budget_(std::move(budget)),
         projection_(std::move(projection)),
         slots_(std::max<std::size_t>(1, contexts)) {}
@@ -224,6 +255,22 @@ class DiagnosticsScanState final : public detail::ScanState {
       return detail::PackCells(budget_, field.type, row_indices.size(),
                                [val](size_t) { return Int64Cell(val); });
     }
+    if (kind_ == DiagnosticsKind::Queries) {
+      return detail::PackCells(budget_, field.type, row_indices.size(), [&](size_t i) {
+        const auto& q = queries_[row_indices[i]];
+        switch (col) {
+          case 0: return Int64Cell(ClampInt64(q.execution_id));
+          case 1: return Int64Cell(ClampInt64(q.session_id));
+          case 2: return TextCell(StateName(q.state));
+          case 3: return Float64Cell(static_cast<double>(q.elapsed_ns) / 1e6);
+          case 4: return Float64Cell(static_cast<double>(q.admission_wait_ns) / 1e6);
+          case 5: return Int64Cell(ClampInt64(q.memory_limit));
+          case 6: return Int64Cell(ClampInt64(q.reserved_bytes));
+          case 7: return TextCell(q.tag);
+          default: return detail::CellValue{};
+        }
+      });
+    }
     return detail::PackCells(budget_, field.type, row_indices.size(), [&](size_t i) {
       return TextCell(SettingField(settings_[row_indices[i]], col));
     });
@@ -232,6 +279,7 @@ class DiagnosticsScanState final : public detail::ScanState {
   DiagnosticsKind kind_;
   detail::DiagnosticsSnapshot snapshot_;
   std::vector<SettingRow> settings_;
+  std::vector<ExecutionInfo> queries_;
   uint64_t total_rows_;
   std::shared_ptr<detail::QueryBudget> budget_;
   detail::ScanProjection projection_;
@@ -253,6 +301,11 @@ class DiagnosticsScanPlan final : public detail::ScanPlan {
                                           const detail::ScanProjection& projection,
                                           std::size_t contexts,
                                           std::span<const detail::ScanKeyFilter>) const override {
+    if (kind_ == DiagnosticsKind::Queries) {
+      auto queries = detail::RuntimeAccess::SnapshotExecutions(binding_);
+      return std::make_unique<DiagnosticsScanState>(kind_, detail::DiagnosticsSnapshot{}, std::move(queries),
+                                                    std::move(budget), projection, contexts);
+    }
     auto snap = detail::RuntimeAccess::SnapshotDiagnostics(binding_);
     if (kind_ != DiagnosticsKind::Settings && !snap.runtime_diagnostics) {
       throw EngineError(ErrorCode::Invalid,
@@ -260,8 +313,8 @@ class DiagnosticsScanPlan final : public detail::ScanPlan {
                             "() requires runtime diagnostics permission on this session; "
                             "call Session::SetRuntimeDiagnostics(true)");
     }
-    return std::make_unique<DiagnosticsScanState>(kind_, std::move(snap), std::move(budget),
-                                                  projection, contexts);
+    return std::make_unique<DiagnosticsScanState>(kind_, std::move(snap), std::vector<ExecutionInfo>{},
+                                                  std::move(budget), projection, contexts);
   }
 
  private:
@@ -272,16 +325,17 @@ class DiagnosticsScanPlan final : public detail::ScanPlan {
 }  // namespace
 
 bool IsDiagnosticsTableFunction(std::string_view folded_name) noexcept {
-  return folded_name == "quixote_memory" || folded_name == "quixote_spill" ||
-         folded_name == "quixote_settings";
+  return folded_name == "quixote_memory" || folded_name == "quixote_queries" ||
+         folded_name == "quixote_settings" || folded_name == "quixote_spill";
 }
 
 std::shared_ptr<detail::ScanPlan> MakeDiagnosticsScan(const Session& session,
                                                       std::string_view folded_name) {
   std::optional<DiagnosticsKind> kind;
   if (folded_name == "quixote_memory") kind = DiagnosticsKind::Memory;
-  else if (folded_name == "quixote_spill") kind = DiagnosticsKind::Spill;
+  else if (folded_name == "quixote_queries") kind = DiagnosticsKind::Queries;
   else if (folded_name == "quixote_settings") kind = DiagnosticsKind::Settings;
+  else if (folded_name == "quixote_spill") kind = DiagnosticsKind::Spill;
   if (!kind) return nullptr;
   return std::make_shared<DiagnosticsScanPlan>(detail::RuntimeAccess::Bind(session), *kind);
 }

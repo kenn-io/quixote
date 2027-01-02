@@ -1,12 +1,19 @@
 // SPDX-License-Identifier: MIT
+#include <atomic>
+#include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
+#include <latch>
+#include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "batch.h"
 #include "check.h"
 #include "quixote/error.h"
+#include "quixote/query.h"
 #include "quixote/runtime.h"
 #include "quixote/sql.h"
 #include "quixote/table_function.h"
@@ -37,6 +44,10 @@ std::vector<std::string> FormatRows(const Table& table) {
         } else if (fields[c].type.id() == TypeId::Int64) {
           int64_t v = 0;
           std::memcpy(&v, col.values.data() + pos * sizeof(int64_t), sizeof(int64_t));
+          line += std::to_string(v);
+        } else if (fields[c].type.id() == TypeId::Float64) {
+          double v = 0;
+          std::memcpy(&v, col.values.data() + pos * sizeof(double), sizeof(double));
           line += std::to_string(v);
         } else if (fields[c].type.id() == TypeId::Utf8) {
           line += detail::StringAt(col, r).value();
@@ -254,13 +265,20 @@ void TestAccountingReservedNamesAndClosedSession() {
     CHECK(st.held_bytes > 0);
   }
   CHECK(rt->stats().held_bytes == 0);
+  {
+    const auto tbl = session.Sql("SELECT * FROM quixote_queries()").Collect();
+    const auto st = rt->stats();
+    CHECK(st.imported_logical_bytes == 0);
+    CHECK(st.held_bytes > 0);
+  }
+  CHECK(rt->stats().held_bytes == 0);
 
   // Built-in diagnostics names cannot be shadowed by host table functions.
   TableFunction tf;
   tf.bind = [](const BindContext&, const TableFunctionCall&) -> Query {
     throw EngineError(ErrorCode::Internal, "unreachable");
   };
-  for (const char* name : {"quixote_memory", "quixote_spill", "quixote_settings"}) {
+  for (const char* name : {"quixote_memory", "quixote_queries", "quixote_spill", "quixote_settings"}) {
     bool rejected = false;
     try {
       session.RegisterTableFunction(name, tf);
@@ -282,6 +300,273 @@ void TestAccountingReservedNamesAndClosedSession() {
   CHECK(session.runtime_diagnostics());
 }
 
+class GatedSource final : public BatchSource {
+ public:
+  GatedSource(Batch batch, std::latch& entered, std::latch& release)
+      : batch_(std::move(batch)), entered_(entered), release_(release) {}
+
+  const Schema& schema() const override { return batch_.schema(); }
+
+  std::optional<Batch> Next() override {
+    if (done_) return std::nullopt;
+    done_ = true;
+    entered_.count_down();
+    release_.wait();
+    return batch_;
+  }
+
+  void RequestCancel() noexcept override {}
+
+ private:
+  Batch batch_;
+  std::latch& entered_;
+  std::latch& release_;
+  bool done_ = false;
+};
+
+struct QueryRow {
+  int64_t execution_id = 0;
+  int64_t session_id = 0;
+  std::string state;
+  double elapsed_ms = 0;
+  double admission_wait_ms = 0;
+  int64_t memory_limit = 0;
+  int64_t reserved_bytes = 0;
+  std::string tag;
+};
+
+std::vector<QueryRow> ReadQueryRows(const Table& table) {
+  std::vector<QueryRow> out;
+  for (const auto& batch : table.batches()) {
+    const auto cols = detail::Columns(batch);
+    CHECK(cols.size() == 8);
+    for (uint64_t r = 0; r < batch.num_rows(); ++r) {
+      auto read_i64 = [&](size_t c) {
+        int64_t v = 0;
+        std::memcpy(&v, cols[c].values.data() + (cols[c].offset + r) * sizeof(int64_t), sizeof(int64_t));
+        return v;
+      };
+      auto read_f64 = [&](size_t c) {
+        double v = 0;
+        std::memcpy(&v, cols[c].values.data() + (cols[c].offset + r) * sizeof(double), sizeof(double));
+        return v;
+      };
+      out.push_back({
+          read_i64(0),
+          read_i64(1),
+          std::string(detail::StringAt(cols[2], r).value()),
+          read_f64(3),
+          read_f64(4),
+          read_i64(5),
+          read_i64(6),
+          std::string(detail::StringAt(cols[7], r).value()),
+      });
+    }
+  }
+  return out;
+}
+
+const QueryRow* FindByTag(const std::vector<QueryRow>& rows, std::string_view tag) {
+  for (const auto& row : rows) {
+    if (row.tag == tag) return &row;
+  }
+  return nullptr;
+}
+
+Batch SampleBatch(Session& session, std::string_view sql) {
+  const auto tbl = session.Sql(sql).Collect();
+  return tbl.batches().front();
+}
+
+void TestQueriesSessionIsolationViewsAndRevocation() {
+  RuntimeOptions opts;
+  opts.cpu_threads = 2;
+  opts.io_threads = 1;
+  opts.memory_limit = 64ULL << 20;
+  opts.kept_memory_limit = 0;
+  auto rt = Runtime::Make(opts);
+  auto db = Database::Make(rt);
+  auto restricted = db->Connect(8ULL << 20);
+  auto permitted = db->Connect(8ULL << 20);
+  permitted->SetRuntimeDiagnostics(true);
+
+  const Batch sample = SampleBatch(*restricted, "SELECT CAST(1 AS BIGINT) AS v");
+  std::latch entered_a{1}, release_a{1};
+  std::latch entered_b{1}, release_b{1};
+
+  auto stream_a = restricted->FromSource(std::make_shared<GatedSource>(sample, entered_a, release_a))
+                      .Stream({.memory_limit = 4ULL << 20, .tag = "session_a_work"});
+  auto stream_b = permitted->FromSource(std::make_shared<GatedSource>(sample, entered_b, release_b))
+                      .Stream({.memory_limit = 5ULL << 20, .tag = "session_b_work"});
+  const uint64_t exec_a = stream_a.execution_id();
+  const uint64_t exec_b = stream_b.execution_id();
+
+  std::thread reader_a([&] { while (stream_a.Next()) {} });
+  std::thread reader_b([&] { while (stream_b.Next()) {} });
+  entered_a.wait();
+  entered_b.wait();
+
+  constexpr const char* kSelectAll =
+      "SELECT execution_id, session_id, state, elapsed_ms, admission_wait_ms, "
+      "memory_limit, reserved_bytes, tag FROM quixote_queries() ORDER BY execution_id";
+
+  // Default session sees only its own in-flight executions (the active stream and this query).
+  {
+    const auto rows = ReadQueryRows(restricted->Sql(kSelectAll).Collect({.tag = "restricted_diag"}));
+    CHECK(rows.size() == 2);
+    for (const auto& row : rows) CHECK(row.session_id == static_cast<int64_t>(restricted->id()));
+    const auto* a = FindByTag(rows, "session_a_work");
+    const auto* self = FindByTag(rows, "restricted_diag");
+    CHECK(a != nullptr && self != nullptr);
+    CHECK(FindByTag(rows, "session_b_work") == nullptr);
+    CHECK(a->execution_id == static_cast<int64_t>(exec_a));
+    CHECK(a->state == "admitted");
+    CHECK(std::isfinite(a->elapsed_ms) && a->elapsed_ms >= 0.0);
+    CHECK(std::isfinite(a->admission_wait_ms) && a->admission_wait_ms >= 0.0);
+    CHECK(a->admission_wait_ms <= a->elapsed_ms);
+    CHECK(a->memory_limit == static_cast<int64_t>(4ULL << 20));
+    CHECK(a->reserved_bytes == static_cast<int64_t>(4ULL << 20));
+    CHECK(self->state == "admitted");
+    CHECK(self->execution_id > static_cast<int64_t>(exec_b));
+  }
+
+  // Permitted session sees executions across all sessions on the runtime.
+  const auto prepared_permitted = permitted->Sql(kSelectAll);
+  {
+    const auto rows = ReadQueryRows(prepared_permitted.Collect({.tag = "permitted_diag"}));
+    CHECK(rows.size() == 3);
+    const auto* a = FindByTag(rows, "session_a_work");
+    const auto* b = FindByTag(rows, "session_b_work");
+    const auto* self = FindByTag(rows, "permitted_diag");
+    CHECK(a != nullptr && b != nullptr && self != nullptr);
+    CHECK(a->execution_id == static_cast<int64_t>(exec_a));
+    CHECK(a->session_id == static_cast<int64_t>(restricted->id()));
+    CHECK(b->execution_id == static_cast<int64_t>(exec_b));
+    CHECK(b->session_id == static_cast<int64_t>(permitted->id()));
+    CHECK(b->memory_limit == static_cast<int64_t>(5ULL << 20));
+    CHECK(b->reserved_bytes == static_cast<int64_t>(5ULL << 20));
+  }
+
+  // Shared view created by a permitted session still enforces the reader's session scope.
+  permitted->Execute("CREATE VIEW v_queries AS SELECT execution_id, session_id, state, tag FROM quixote_queries()");
+  {
+    const auto rows = FormatRows(restricted->Sql("SELECT session_id, tag FROM v_queries ORDER BY tag").Collect({.tag = "via_view"}));
+    const std::string sid = std::to_string(restricted->id());
+    const std::vector<std::string> expected = {sid + "|session_a_work", sid + "|via_view"};
+    CHECK(rows == expected);
+  }
+
+  // Revoking runtime diagnostics immediately narrows already-prepared queries to own-session scope.
+  permitted->SetRuntimeDiagnostics(false);
+  {
+    const auto rows = ReadQueryRows(prepared_permitted.Collect({.tag = "after_revoke"}));
+    CHECK(rows.size() == 2);
+    for (const auto& row : rows) CHECK(row.session_id == static_cast<int64_t>(permitted->id()));
+    CHECK(FindByTag(rows, "session_a_work") == nullptr);
+    CHECK(FindByTag(rows, "session_b_work") != nullptr);
+    CHECK(FindByTag(rows, "after_revoke") != nullptr);
+  }
+
+  release_a.count_down();
+  release_b.count_down();
+  reader_a.join();
+  reader_b.join();
+}
+
+void TestQueriesQueuedAndStoppingStates() {
+  // Verify "queued" state via a build-side gated join so the diagnostic scan opens
+  // only after a second query is waiting in admission.
+  {
+    RuntimeOptions opts;
+    opts.cpu_threads = 2;
+    opts.io_threads = 1;
+    opts.memory_limit = 8ULL << 20;
+    opts.kept_memory_limit = 0;
+    auto rt = Runtime::Make(opts);
+    Session observer(rt, 4ULL << 20);
+    Session waiter(rt, 6ULL << 20);
+    observer.SetRuntimeDiagnostics(true);
+
+    const Batch gate_batch = SampleBatch(observer, "SELECT CAST(0 AS BIGINT) AS v");
+    std::latch gate_entered{1}, gate_release{1};
+    auto gate = std::make_shared<GatedSource>(gate_batch, gate_entered, gate_release);
+    observer.RegisterQuery("gate", observer.FromSource(gate));
+
+    std::atomic<bool> observed_queued{false};
+    std::thread obs_thread([&] {
+      const auto tbl = observer.Sql(
+          "SELECT execution_id, session_id, state, elapsed_ms, admission_wait_ms, "
+          "memory_limit, reserved_bytes, tag "
+          "FROM quixote_queries() WHERE execution_id > (SELECT MAX(v) FROM gate)")
+          .Collect({.memory_limit = 4ULL << 20, .tag = "observer"});
+      const auto rows = ReadQueryRows(tbl);
+      const auto* q = FindByTag(rows, "queued_work");
+      if (q != nullptr && q->state == "queued" && q->reserved_bytes == 0 &&
+          q->session_id == static_cast<int64_t>(waiter.id()) &&
+          q->memory_limit == static_cast<int64_t>(6ULL << 20) &&
+          std::isfinite(q->admission_wait_ms) && q->admission_wait_ms >= 0.0) {
+        observed_queued.store(true, std::memory_order_release);
+      }
+    });
+    gate_entered.wait();
+
+    std::thread waiter_thread([&] {
+      (void)waiter.Sql("SELECT 1").Collect({.memory_limit = 6ULL << 20, .tag = "queued_work"});
+    });
+    for (;;) {
+      bool saw = false;
+      for (const auto& info : rt->Executions()) {
+        if (info.tag == "queued_work" && info.state == ExecutionState::Queued) {
+          saw = true;
+          break;
+        }
+      }
+      if (saw) break;
+      std::this_thread::yield();
+    }
+    gate_release.count_down();
+    obs_thread.join();
+    waiter_thread.join();
+    CHECK(observed_queued.load(std::memory_order_acquire));
+  }
+
+  // Verify "stopping" state while a cancelled query waits for its host source to return.
+  {
+    RuntimeOptions opts;
+    opts.cpu_threads = 2;
+    opts.io_threads = 1;
+    opts.memory_limit = 32ULL << 20;
+    opts.kept_memory_limit = 0;
+    auto rt = Runtime::Make(opts);
+    Session worker(rt, 4ULL << 20);
+    Session observer(rt, 4ULL << 20);
+    observer.SetRuntimeDiagnostics(true);
+
+    const Batch sample = SampleBatch(worker, "SELECT CAST(1 AS BIGINT) AS v");
+    std::latch entered{1}, release{1};
+    auto stream = worker.FromSource(std::make_shared<GatedSource>(sample, entered, release))
+                      .Stream({.memory_limit = 4ULL << 20, .tag = "stopping_work"});
+    std::thread reader([&] {
+      try {
+        while (stream.Next()) {}
+      } catch (const EngineError&) {
+      }
+    });
+    entered.wait();
+    worker.Cancel();
+
+    const auto rows = ReadQueryRows(observer.Sql(
+        "SELECT execution_id, session_id, state, elapsed_ms, admission_wait_ms, "
+        "memory_limit, reserved_bytes, tag FROM quixote_queries() WHERE tag = 'stopping_work'").Collect());
+    CHECK(rows.size() == 1);
+    CHECK(rows[0].state == "stopping");
+    CHECK(rows[0].session_id == static_cast<int64_t>(worker.id()));
+
+    release.count_down();
+    reader.join();
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -289,4 +574,6 @@ int main() {
   RUN(TestFreshSnapshotsAndRevocation());
   RUN(TestSpillSettingsHideDirectoryPath());
   RUN(TestAccountingReservedNamesAndClosedSession());
+  RUN(TestQueriesSessionIsolationViewsAndRevocation());
+  RUN(TestQueriesQueuedAndStoppingStates());
 }

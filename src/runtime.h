@@ -305,6 +305,7 @@ struct DiagnosticsSnapshot {
 };
 struct RuntimeAccess {
   static DiagnosticsSnapshot SnapshotDiagnostics(const SessionBinding& binding);
+  static std::vector<ExecutionInfo> SnapshotExecutions(const SessionBinding& binding);
   static ActiveStatements& Statements(const Session& session);
   static const SessionState* State(const Session& session) noexcept;
   // Throws if the session or its runtime is closed. The lock of the statements is held.
