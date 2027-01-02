@@ -364,8 +364,6 @@ void ContextsSayWhatTheyTakeNext() {
       memory.Mark();
       state.IngestBatch(0, scratch, Columns(batch), 0, rows, {});
       const auto took = memory.most() - before;
-      // One context gets the texts of all others in the end.
-      if (const auto work = state.WorkToFinish(); texts && !state.NumPartitions(0)) CHECK(work.tasks.front().bytes >= work.tuples * 100);
       // Nobody knows anything before the first batch, and who makes the partitions looks for room itself.
       if (!step) continue;
       if (partitions != state.NumPartitions(0)) {
@@ -563,17 +561,36 @@ void TextsOfTwoColumnsCountOnce() {
   const auto operands = DistinctOperands(*plan, *storage);
   const auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), uint64_t{1} << 30);
   std::pmr::unsynchronized_pool_resource pool;
-  DistinctState state(&pool, budget, *plan, operands, 2);
+  DistinctState state(&pool, budget, *plan, operands, 3);
   KernelScratch scratch(&pool);
   const auto& first = table.batches().front();
-  CHECK(first.num_rows() >= 6000);
+  CHECK(first.num_rows() >= 8000);
   state.IngestBatch(0, scratch, Columns(first), 0, 3000, {});
   state.IngestBatch(1, scratch, Columns(first), 3000, 3000, {});
-  for (const auto& task : state.WorkToFinish().tasks) CHECK(task.bytes >= 3000 * 100);
+  // Only the texts of the second context move: 2,000 more rows of the first one add nothing but their places, and 1,000 long ones of the second one
+  // add all of their bytes.
+  const auto last_merge = [&] { return state.WorkToFinish().tasks.front().bytes; };
+  const auto before = last_merge();
+  state.IngestBatch(0, scratch, Columns(first), 6000, 2000, {});
+  CHECK(before >= 3000 * 100 && last_merge() < before + 2000 * 50);
+  const auto long_texts = session.Sql("SELECT repeat('x', 2000) || i AS u, repeat('y', 2000) || i AS w FROM range(1000) t(i)").Collect();
+  const auto with_own = last_merge();
+  state.IngestBatch(1, scratch, Columns(long_texts.batches().front()), 0, 1000, {});
+  CHECK(last_merge() >= with_own + 1000 * 2000 && last_merge() < with_own + 1000 * 2400);
+  // Two texts of 22,000 bytes leave a third of their block empty.
+  const auto larger_texts = session.Sql("SELECT repeat('x', 22000) || i AS u, repeat('y', 22000) || i AS w FROM range(50) t(i)").Collect();
+  const auto with_long = last_merge();
+  state.IngestBatch(1, scratch, Columns(larger_texts.batches().front()), 0, 50, {});
+  CHECK(last_merge() >= with_long + 50 * 30'000);
+  const auto own = state.OwnGrowthBytes(0, 1000);
+  CHECK(!state.NumPartitions(0) && state.OwnGrowthBytes(0, 1000, 8 << 20) <= own + (8 << 20));  // Without partitions nobody begins a block.
   for (const auto& batch : table.batches()) state.IngestBatch(0, scratch, Columns(batch), 0, batch.num_rows(), {});
   CHECK(state.NumPartitions(0) && state.NumPartitions(1));
   const auto without = state.OwnGrowthBytes(0, 1000), with = state.OwnGrowthBytes(0, 1000, 8 << 20);
   CHECK(with >= without + (7 << 20) && with < without + (12 << 20));
+  // The third context has none yet. Of 100,000 bytes it begins two blocks of 64 KiB for one column, and then one for the other.
+  const auto few = state.OwnGrowthBytes(2, 1000, 100'000) - state.OwnGrowthBytes(2, 1000);
+  CHECK(few >= 128 << 10 && few < 1 << 20);
 }
 
 // The texts of a column, too. Here are 45,000 of 300 bytes in 100,000 rows, for two threads with 48 MiB. They need more than the quarter of it that

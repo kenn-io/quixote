@@ -1955,9 +1955,9 @@ uint64_t DistinctState::OwnGrowthBytes(size_t worker, size_t rows, uint64_t text
         if (parts) return op.parts->GrowthBytes(worker, rows + (own.local ? own.local->size() : 0), text + has);
         return own.local ? std::max<uint64_t>(has + own.local->size() * op.layout.row_stride, own.local->strings().GrowthBytes(rows) + text) : 0;
       };
-      // The texts are those of all columns together. But each column can begin another block for some of them.
+      // The texts are those of all columns together. But each column with partitions can begin another block for some of them.
       const auto without = growth(0);
-      bytes += without + (of_texts ? DistinctParts::kMostTextBytes : 0);
+      bytes += without + (of_texts && parts ? op.parts->NextTextBlockBytes(worker) : 0);
       of_texts = std::max(of_texts, growth(text_bytes) - without);
       continue;
     }
@@ -1985,12 +1985,12 @@ DistinctState::FinalWork DistinctState::WorkToFinish() const {
   for (size_t d = 0; d < operands_.size(); ++d) {
     const auto& op = operands_[d];
     const bool texts = op.layout.kind == DistinctParts::Kind::Text;
-    uint64_t own = 0, own_text = 0;
+    uint64_t own = 0, moved_text = 0;
     for (size_t i = 0; i < workers_.size(); ++i) {
       const auto& local = workers_[i].ops[d].local;
       if (!local) continue;
       own += local->size();
-      if (texts) own_text += local->strings().bytes();
+      if (texts && i) moved_text += local->strings().BlockBytes();
       if (op.parts) work.chunk_bytes += op.parts->GrowthBytes(i, local->size(), op.layout.kind == DistinctParts::Kind::Text ? local->strings().bytes() : 0);
       if (op.num_partitions) work.chunk_bytes += std::min(local->size(), op.num_partitions + local->size() / op.chunk_rows) * op.chunk_rows * op.layout.row_stride;
     }
@@ -2008,12 +2008,12 @@ DistinctState::FinalWork DistinctState::WorkToFinish() const {
       continue;
     }
     if (!op.num_partitions) {
-      // The first context gets what the others have.
+      // The first context gets what the others have. Its own texts stay where they are.
       const auto& first = workers_[0].ops[d].local;
       const auto more = own - (first ? first->size() : 0);
       work.tuples += own;
       const auto bytes = first ? texts ? first->strings().GrowthBytes(more) : first->GrowthBytes(more, false) : DistinctTable::BytesFor(more, key_count_ + 1);
-      work.tasks.push_back({bytes + own_text, own});
+      work.tasks.push_back({bytes + moved_text, own});
       continue;
     }
     for (size_t p = 0; p < op.num_partitions; ++p) {

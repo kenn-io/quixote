@@ -105,6 +105,8 @@ class StringPool {
   size_t HashOf(size_t id) const { return At(id).hash; }
   // The most that adding `count` strings can allocate at once beside their text.
   size_t GrowthBytes(size_t count) const;
+  // What the blocks of its strings take, with the ends that stayed empty. Another pool that gets the same strings takes about as much.
+  size_t BlockBytes() const;
  private:
   struct Entry {
     size_t hash;

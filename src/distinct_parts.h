@@ -84,6 +84,8 @@ class DistinctParts {
   // What a context takes at most with so many more rows, beside its lookup. If they are texts, these have so many bytes, and none is much
   // longer than those before.
   uint64_t GrowthBytes(size_t context, size_t rows, uint64_t text_bytes = 0) const;
+  // Of the block that the context begins for its next texts once the last one is full.
+  size_t NextTextBlockBytes(size_t context) const;
   // The rows of all blocks. While a context adds some, this can miss a few.
   uint64_t RowCount() const;
   // Calls `visit(Rows)` for all of them, in which a row can come more than once. No context adds any then.

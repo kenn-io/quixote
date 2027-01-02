@@ -108,6 +108,12 @@ size_t StringPool::GrowthBytes(size_t count) const {
   return bytes;
 }
 
+size_t StringPool::BlockBytes() const {
+  size_t bytes = 0;
+  for (const auto& block : blocks_) bytes += block.size();
+  return bytes;
+}
+
 void StringPool::InternAll(std::span<const std::string_view> texts, std::span<const uint64_t> hashes) {
   constexpr size_t kAhead = 64, kLarge = 4096;
   for (size_t first = 0; first < texts.size(); first += kAhead) {
