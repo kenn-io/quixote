@@ -367,13 +367,13 @@ bool DistinctParts::TextsPileUp(size_t p, size_t waiting) const {
       waiting_bytes_.load(std::memory_order_relaxed) + UnkeptTextBytes() >= budget_->state()->Room() / 4;
 }
 
-// One repeat for so many different rows makes a pass worth it. A pass reads only the hashes of the texts that are kept. So it takes
-// as long for short ones as for long ones, and saves more memory the longer they are. The first one copies all texts, and if few
-// repeat, it need not come.
+// One repeat for so many different rows makes a pass worth it. A pass looks at all that is kept, and the end does that once more, where all contexts
+// share the work evenly. So a pass only saves memory, and for short texts that takes one repeat for each, as for numbers. Long texts take more of it,
+// but a pass reads just the hashes of those that are kept. The first one copies all texts, and if few repeat, it need not come.
 size_t DistinctParts::Share(size_t p) const {
   if (kind_ != Kind::Text) return 1;
-  const size_t share = std::clamp<size_t>(text_length_.load(std::memory_order_relaxed) / 16, 4, 8);
-  return KeptRows(p) ? share : share / 2;
+  const size_t share = std::clamp<size_t>(text_length_.load(std::memory_order_relaxed) / 64, 1, 8);
+  return KeptRows(p) ? share : std::max<size_t>(1, share / 2);
 }
 
 // How many different rows a partition seems to have, with those that wait. Nothing knows that for rows without a key.
