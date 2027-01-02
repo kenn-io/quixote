@@ -1565,7 +1565,19 @@ Relation PlanJoin(PlannerState& st, JoinInputs source) {
     return source.unmatched && of_right == (ref.join_type == JoinType::Left) ? LitNull(c.type) : Col(c.physical);
   };
   const auto remember = [&](Relation out) {
-    if (source.unmatched) return out;  // Further conditions stay above it.
+    if (source.unmatched) {
+      // What the application has noted at a column of the other side, its metadata, belongs to the NULLs as well.
+      auto schema = out.query.schema();
+      bool noted = false;
+      for (const auto& field : source.inputs[ref.join_type == JoinType::Left ? 1 : 0].query.schema().fields) {
+        const auto at = std::ranges::find(schema.fields, field.name, &Field::name);
+        if (field.metadata.empty() || at == schema.fields.end()) continue;
+        at->metadata = field.metadata;
+        noted = true;
+      }
+      if (noted) out.query = detail::QueryAccess::WithSchema(out.query, std::move(schema));
+      return out;  // Further conditions stay above it.
+    }
     source.joined = out.query;
     source.columns = out.columns;
     out.inputs = std::make_shared<const JoinInputs>(std::move(source));
