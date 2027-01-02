@@ -72,7 +72,12 @@ class LeftFirst {
   void SetValues();
   void MakePieces(QueryState& query);
   void MakeFilters(QueryState& query);
-  bool TimesLeaveFewRows() const;
+  // The conditions on the time of a scan, and how many rows its row groups have that these leave.
+  struct TimeRange {
+    std::vector<std::shared_ptr<const BoundExpr>> conditions;
+    uint64_t rows;
+  };
+  std::optional<TimeRange> ShortTimeRange() const;
 
   const JoinPlan& join_;
   std::shared_ptr<OnlyRow> values_ = std::make_shared<OnlyRow>(std::make_shared<std::atomic<bool>>(false));

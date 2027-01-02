@@ -233,7 +233,7 @@ bool ShareValues(const Column& a, const Column& b) {
 }  // namespace
 
 std::optional<size_t> PieceFilter::Choose(const std::shared_ptr<BudgetResource>& resource, const Schema& schema, std::span<const size_t> keys, size_t time,
-                           const Batch& batch, uint64_t rows, std::span<uint32_t> chosen) const {
+                           const Batch& batch, uint64_t first, uint64_t rows, std::span<uint32_t> chosen) const {
   constexpr uint64_t kOutside = uint64_t{1} << 63;  // No piece has this number, as they are longer than one unit of time if this is needed.
   const auto columns = Columns(batch);
   std::array<uint64_t, kStep> series;
@@ -247,8 +247,8 @@ std::optional<size_t> PieceFilter::Choose(const std::shared_ptr<BudgetResource>&
   };
   // Calls visit(row, place, piece) for the rows that no range touches, and gives all others to `chosen`.
   const auto go = [&](auto visit) {
-    for (uint64_t begin = 0; begin < rows; begin += kStep) {
-      const auto count = static_cast<size_t>(std::min<uint64_t>(kStep, rows - begin));
+    for (uint64_t begin = first, end = first + rows; begin < end; begin += kStep) {
+      const auto count = static_cast<size_t>(std::min<uint64_t>(kStep, end - begin));
       ReadTimes(schema.fields[time].type, columns[time], begin, std::span(times).first(count));
       if (!takes_one && (all || only_series_)) {
         // The ranges lie close together, so mostly no row is among them.
@@ -325,16 +325,18 @@ std::optional<Batch> PieceFilter::Select(const std::shared_ptr<QueryBudget>& bud
   // To test a row takes far less than to keep it and to sort it, so it is worth it if a quarter of the rows can go. Once it was not for some
   // batches, it only looks at one of sixteen, until that changes.
   const auto rows = batch.num_rows();
-  // A few rows tell if a batch has other series than the left rows.
-  constexpr uint64_t kFew = 256;
-  if (only_series_ && beyond_ == Ends::Beyond::Nothing && rows > 4 * kFew) {
+  // A few rows tell if a batch has other series than the left rows. They come from all parts of it, as it can be in the order of the series.
+  constexpr uint64_t kParts = 16, kFew = 16;
+  if (only_series_ && beyond_ == Ends::Beyond::Nothing && rows > 4 * kParts * kFew) {
     std::array<uint32_t, kFew + 1> few;
-    if (*Choose(resource, schema, keys, time, batch, kFew, few) > kFew * 3 / 4) return {};
+    uint64_t pass = 0;
+    for (uint64_t part = 0; part < kParts; ++part) pass += *Choose(resource, schema, keys, time, batch, part * (rows / kParts), kFew, few);
+    if (pass > kParts * kFew * 3 / 4) return {};
   }
   const auto patience = patience_.load(std::memory_order_relaxed);
   if (batches_.fetch_add(1, std::memory_order_relaxed) % 16 && !patience) return {};
   std::pmr::vector<uint32_t> chosen(rows + 1, resource.get());
-  const auto some = Choose(resource, schema, keys, time, batch, rows, chosen);
+  const auto some = Choose(resource, schema, keys, time, batch, 0, rows, chosen);
   chosen.resize(some.value_or(0));
   const bool drops = some && 4 * (rows - *some) >= rows && MayCopy(*budget, schema, batch, chosen);
   patience_.store(drops ? std::min(patience + 3, kPatience) : std::max(patience - 1, 0), std::memory_order_relaxed);
