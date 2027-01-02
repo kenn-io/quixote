@@ -25,6 +25,8 @@ class OnlyRow {
   // Tells which columns are wanted. While the stages of a run are made.
   void Want(size_t column) { values_.emplace_back(column, nullptr); }
   void Set(const Schema& schema, std::span<const Column> columns);
+  // The same for one value, such as an end of a range, where the values are no columns of a row. All others stay unknown.
+  void SetValue(size_t column, std::shared_ptr<const BoundExpr> value);
   // A constant, or null if the join has no row or several, or if the value is too long to be worth it.
   std::shared_ptr<const BoundExpr> Value(size_t column) const;
 
@@ -32,6 +34,12 @@ class OnlyRow {
   std::shared_ptr<std::atomic<bool>> gate_;
   std::vector<std::pair<size_t, std::shared_ptr<const BoundExpr>>> values_;
 };
+
+// Whether the values of a type are signed numbers in their order, so that a condition can compare them with an end of a range: whole numbers, days and
+// timestamps.
+bool IsPlainNumber(const Type& type);
+// A constant of such a type, as near to the number as the type has one, or NULL.
+std::shared_ptr<const BoundExpr> NumberOrNull(const Type& type, std::optional<Int128> number);
 
 // Conditions that rows have to pass further up in the plan, and that need the values of such rows. A scan that starts after these are
 // known tests a copy of the conditions. The conditions themselves stay where they are, so a copy that says less, or none, only

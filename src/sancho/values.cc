@@ -32,6 +32,18 @@ int64_t DaysAfterFirst(const std::string& period) {
   const auto [months, days] = MonthsAndDays(period);
   return (months == 12 ? 366 : months == 3 ? 92 : months == 1 ? 31 : days) - 1;
 }
+int64_t LeastDaysAfterFirst(const std::string& period) {
+  const auto [months, days] = MonthsAndDays(period);
+  return (months == 12 ? 365 : months == 3 ? 90 : months == 1 ? 28 : days) - 1;
+}
+
+Period PeriodOf(const Value& value) { return {value.parts[1]->text, value.parts.size() == 3 ? value.parts[2]->text : value.type.zone}; }
+
+bool Divides(const Period& part, const Period& whole) {
+  const auto [months, days] = MonthsAndDays(part.length);
+  const auto [all_months, all_days] = MonthsAndDays(whole.length);
+  return part.zone == whole.zone && (days == 1 || (months ? all_months && all_months % months == 0 : all_days && all_days % days == 0));
+}
 
 std::string ZoneName(const std::string& name, Place place) {
   if (const auto spelled = detail::TimeZone::Spelled(name); !spelled.empty()) return std::string(spelled);

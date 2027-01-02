@@ -30,7 +30,7 @@ def test_every_python_version_list_matches_the_expected_wheels():
     assert re.match(r"cp3\{([\d,]+)\}-", build)[1].split(",") == expected
     workflow = (root / ".github/workflows/wheels.yml").read_text()
     # macOS and Windows each install the interpreters, then loop over them.
-    lists = re.findall(r"(?:--no-bin|for version in)((?: 3\.\d+\.\d+){2,})", workflow)
+    lists = re.findall(r"(?:--upgrade|for version in)((?: 3\.\d+){2,})", workflow)
     assert len(lists) == 4
     for versions in lists:
         assert [version.split(".")[1] for version in versions.split()] == expected

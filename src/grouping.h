@@ -17,6 +17,7 @@
 #pragma once
 #include "kernels.h"
 #include "key_runs.h"
+#include "short_texts.h"
 #include "small_keys.h"
 #include <algorithm>
 #include <atomic>
@@ -75,7 +76,7 @@ struct EntryStrings {
 
 struct GroupScratch {
   explicit GroupScratch(std::pmr::memory_resource* r)
-      : keys(r), valid(r), hashes(r), ids(r), entries(r), small_keys(r) {}
+      : keys(r), valid(r), hashes(r), ids(r), entries(r), short_texts(r), small_keys(r) {}
   std::pmr::vector<int64_t> keys;
   std::pmr::vector<uint8_t> valid;
   std::pmr::vector<GroupHash> hashes;
@@ -88,6 +89,7 @@ struct GroupScratch {
     auto& known = entries[key];
     return !known.dictionary.owner_before(column.children) && !column.children.owner_before(known.dictionary) ? &known : nullptr;
   }
+  std::pmr::vector<ShortTexts> short_texts;  // Of each key, if it comes as plain text.
   SmallKeys small_keys;
   RunGauge run_gauge{64};  // When to look for neighboring rows with the same keys. A look reads 1,024 rows of a batch.
   // Whether two keys are single bytes or take few values, which both have a faster way than runs. The first batch finds
@@ -152,6 +154,10 @@ struct PrepareMergeTestHooks {
   std::atomic<size_t> parallel_headroom_spills{0};
 };
 PrepareMergeTestHooks& PrepareMergeHooks();
+// Counts the frames of groups that other contexts than the first one have written to disk.
+std::atomic<size_t>& ParallelSpillFrames();
+// Lets a test hold a context that has collected the values of a batch and has not yet looked at what the next one can add.
+std::function<void()>& AfterCollecting();
 // The decoded text a scan can hold of a column with 32-bit offsets. A test
 // sets less, to let a small budget keep a large table.
 std::atomic<uint64_t>& LargestTextBatch();
@@ -307,13 +313,16 @@ class GroupState {
   uint64_t EstimatePrefixes() const;
   bool AccumulateNarrowSum(std::span<const Column>, uint64_t begin, uint64_t count, bool filtered);
   void ExpandOrderedSums();
+  // Is called before the sums of keys in order become a table, which takes several times as much. It can take them with PutAside().
+  const std::function<void()>* before_expanding = nullptr;
   void PruneOrderedRange(size_t begin, const SumFilter&);
   bool compact_sums() const { return compact_sums_; }
   int64_t OrderedSum(size_t id) const { return static_cast<int64_t>(accumulators_[id].sum); }
   // Arrays that start take `byte_limit` at most, and `wider_limit` when they become wider, if it is given.
   bool AccumulateDense(std::span<const Column>, uint64_t begin, uint64_t count, Selection, uint64_t byte_limit,
                        size_t contexts, uint64_t input_rows = 0, std::optional<uint64_t> wider_limit = {});
-  void MoveBitmapTo(GroupState& empty);
+  // Moves the bitmap, or the sums of keys in order, to an empty state. The groups of this one begin anew.
+  void PutAside(GroupState& empty);
   void MaterializeDistinct();
   // The keys of so many words of the bitmap, with their counts. `rows` is how many there are, if the caller has counted.
   Batch EmitDistinct(const std::shared_ptr<QueryBudget>&, size_t begin, size_t words, std::optional<size_t> rows = {}) const;
@@ -335,11 +344,11 @@ class GroupState {
   // both to FinishDistinctRange while no other thread uses this state.
   size_t MergeDistinctRange(const GroupState& other, size_t begin, size_t count, DenseCarries& carries);
   void FinishDistinctRange(size_t added, const DenseCarries& carries);
-  // The most memory that MaterializeDistinct and a few new groups take at once. The arrays for the rows double then, one
-  // after the other, and the lookup has at least two places for each.
+  // The most memory that MaterializeDistinct or ExpandOrderedSums and a few new groups take at once. The arrays for the rows
+  // double then, one after the other, and the lookup has at least two places for each.
   uint64_t MaterializePeak() const {
-    const uint64_t rows = distinct_count_ + 1;
-    return 3 * rows * (sizeof(int64_t) + sizeof(uint8_t) + sizeof(GroupHash) + aggregate_count_ * sizeof(Accumulator)) +
+    const uint64_t rows = size() + 1;
+    return 3 * rows * (sizeof(int64_t) + sizeof(uint8_t) + sizeof(GroupHash) + aggregate_count_ * sizeof(Accumulator) + decimal_count_ * sizeof(DecimalSum)) +
         std::bit_ceil(2 * rows) * sizeof(uint32_t);
   }
   // Whether AddToDense can take the groups of a state that has them in a hash table: no NULL and no key outside.

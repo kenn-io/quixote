@@ -483,6 +483,15 @@ Expr LastEndedDay(const Expr& at, const std::string& zone) {
   return IfElse(at.GreaterEqual(LitTicks(kFirstZoneDay * kDay, kMoment)).And(at.Less(LitTicks(kEndOfZoneDays * kDay, kMoment))), last, everywhere);
 }
 
+Expr LastEndedPeriod(const Expr& at, const Period& period, bool moments) {
+  // The next day has not ended, so neither has its period.
+  const auto next = LastEndedDay(at, period.zone).DateAddDays(Lit(int64_t{1})).DateTrunc(std::string(*Unit(period.length)));
+  if (!moments) return next.DateAddDays(Lit(int64_t{-1}));
+  const auto before = Moment(next.Cast(quixote::Type::Timestamp(TimeUnit::Nano)), period.zone).Cast(quixote::Type::Int64).Subtract(Lit(int64_t{1})).Cast(kMoment);
+  // `floor` gives no beginning that is so early. Its local time would not fit for the first years that there are.
+  return IfElse(at.Less(LitTicks(kFirstZoneDay * kDay, kMoment)), LitNull(kMoment), before);
+}
+
 const Function* FindFunction(std::string_view name) {
   const auto at = std::ranges::lower_bound(kTable, name, {}, &Function::name);
   return at != kTable.end() && at->name == name ? &*at : nullptr;

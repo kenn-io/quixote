@@ -34,20 +34,15 @@ jobs:
       - uses: astral-sh/setup-uv@v10.3.3
         with:
           version: "0.14.0"
+      - uses: jdx/mise-action@v5.6.2
+        with:
+          version: 2026.12.23
+          add_shims_to_path: false
+          cache: false
       - name: Prepare workspace-local tools
         run: |
-          mkdir -p prefix/ccache prefix/mold
-          curl -fL https://github.com/ccache/ccache/releases/download/v4.14.2/ccache-4.14.2-linux-x86_64-glibc.tar.xz -o prefix/ccache/archive
-          printf '%s  %s\n' bd1313f5316f594443dcb4113a4191c666ac6450e0cf016ff8cb8b080f46c160 prefix/ccache/archive | sha256sum --check
-          tar -xf prefix/ccache/archive -C prefix/ccache --strip-components=1
-          curl -fL https://github.com/rui314/mold/releases/download/v3.0.0/mold-3.0.0-x86_64-linux.tar.gz -o prefix/mold/archive
-          printf '%s  %s\n' 6c90d4a474c7c0409dfb575be03a5345878ac14fdba18de8b40fa58c60121189 prefix/mold/archive | sha256sum --check
-          tar -xf prefix/mold/archive -C prefix/mold --strip-components=1
-          uv python install --no-bin 3.14.4
+          uv python install --no-bin
           uv sync --locked --no-install-project --only-group interop
-          uv venv prefix/tools --python 3.14.4
-          uv pip install --python prefix/tools cmake==4.4.5 ninja==1.13.2
-          for dir in prefix/ccache prefix/mold/bin prefix/tools/bin; do echo "$PWD/$dir" >> "$GITHUB_PATH"; done
       - name: Build the SQL test program
         id: build
         run: |
@@ -118,19 +113,23 @@ jobs:
           cmake -S . -B build/tsan -G Ninja -DCMAKE_BUILD_TYPE=Debug -DCMAKE_C_COMPILER=gcc -DCMAKE_CXX_COMPILER=g++ \
             -DCMAKE_CXX_FLAGS="-fsanitize=thread -fno-omit-frame-pointer" -DCMAKE_CXX_FLAGS_DEBUG="-O1 -g1" \
             -DBUILD_TESTING=ON -DQUIXOTE_BUILD_PARQUET=ON -DQUIXOTE_BUILD_PYTHON=OFF
-          cmake --build build/tsan --target sqltest query_test sort_test sort_memory_test sort_refusals_test sort_many_batches_test \
-            window_frame_test window_join_test topk_cutoff_test \
-            grouping_test grouped_runs_test distinct_group_test group_model_test join_rows_test join_order_test join_range_test \
-            arrow_dictionary_keys_test
+          # The programs of all tests that the next step runs, so that a new test needs no second entry here.
+          names='^(query|sort.*|window_frame.*|window_join|topk_cutoff|grouping.*|group_model_.*|grouped_runs|distinct_group|distinct_parts|join_rows|join_order|join_range|arrow_dictionary_keys)$'
+          programs=$(sed -nE 's@^add_test\((\[=\[([^]]*)\]=\]|"([^"]*)") ("[^"]*/([^"/]+)"|\[=\[[^]]*/([^]/]+)\]=\]).*@\2\3 \5\6@p' build/tsan/CTestTestfile.cmake | awk -v names="$names" '$1 ~ names {print $2}' | sort -u)
+          test -n "$programs"
+          echo "$programs"
+          cmake --build build/tsan --target sqltest $programs
+          echo "names=$names" >> "$GITHUB_OUTPUT"
           # The limits of the tests are for a build that is many times faster.
           sed -i -E 's/TIMEOUT "[0-9]+"/TIMEOUT "1200"/' build/tsan/CTestTestfile.cmake
           # ThreadSanitizer cannot place its own memory if the system spreads addresses more than this.
           sudo sysctl vm.mmap_rnd_bits=28
       - name: Look for races in queries, groupings, sorts, windows and joins
         if: always() && steps.tsan.outcome == 'success'
+        env:
+          NAMES: ${{ steps.tsan.outputs.names }}
         run: |
-          ctest --test-dir build/tsan --no-tests=error --output-on-failure -j 2 \
-            -R '^(query|sort.*|window_frame.*|window_join|topk_cutoff|grouping.*|group_model_.*|grouped_runs|distinct_group|join_rows|join_order|join_range|arrow_dictionary_keys)$'
+          ctest --test-dir build/tsan --no-tests=error --output-on-failure -j 2 -R "$NAMES"
       - name: Look for races in the SQL tests
         # Not with --little-memory: a std::call_once that throws hangs under ThreadSanitizer.
         if: always() && steps.tsan.outcome == 'success'
@@ -155,7 +154,7 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -qq --no-install-recommends g++-11
-          uv venv prefix/oldest --managed-python --python 3.14.4
+          uv venv prefix/oldest --managed-python
           uv pip install --python prefix/oldest . pyarrow
           uv run --no-project --python prefix/oldest python -I examples/getting_started.py
       - name: Run several clients with 512 MiB for all
@@ -165,7 +164,7 @@ jobs:
             prefix/oldest/bin/python -I tests/qualification/small_container.py 120
       - name: Compare random statements with a second way to the same answer
         run: |
-          uv pip install --python prefix/oldest polars==2.0.0 numpy==2.5.5
+          uv pip install --python prefix/oldest -r tests/random/requirements.txt
           # Always the same seed, which each of them prints with its last line. One that hangs is stopped, and the others still run.
           failed=0
           for test in tables_brought_along groupings joins_with_a_range; do

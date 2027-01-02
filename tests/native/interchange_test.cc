@@ -764,11 +764,13 @@ void AColumnThatCannotBeRead() {
   const auto read = ImportReadable(&types.value, values, unread);
   CHECK(unread == expected && Values(Table::FromBatches(read.schema(), {read}), 1) == (std::vector<Cell>{5, 6}));
 
-  // Without any other column there is nothing to wait for.
+  // Without any other column there are still rows, which can be counted. Who asks for all columns gets the error.
   Owned<ArrowSchema> alone;
-  ExportArray(FixtureBatch({{schema.fields[1]}, {}}, {{4}}), &alone.value, &values.value);
+  ExportArray(FixtureBatch({{schema.fields[1]}, {}}, {{4, {}, 5}}), &alone.value, &values.value);
   change(alone.value.children[0]);
-  CHECK(refused([&] { (void)ImportReadable(&alone.value, values, unread); }));
+  CHECK(refused([&] { (void)ImportArray(&alone.value, &values.value); }) && alone.value.release && values.value.release);
+  const auto counted = ImportReadable(&alone.value, values, unread);
+  CHECK(unread == (detail::UnreadColumns{{0, "b", "interval_day_time", why, false}}) && counted.schema().fields.empty() && counted.num_rows() == 3);
 }
 
 // Whoever describes a type goes down into it. With an extension type on the outside, that is the first thing that happens, so the

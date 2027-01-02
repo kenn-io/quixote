@@ -190,7 +190,7 @@ NodePtr WrittenOut::Copy(const Node& node, bool given) {
   const auto place = [&](Place at) { return given ? at : Moved(at); };
   Node made{.kind = node.kind, .place = place(node.place), .text = node.text, .upper = copy(node.upper), .through = node.through,
             .lower = copy(node.lower), .known = copy(node.known), .from = node.from, .at = node.at, .valid = node.valid, .valid_for = copy(node.valid_for), .lower_word = node.lower_word,
-            .upper_word = node.upper_word, .condition = copy(node.condition), .over = copy(node.over), .alias = node.alias, .bare = given ? node.bare : nullptr,
+            .upper_word = node.upper_word, .distinct = node.distinct, .condition = copy(node.condition), .over = copy(node.over), .alias = node.alias, .bare = given ? node.bare : nullptr,
             .accepted = node.accepted || (accepted_ && !given), .first = node.first, .sign = node.sign,
             .bracketed = node.bracketed};
   if (tables_ && !given && (node.kind == Node::Kind::Table || node.kind == Node::Kind::Source || node.kind == Node::Kind::Rows || node.kind == Node::Kind::ByKey))
@@ -1142,9 +1142,16 @@ class Parser {
   QUIXOTE_OWN_FRAME NodePtr Call() {
     auto node = Make(Node::Kind::Call, place(), token().text);
     at_ += 2;
-    if (Sees("distinct") && !Sees(")", 1) && !Sees(",", 1)) NotYet(place(), "`distinct` in a function");
+    // By itself it is the name of a column.
+    const auto distinct = [&] { return Sees("distinct") && !Sees(")", 1) && !Sees(",", 1) && !Sees("where", 1) && !Sees("within", 1); };
+    if (distinct()) {
+      if (node.text != "count") NotYet(place(), "`distinct` in `" + node.text + "`", "make a table with one row for each value first, such as `each group of trades by size`");
+      node.distinct = true;
+      ++at_;
+    }
     if (!Sees(")") && !Sees("where")) {
       node.along = Window();
+      if (node.along && distinct()) Refuse(place(), "`distinct` stands in front of the window", "write for example `count(distinct last 20 rows of venue)`");
       // `this` is the rows themselves.
       if (!Sees("this") || !(node.along || Sees("within", 1)) || !Take("this")) {
         do {
@@ -1651,6 +1658,25 @@ bool MayTake(std::string_view text) {
   return text.starts_with("use") || text.find("\nuse") != text.npos;
 }
 
+// Calls `take` with each such line of a file.
+template <class Take>
+void EachTaken(const std::string& path, std::string_view text, const Take& take) {
+  if (!MayTake(text)) return;
+  // Nobody knows yet where this one stands among the others.
+  const Uses none;
+  const Files alone{{{path}}, {}};
+  const UsesScope scope(none, alone);
+  Uses uses;
+  Declared nothing{.uses = uses};
+  for (auto& [belongs, tokens] : SplitLines(text)) {
+    detail::ChargePlanWork();
+    if (belongs || tokens.front().text != "use") continue;
+    Parser in(std::move(tokens), nothing, MostLevels());
+    in.Skip();
+    take(ParseTaken(in));
+  }
+}
+
 // Goes through the files from the program on. Each gets its place behind all that it uses.
 class Gathering {
  public:
@@ -1665,36 +1691,23 @@ class Gathering {
     detail::CheckStack();
     if (check_) check_();
     NeedText(text, path);
-    if (MayTake(text)) {
-      around_.push_back(path);
-      // Nobody knows yet where this one stands among the others.
-      const Uses none;
-      const Files alone{{{path}}, {}};
-      const UsesScope scope(none, alone);
-      Uses uses;
-      Declared nothing{.uses = uses};
-      for (auto& [belongs, tokens] : SplitLines(text)) {
-        detail::ChargePlanWork();
-        if (belongs || tokens.front().text != "use") continue;
-        Parser in(std::move(tokens), nothing, MostLevels());
-        in.Skip();
-        const auto taken = ParseTaken(in);
-        if (seen_.contains(taken.path)) continue;
-        if (const auto at = std::ranges::find(around_, taken.path); at != around_.end() && !taken.path.empty()) {
-          std::string way;
-          for (auto next = at + 1; next != around_.end(); ++next) way += (way.empty() ? ", through " : " and ") + *next;
-          Refuse(taken.place, "'" + taken.path + "' uses itself" + way, "put what both need into a file of its own");
-        }
-        const auto file = given_.find(taken.path);
-        if (taken.path.empty() || file == given_.end()) {
-          std::vector<std::string> names;
-          for (const auto& [name, ignored] : given_) names.push_back("'" + name + "'");
-          Refuse(taken.place, "there is no file '" + taken.path + "'", names.empty() ? "the caller gives the texts of all files with the program, as `files`" : "the caller has given " + List(names));
-        }
-        Visit(file->first, file->second);
+    around_.push_back(path);
+    EachTaken(path, text, [&](const Taken& taken) {
+      if (seen_.contains(taken.path)) return;
+      if (const auto at = std::ranges::find(around_, taken.path); at != around_.end() && !taken.path.empty()) {
+        std::string way;
+        for (auto next = at + 1; next != around_.end(); ++next) way += (way.empty() ? ", through " : " and ") + *next;
+        Refuse(taken.place, "'" + taken.path + "' uses itself" + way, "put what both need into a file of its own");
       }
-      around_.pop_back();
-    }
+      const auto file = given_.find(taken.path);
+      if (taken.path.empty() || file == given_.end()) {
+        std::vector<std::string> names;
+        for (const auto& [name, ignored] : given_) names.push_back("'" + name + "'");
+        Refuse(taken.place, "there is no file '" + taken.path + "'", names.empty() ? "the caller gives the texts of all files with the program, as `files`" : "the caller has given " + List(names));
+      }
+      Visit(file->first, file->second);
+    });
+    around_.pop_back();
     seen_.insert(path);
     if (!out_.files.empty()) out_.whole += '\n';
     out_.files.push_back({path, line_, out_.whole.size(), text.size()});
@@ -1841,6 +1854,16 @@ void ParseFile(const Files::File& file, Declared& declared, const std::vector<st
 }  // namespace
 
 Files Gather(std::string_view program, const std::map<std::string, std::string>& given, const std::function<void()>& check) { return Gathering(given, check).Run(program); }
+
+std::vector<std::string> UsedFiles(std::string_view text) {
+  std::vector<std::string> out;
+  try {
+    NeedText(text, {});
+    EachTaken({}, text, [&](Taken taken) { out.push_back(std::move(taken.path)); });
+  } catch (const EngineError&) {
+  }
+  return out;
+}
 
 Program Parse(const Files& files, Uses& uses) {
   Program program;

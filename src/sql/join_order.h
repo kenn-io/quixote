@@ -27,8 +27,18 @@ std::pair<Expr, Expr> LookUpKeys(const std::vector<ColumnRef>& left_cols, Expr l
 // throwing computation in `query`'s top stage (BindFilter merges predicates before values).
 bool CanSafelyPushFilterOntoLeaf(const Query& query);
 
+// Whether anything that a query computes can fail, apart from an integer that overflows: that is no error if nobody needs the result.
+// What is not known here counts as if it could.
+bool CanFailInside(const Query& query);
+
 // Swap left/right join orientation while preserving query semantics.
 JoinType FlipJoinType(JoinType type);
+// Whether a join should keep `left` in memory and read `right`, because it is smaller. `both` has the columns of the condition, if there is one.
+// A condition that can fail does not prevent that: both orders test it on the same pairs, those with equal keys. But a semi or anti join stops at
+// the first match. And the keys of the side in memory drop rows of the other one, maybe before an integer overflows there. So that this error does
+// not come back, the order stays as written if `left` has any such calculation.
+bool KeepLeft(const PlannerState& st, const Query& left, const Query& right, JoinType type,
+              const std::vector<ColumnRef>& both = {}, const std::optional<Expr>& condition = {});
 
 struct MultiLeafPred {
   ExprAst ast;

@@ -274,6 +274,30 @@ def test_dml_and_lifecycle_on_registered_dictionary_table():
     assert runtime.stats()["working_live_bytes"] == runtime.stats()["held_bytes"] == 0
 
 
+class Bytes(bytearray):
+    """Memory of the application that a weak reference can watch."""
+
+
+def test_stored_texts_let_go_of_the_registered_table():
+    """A stored table keeps the numbers of a dictionary beside its texts. It must not keep the other columns of the application for that."""
+    texts = pa.array([f"name {k}" if k % 7 else None for k in range(40)])
+    column = pa.chunked_array([pa.DictionaryArray.from_arrays(pa.array([(r * 13 + c) % 40 for r in range(3000)], pa.int32()), texts) for c in range(3)])
+    wide = Bytes(8 * 9000)
+    alive = weakref.ref(wide)
+    table = pa.table({"d": column, "wide": pa.Array.from_buffers(pa.int64(), 9000, [None, pa.py_buffer(wide)])})
+    want = column.cast(pa.string()).to_pylist()
+    with make_runtime(cpu_threads=2) as runtime, qe.Session(runtime) as session:
+        session.register("t", table)
+        session.execute("CREATE TABLE stored AS SELECT d FROM t")
+        session.unregister("t")
+        del wide, table, column
+        gc.collect()
+        assert alive() is None
+        assert pa.table(session.sql("SELECT d FROM stored").collect())["d"].to_pylist() == want
+        counts = pa.table(session.sql("SELECT d, count(*) AS n FROM stored GROUP BY d").collect()).to_pylist()
+        assert {row["d"]: row["n"] for row in counts} == {text: want.count(text) for text in set(want)}
+
+
 def test_registered_dictionary_table_with_unread_column():
     union = pa.UnionArray.from_sparse(pa.array([0, 1, 0], pa.int8()), [pa.array([1, 2, 3]), pa.array(["x", "y", "z"])])
     tbl = pa.table({

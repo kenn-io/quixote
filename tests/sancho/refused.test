@@ -385,9 +385,9 @@ input trades
   price : float
 
 table result: each group of trades by sym
-  x = every(price > 1)
+  x = rank(price)
 ----
-line 7, column 7: the function `every` is not supported yet
+line 7, column 7: the function `rank` is not supported yet
 
 program error Invalid
 input trades

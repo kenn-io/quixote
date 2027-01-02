@@ -2,7 +2,7 @@
 type: Reference
 title: "Built-in functions"
 description: "Every built-in function of Sancho with types, missing-value rules, tested examples, and SQL equivalents."
-generated: { by: antigravity/gemini-4-neon-high, at: "2026-12-31T08:55:00Z" }
+generated: { by: claude-code/claude-opus-5-6, at: "2026-12-31T08:55:00Z" }
 ---
 
 # Built-in functions
@@ -11,7 +11,7 @@ generated: { by: antigravity/gemini-4-neon-high, at: "2026-12-31T08:55:00Z" }
 
 ## Index
 
-- **Over many rows:** [`count`](#count), [`sum`](#sum), [`mean`](#mean) (average), [`min`](#min), [`max`](#max), [`median`](#median), [`quantile`](#quantile) (percentile), [`std`](#std) (standard deviation), [`corr`](#corr) (correlation), [`first`](#first), [`last`](#last), [`time_mean`](#time_mean) (time-weighted average), [`arg_min`](#arg_min), [`arg_max`](#arg_max)
+- **Over many rows:** [`count`](#count), [`sum`](#sum), [`mean`](#mean) (average), [`min`](#min), [`max`](#max), [`median`](#median), [`quantile`](#quantile) (percentile), [`std`](#std) (standard deviation), [`corr`](#corr) (correlation), [`any`](#any), [`every`](#every) (SQL `bool_or`, `bool_and`), [`first`](#first), [`last`](#last), [`time_mean`](#time_mean) (time-weighted average), [`arg_min`](#arg_min), [`arg_max`](#arg_max)
 - **Row neighbors:** [`prior`](#prior) (SQL `lag`), [`next`](#next) (SQL `lead`)
 - **Table checks:** [`exists`](#exists)
 - **Numbers:** [`abs`](#abs), [`sign`](#sign), [`floor`](#floor) (also `date_trunc` / `time_bucket`), [`ceil`](#ceil), [`round`](#round), [`mod`](#mod), [`sqrt`](#sqrt), [`exp`](#exp), [`ln`](#ln), [`log10`](#log10), [`least`](#least), [`greatest`](#greatest)
@@ -47,19 +47,19 @@ Shared rules for every function in this section (each entry notes only what diff
 - **Filter inside with `where`:** `sum(size where size >= 200)` or `count(where size >= 200)`. See [Where in four places](reference.md#where-in-four-places) for how this differs from table and lookup `where`.
 - **In a group table,** every source column not behind `by` needs an aggregate; expressions like `max(price * size)` are fine, and an aggregate cannot read another aggregate line defined above it.
 - **Missing values:** rows where any argument is `missing` are skipped (for two-argument functions such as `arg_max(x, y)` and `corr(x, y)`, a row takes part only when **both** arguments are present).
-- **When the result type has `?`:** `count` and `sum` return `0` for no values (`sum(last up to 2 rows of size)` is `int`, and `sum(history of size where …)` is `int` and `0` when no row matches). `std` and `corr` always have `?`. Every other aggregate returns `missing` for no values and gets `?` if any argument has `?`, if there is a `where` inside, in `one group of`, in `last n rows of` or `next … of`, or over rows of another table.
-- **Full windows (`last n rows of`):** every aggregate—including `count` and `sum`—returns `missing` while fewer than `n` rows exist in the series, so `sum(last 2 rows of size)` has type `int?`. That is the full-window rule, not the rule for no values; write `last up to n rows of` to include partial windows.
+- **When the result type has `?`:** `count` and `sum` return `0` for no values (`sum(last up to 2 rows of size)` is `int`, and `sum(history of size where …)` is `int` and `0` when no row matches), `any` returns `false` and `every` returns `true`. `std` and `corr` always have `?`. Every other aggregate returns `missing` for no values and gets `?` if any argument has `?`, if there is a `where` inside, in `one group of`, in `last n rows of` or `next … of`, or over rows of another table.
+- **Full windows (`last n rows of`):** every aggregate—including `count`, `sum`, `any` and `every`—returns `missing` while fewer than `n` rows exist in the series, so `sum(last 2 rows of size)` has type `int?`. That is the full-window rule, not the rule for no values; write `last up to n rows of` to include partial windows.
 - **Last row vs last present value:** `last(quotes of sym through ts).bid` reads `bid` from the last matching row even if that `bid` is missing; `last((quotes of sym through ts).bid)` is the aggregate over those rows and returns the last present `bid`.
 - **Row order:** in a table with a `time`, `first`, `last`, and ties in `arg_min`/`arg_max` follow `time` (breaking equal times by source order), even across series and after `sort by`. Without a `time`, they follow table order.
 
 ### `count`
 
-`count() -> int`, `count(x : T) -> int`, `count(this) -> int`, `count(rows) -> int`
+`count() -> int`, `count(x : T) -> int`, `count(distinct x : T) -> int`, `count(this) -> int`, `count(rows) -> int`
 
-Counts rows (`count()` in a group, `count(this)` in a window or `within`, `count(rows)` over another table) or non-missing values (`count(x)`).
+Counts rows (`count()` in a group, `count(this)` in a window or `within`, `count(rows)` over another table), non-missing values (`count(x)`) or different values (`count(distinct x)`).
 
 - **Missing values and no rows:** returns `0` for no rows (`missing` in `last n rows of` until `n` rows exist). In windows, `this` is required when filtering: `count(history of this where size >= 200)`.
-- **Distinct values:** group by the distinct column(s) first, then count rows in a second table (see [DISTINCT and COUNT(DISTINCT)](from-sql.md#distinct-and-countdistinct)).
+- **Different values:** `count(distinct x)` tells values apart as a group key does: `0.0` and `-0.0` are one value, and so are all `NaN`. `distinct` stands in front of a window: `count(distinct last 20 rows of venue)`. For different pairs, and for other functions over different values, make a table of groups first (see [DISTINCT and COUNT(DISTINCT)](from-sql.md#distinct-and-countdistinct)).
 
 ```sancho
 --8<-- "examples/sancho/functions/count.sancho"
@@ -207,6 +207,31 @@ Returns the Pearson correlation of rows where **both** `x` and `y` are present, 
 
 ```sql
 --8<-- "examples/sancho/functions/corr.sql"
+```
+
+<a id="any"></a>
+<a id="every"></a>
+### `any`, `every`
+
+`any(c : bool) -> bool`, `every(c : bool) -> bool`
+
+`any(c)` is `true` if `c` is `true` for at least one row. `every(c)` is `true` if `c` is `false` for none, so it always equals `not any(not c)`.
+
+- **No rows:** `any` is `false` and `every` is `true` (both `missing` in `last n rows of` until `n` rows exist).
+- **A missing value decides nothing,** so `every` can be `true` although nobody knows it. Below, the first trade of a stock has no trade before it, and its `change` is missing: `rises` is `true` for MSFT. If a missing value should count as `false`, write `every(change > 0 otherwise false)`.
+
+```sancho
+--8<-- "examples/sancho/functions/any_every.sancho"
+```
+
+```text
+--8<-- "examples/sancho/functions/any_every.txt"
+```
+
+**In SQL:** `bool_or` and `bool_and` are `NULL` where there is no value.
+
+```sql
+--8<-- "examples/sancho/functions/any_every.sql"
 ```
 
 <a id="first-and-last"></a>

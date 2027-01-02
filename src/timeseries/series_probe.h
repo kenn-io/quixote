@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 #include "../join.h"
+#include "left_first.h"
 #include "series_index.h"
 
 namespace quixote::detail {
@@ -33,6 +34,8 @@ class SeriesProbe {
   SeriesProbe(std::shared_ptr<BudgetResource> resource, std::shared_ptr<QueryBudget> budget, const JoinPlan& plan,
               SeriesColumns right, size_t contexts, SeriesStepRows steps);
   virtual ~SeriesProbe() = default;
+  // Before the first Invoke. The join then begins with its left rows.
+  void BeginWith(std::shared_ptr<LeftFirst> left) { left_first_ = std::move(left); }
   InvokeResult Invoke(QueryState& query, size_t context, OutputState& left, OutputState& right, OutputState& output,
                       std::atomic<bool>& built);
 
@@ -106,6 +109,7 @@ class SeriesProbe {
   void TryIndex(Work&& work);
   bool Spill(QueryState& query, bool ordered);
 
+  std::shared_ptr<LeftFirst> left_first_;
   const bool spill_early_;
   std::unique_ptr<SeriesSpill> spill_;  // Set before the flag.
   std::atomic<bool> spilled_{false};
@@ -136,5 +140,5 @@ class SeriesProbe {
 // Runs a SeriesProbe that `make` creates for each execution.
 using MakeSeriesProbe = std::function<std::shared_ptr<SeriesProbe>(std::shared_ptr<BudgetResource>, std::shared_ptr<QueryBudget>)>;
 Invocation RunSeriesProbe(MakeSeriesProbe make, std::shared_ptr<OutputState> left, std::shared_ptr<OutputState> right,
-                          std::shared_ptr<OutputState> output, std::shared_ptr<std::atomic<bool>> built);
+                          std::shared_ptr<OutputState> output, std::shared_ptr<std::atomic<bool>> built, std::shared_ptr<LeftFirst> left_first);
 }  // namespace quixote::detail

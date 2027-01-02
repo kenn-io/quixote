@@ -18,7 +18,9 @@ namespace quixote::detail {
 namespace {
 // A comparison of two columns or literals of one type, or of two decimals of
 // any scales, a membership or null test on a column, and a Boolean column
-// cannot fail.
+// cannot fail. None of them computes a value. The right arm of an OR sees only
+// the rows that the left one drops, and the outputs could not use such a value
+// for the others. See KeptResults::SameColumns.
 bool CannotFail(const BoundExpr& e) {
   auto operand = [](const BoundExpr& x) { return x.op == Op::Column || x.op == Op::Literal; };
   auto decimal = [](const BoundExpr& x) { return x.type.id() == TypeId::Decimal128; };
@@ -248,16 +250,16 @@ uint64_t Narrow(KernelScratch& scratch, const BoundExpr& predicate, std::span<co
                        column.offset + begin);
   }
   if (auto range = BindIntegerRange(predicate, input, begin)) {
-    if (!all) return range->Refine({rows, active});
+    if (!all) return range->Refine({rows, static_cast<size_t>(active)});
     return CompactMasks(count, reinterpret_cast<std::byte*>(rows),
                         [&](size_t row, unsigned n) { return range->Mask(row, n); });
   }
   const bool pair = predicate.left && predicate.right &&
       predicate.left->op == Op::Column && predicate.right->op == Op::Column;
-  const bool text = (predicate.op == Op::Equal || predicate.op == Op::NotEqual) && predicate.left->type.has_byte_offsets();
+  const bool text = ((predicate.op == Op::Equal || predicate.op == Op::NotEqual) && predicate.left->type.has_byte_offsets()) || IsTextRange(predicate);
   if (pair || text || predicate.op == Op::And || predicate.op == Op::Or ||
       predicate.op == Op::Not || predicate.op == Op::IsIn) {
-    if (auto matched = SelectCompound(predicate, input, begin, count, {rows, active}, all))
+    if (auto matched = SelectCompound(predicate, input, begin, count, {rows, static_cast<size_t>(active)}, all))
       return *matched;
   }
   if ((predicate.op == Op::IsNull || predicate.op == Op::IsNotNull) &&
@@ -371,9 +373,10 @@ std::span<const uint32_t> SelectRows(KernelScratch& scratch, const BoundPlan& pl
   ProfileScope filter_scope(filter);
   if (selection.size() < count) {
     // Discard old indices and reserve directly; growth must not double scratch capacity.
+    const auto needed = CheckedSize(count);
     selection.clear();
-    selection.reserve(count);
-    selection.resize(count);
+    selection.reserve(needed);
+    selection.resize(needed);
   }
   uint64_t active = prefix ? prefix->rows : count;
   if (!active) return {};
@@ -403,11 +406,11 @@ std::span<const uint32_t> SelectRows(KernelScratch& scratch, const BoundPlan& pl
       else std::ranges::copy(before, selection.begin());
       for (const bool can_fail : {false, true})
         for (const auto& condition : rest) AddConditions(*condition, can_fail, conditions);
-      return {selection.data(), NarrowAgain(scratch, conditions, input, begin, count, selection.data(), active)};
+      return {selection.data(), static_cast<size_t>(NarrowAgain(scratch, conditions, input, begin, count, selection.data(), active))};
     }
     all = active == count;
   }
-  return {selection.data(), active};
+  return {selection.data(), static_cast<size_t>(active)};
 }
 
 Column GatherColumn(const std::shared_ptr<QueryBudget>& budget, const Field& field,
@@ -552,7 +555,7 @@ static Column ChooseNumbers(const std::shared_ptr<QueryBudget>& budget, KernelSc
 Batch Project(const std::shared_ptr<QueryBudget>& budget, BudgetResource* resource,
     KernelScratch& scratch, const BoundPlan& plan, std::span<const Column> input,
     uint64_t begin, uint64_t count, Selection selection, bool preserve_storage,
-    std::optional<Column> row_positions, bool checked) {
+    std::optional<Column> row_positions, bool checked, bool takes_numbers) {
   const bool filtered = selection.has_value();
   const auto rows = filtered ? selection->size() : count;
   const ReuseScope reuse(scratch, ReuseScope::Outputs(scratch), begin, count, selection);
@@ -643,9 +646,9 @@ Batch Project(const std::shared_ptr<QueryBudget>& budget, BudgetResource* resour
   }
   if (row_positions) columns.push_back(std::move(*row_positions));
   if (checked && !filtered) {
-    return MakeProjectedBatch(budget, plan.schema, rows, columns, passed, preserve_storage);
+    return MakeProjectedBatch(budget, plan.schema, rows, columns, passed, preserve_storage || takes_numbers);
   }
-  return preserve_storage ? MakeSinkBatch(budget, plan.schema, rows, columns) :
-                            MakeBatch(budget, plan.schema, rows, columns);
+  return preserve_storage || takes_numbers ? MakeSinkBatch(budget, plan.schema, rows, columns) :
+                                             MakeBatch(budget, plan.schema, rows, columns);
 }
 }  // namespace quixote::detail

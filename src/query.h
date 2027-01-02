@@ -11,6 +11,7 @@ namespace quixote::detail {
 struct Input;
 struct HostFunction;
 struct UnreadColumn;
+enum class NoValues : uint8_t;
 enum class SetKind;
 // Private completion handle: Python polls the same collecting sink used by C++.
 class Collection {
@@ -107,7 +108,8 @@ struct QueryAccess {
   static std::function<void()> CancelHandle(const ResultStream&);
   static bool BelongsTo(const Session& session, const Query& query);
   static Query Make(const Session&, std::shared_ptr<Input>);
-  static Collection StartCollect(const Query&, ExecutionOptions = {});
+  // With `stored`, for a table that later queries read: see OutputState::stored.
+  static Collection StartCollect(const Query&, ExecutionOptions = {}, bool stored = false);
   // `on_stop` runs once if the query fails or is cancelled, on any thread and before it has ended. It must not throw.
   static ResultStream StartStream(const Query&, ExecutionOptions = {}, std::function<void()> on_stop = {});
   // Ends a stream whose rows nobody wants any more. Throws the error of its query, if that has failed before.
@@ -116,6 +118,8 @@ struct QueryAccess {
   // Whether no row of the query can have a null in this column, by the schema, the metadata of the files or the buffers of a table.
   // False if a look at the rows would have to tell.
   static bool HasNoNulls(const Query&, std::string_view column);
+  // The same as ScanPlan::HasNoValues(). This looks at the nulls of a table in memory.
+  static NoValues HasNoValues(const Query&, std::string_view column);
   static const struct QueryData& Data(const Query&);
   static const std::shared_ptr<const struct QueryData>& Share(const Query&);
   static Query Of(std::shared_ptr<const struct QueryData>);

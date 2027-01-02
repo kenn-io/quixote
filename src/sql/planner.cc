@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "sql/rewrite.h"
 #include "sql/cardinality.h"
+#include "sql/interval.h"
 #include "sql/join_order.h"
 #include "batch.h"
 #include "expression.h"
@@ -61,6 +62,8 @@ struct JoinInputs {
   std::vector<std::string> using_columns;
   Position pos{};
   bool was_full = false;  // written as FULL JOIN; WHERE needs fewer of its rows
+  bool asof = false;
+  bool unmatched = false;  // Of a LEFT or RIGHT JOIN only the rows without a match are left, see LeavesUnmatched.
   std::optional<Query> joined;
   // The columns as the join made them. PlanUnnestJoin gives those of the relation other names and another order.
   std::vector<ColumnRef> columns;
@@ -356,12 +359,7 @@ Query ScanFiles(PlannerState& st, const detail::FileFormatSqlHooks& hooks, const
   auto& opened = st.statement.file_scans[{format, paths, options}];
   if (opened)
     return detail::QueryAccess::WithUnread(detail::QueryAccess::Make(st.session, std::make_shared<detail::Input>(opened)), opened->unread());
-  auto& left_open = st.statement.left_open;
-  if (!left_open) left_open = detail::CatalogAccess::Get(st.session)->TakeOpened();
-  std::shared_ptr<const detail::OpenedFiles> left;
-  if (left_open && options == detail::FileScanOptions{})  // Registering reads files without any.
-    if (const auto it = left_open->find({format, paths}); it != left_open->end()) left = it->second;
-  Query q = hooks.scan(st.session, paths, options, left);
+  Query q = hooks.scan(st.session, paths, options);
   opened = detail::QueryAccess::Data(q).input->scan;
   return opened ? detail::QueryAccess::WithUnread(q, opened->unread()) : q;
 }
@@ -934,7 +932,7 @@ Relation ResolveNamedTable(PlannerState& st, const TableRefAst& ref) {
 bool IsContiguousInnerJoinTree(const TableRefAst& ref) {
   if (ref.kind != TableRefKind::Join) return true;
   return (ref.join_type == JoinType::Inner || ref.join_type == JoinType::Cross) && ref.using_cols.empty() &&
-         !ref.natural && !IsLateralJoin(ref);
+         !ref.natural && !ref.asof && !IsLateralJoin(ref);
 }
 
 Relation PlanSingleTableRef(PlannerState& st, const TableRefAst& ref);
@@ -1367,12 +1365,207 @@ std::vector<std::string> NaturalJoinColumns(const Relation& left, const Relation
   return names;
 }
 
+// A distance between two values of `type`, if it is a constant whose length does not depend on where it begins.
+FrameBound FixedDistance(const ExprAst& ast, const Type& type) {
+  const bool counts = type.is_date() || type.integer_bits();
+  if (ast.kind == ExprKind::Number && !ast.flag && counts) return FrameBound(Lit(ParseSqlInt64(ast.text, ast.pos)));
+  // A time of day less an interval can be one before midnight.
+  if (ast.kind != ExprKind::Interval || !ast.args.empty() || type.integer_bits() || type.is_time()) return std::nullopt;
+  const auto unit = TryNormalizeIntervalUnit(ast.text);
+  if (!unit || *unit == "month" || *unit == "quarter" || *unit == "year") return std::nullopt;
+  // A day is not always as long where the clock changes.
+  if (*unit == "day" || *unit == "week" ? type.id() == TypeId::Timestamp && !type.timezone().empty() : type.is_date()) return std::nullopt;
+  const auto count = ParseSqlInt64(ast.extra, ast.pos);
+  return count < 0 ? FrameBound() : FrameBound(count, *unit);
+}
+
+// Joins each left row with the nearest right one: of those with equal keys that lie on one side of its time. ON has the equalities, one comparison
+// of a time of each table, and conditions on one table alone, which hold before the nearest row is chosen. The last column of USING is the time.
+Relation PlanAsofJoin(PlannerState& st, JoinInputs source) {
+  Relation left = source.inputs[0], right = source.inputs[1];
+  const auto type = *source.type;
+  const auto pos = source.pos;
+  struct Pair { ExprAst left, right; std::string op; };  // left op right
+  std::vector<Pair> keys, comparisons;
+  std::vector<ExprAst> on_left, on_right, others;
+  std::set<std::string> merged;  // the right columns of USING
+  for (size_t i = 0; i < source.using_columns.size(); ++i) {
+    const auto column = [&](const Relation& side) {
+      const auto* c = ResolveColumn(side.columns, "", source.using_columns[i], pos);
+      RequireReadable(*c, pos);
+      ExprAst ast;
+      ast.kind = ExprKind::Column;
+      ast.pos = pos;
+      ast.qualifier = c->qualifier;
+      ast.text = c->name;
+      ast.physical = c->physical;
+      return ast;
+    };
+    Pair pair{column(left), column(right), "="};
+    merged.insert(pair.right.physical);
+    if (i + 1 == source.using_columns.size()) pair.op = ">=", comparisons.push_back(std::move(pair));
+    else keys.push_back(std::move(pair));
+  }
+  const auto reads = [&](const ExprAst& ast) { return std::pair{ReferencesInner(ast, left.columns), ReferencesInner(ast, right.columns)}; };
+  const auto compare = [&](const ExprAst& a, const std::string& op, const ExprAst& b) {
+    static const std::map<std::string, std::string> turned{{"=", "="}, {"<", ">"}, {"<=", ">="}, {">", "<"}, {">=", "<="}};
+    const auto found = turned.find(op);
+    if (found == turned.end()) return false;
+    const auto of_a = reads(a), of_b = reads(b);
+    const std::pair only_left{true, false}, only_right{false, true};
+    if (of_a == only_left && of_b == only_right) (op == "=" ? keys : comparisons).push_back({a, b, op});
+    else if (of_a == only_right && of_b == only_left) (op == "=" ? keys : comparisons).push_back({b, a, found->second});
+    else return false;
+    return true;
+  };
+  const auto binary = [](const ExprAst& a, const std::string& op, const ExprAst& b) {
+    auto out = Node(ExprKind::Binary, a.pos, op);
+    out.args = {a, b};
+    SetNesting(out);
+    return out;
+  };
+  std::vector<ExprAst> on;
+  for (const auto& c : source.on) {
+    if (ContainsSubquery(c)) Fail(c.pos, "a subquery in the ON of an ASOF JOIN is not supported", ErrorCode::NotImplemented);
+    if (c.kind != ExprKind::Between || c.flag || c.flag2) on.push_back(c);
+    else on.push_back(binary(c.args[0], ">=", c.args[1])), on.push_back(binary(c.args[0], "<=", c.args[2]));
+  }
+  for (auto& c : on) {
+    const auto [of_left, of_right] = reads(c);
+    if (!of_right) on_left.push_back(std::move(c));
+    else if (!of_left) on_right.push_back(std::move(c));
+    else if (c.kind != ExprKind::Binary || c.args.size() != 2 || !compare(c.args[0], c.text, c.args[1])) others.push_back(std::move(c));
+  }
+  if (comparisons.empty()) Fail(pos, "an ASOF JOIN needs a comparison of a time of each table, such as a.ts >= b.ts");
+
+  const auto same = [&](const ExprAst& a, const ExprAst& b, const Relation& side) {
+    Schema schema;
+    for (const auto& c : side.columns) schema.fields.push_back({c.physical, c.type, c.nullable, {}});
+    const auto bound = detail::BindSelect(detail::BindInput(schema), {BindExpr(st, a, side.columns).expr.Alias("a"), BindExpr(st, b, side.columns).expr.Alias("b")});
+    return detail::BoundExprEqual(bound.values[0], bound.values[1]);
+  };
+  const auto refuse = [&](const ExprAst& c) {
+    Fail(c.pos, "besides equalities, conditions on one table and a comparison such as a.ts >= b.ts, an ASOF JOIN only takes how far away the row can be, such as b.ts >= a.ts - INTERVAL 5 MINUTE",
+         ErrorCode::NotImplemented);
+  };
+  // Of two comparisons, that with a plain column of the left table says from where the nearest row is looked for, and the other one how far away it can be.
+  const auto plain = [](const Pair& pair) { return pair.left.kind == ExprKind::Column; };
+  if (comparisons.size() > 1 && !plain(comparisons[0])) std::swap(comparisons[0], comparisons[1]);
+  const auto time = comparisons[0];
+  const bool forward = time.op[0] == '<';
+  // What says how far away the row can be, and the greatest distance if that is a constant.
+  struct Limit { ExprAst condition; const ExprAst* distance; bool inclusive; };
+  std::vector<Limit> limits;
+  for (size_t i = 1; i < comparisons.size(); ++i) {
+    const auto& [end, of_right, op] = comparisons[i];
+    if (i > 1 || !plain(time) || plain(comparisons[i]) || (op[0] == '<') == forward || !same(of_right, time.right, right)) refuse(of_right);
+    const bool counted = end.kind == ExprKind::Binary && end.text == (forward ? "+" : "-") && end.args.size() == 2 && same(end.args[0], time.left, left);
+    limits.push_back({binary(end, op, of_right), counted ? &end.args[1] : nullptr, op.size() == 2});
+  }
+  // The distance itself: a.ts - b.ts < INTERVAL 5 MINUTE, or b.ts - a.ts if the next row is looked for.
+  for (const auto& c : others) {
+    if (c.kind != ExprKind::Binary || c.args.size() != 2 || (c.text != "<" && c.text != "<=" && c.text != ">" && c.text != ">=")) refuse(c);
+    const auto &distance = c.args[c.text[0] == '<' ? 0 : 1], &limit = c.args[c.text[0] == '<' ? 1 : 0];
+    const bool abs = distance.kind == ExprKind::Call && distance.text == "abs" && distance.args.size() == 1;
+    const auto& difference = abs ? distance.args[0] : distance;
+    if (reads(limit).second || difference.kind != ExprKind::Binary || difference.text != "-" || difference.args.size() != 2) refuse(c);
+    const auto is = [&](size_t of_left, size_t of_right) {
+      return reads(difference.args[of_left]) == std::pair{true, false} && reads(difference.args[of_right]) == std::pair{false, true} &&
+             same(difference.args[of_left], time.left, left) && same(difference.args[of_right], time.right, right);
+    };
+    if (!(forward ? is(1, 0) || (abs && is(0, 1)) : is(0, 1) || (abs && is(1, 0)))) refuse(c);
+    limits.push_back({c, &limit, c.text.size() == 2});
+  }
+
+  const auto add = [&](const ExprAst& a, const ExprAst& b) {
+    return UnifyPair(st, BindExpr(st, a, left.columns), BindExpr(st, b, right.columns), a.pos);
+  };
+  std::vector<Expr> from_left, from_right;
+  // The name of a column with this value: its own, or that of a new one.
+  const auto name = [&](Expr value, std::vector<Expr>& more) {
+    if (const auto& node = detail::ExprAccess::Get(value); node.op == detail::Op::Column) return node.name;
+    auto fresh = st.FreshCol("__ak");
+    more.push_back(std::move(value).Alias(fresh));
+    return fresh;
+  };
+  std::vector<std::string> left_keys, right_keys;
+  for (const auto& key : keys) {
+    auto [l, r] = add(key.left, key.right);
+    if (l.type.is_floating() || l.type.id() == TypeId::Decimal128 || l.type.is_nested())
+      Fail(key.left.pos, "a key of an ASOF JOIN cannot be a " + l.type.ToString(), ErrorCode::NotImplemented);
+    left_keys.push_back(name(std::move(l.expr), from_left));
+    right_keys.push_back(name(std::move(r.expr), from_right));
+  }
+  auto [left_time, right_time] = add(time.left, time.right);
+  if (!left_time.type.integer_bits() && !left_time.type.is_date() && left_time.type.id() != TypeId::Timestamp && !left_time.type.is_time())
+    Fail(time.left.pos, "the comparison of an ASOF JOIN needs a date, a time or a whole number on both sides, and not a " + left_time.type.ToString() +
+         (left_time.type.is_floating() || left_time.type.id() == TypeId::Decimal128 ? ". to_timestamp() makes a time of seconds since 1970, and a cast to BIGINT a whole number" : ""),
+         ErrorCode::NotImplemented);
+  auto moment = std::move(left_time.expr);
+  // A left row that does not pass meets no row. It only stays where the join keeps such rows, and then a time that is missing does the same.
+  const bool keeps = type == JoinType::Left || type == JoinType::LeftAnti;
+  if (!on_left.empty() && keeps) {
+    std::vector<Expr> terms;
+    for (const auto& c : on_left) terms.push_back(BindCondition(st, c, left.columns));
+    moment = IfElse(FoldBalanced(std::move(terms), &Expr::And), std::move(moment), LitNull(left_time.type));
+  }
+  const auto at = name(std::move(moment), from_left), found = name(std::move(right_time.expr), from_right);
+  const auto prepare = [&](Relation& side, std::vector<Expr> more) {
+    if (more.empty()) return;
+    std::vector<Expr> columns;
+    for (const auto& c : side.columns) columns.push_back(Col(c.physical));
+    std::ranges::move(more, std::back_inserter(columns));
+    side.query = side.query.Select(std::move(columns));
+  };
+  auto columns = left.columns;
+  if (!on_left.empty() && !keeps) left = FilterRelation(st, std::move(left), on_left);
+  if (!on_right.empty()) right = FilterRelation(st, std::move(right), on_right);
+  prepare(left, std::move(from_left));
+  prepare(right, std::move(from_right));
+  AsofOptions options{.forward = forward, .strict = time.op.size() == 1};
+  // Whether there is a row, and not too far away. Of those on one side of the time, the nearest one is the last to fail that.
+  auto both = left.columns;
+  both.insert(both.end(), right.columns.begin(), right.columns.end());
+  std::vector<Expr> terms{Col(found).IsNotNull()};
+  for (const auto& limit : limits) {
+    if (!options.within.offset && limit.distance) options.within = FixedDistance(*limit.distance, left_time.type);
+    if (!options.within.offset || !limit.inclusive || &limit != &limits.front()) terms.push_back(BindCondition(st, limit.condition, both));
+  }
+  auto joined = left.query.AsofJoin(right.query, left_keys, right_keys, at, found, options);
+  const bool tests = terms.size() > 1;
+  const auto there = FoldBalanced(std::move(terms), &Expr::And);
+  if (type == JoinType::Inner || type == JoinType::LeftSemi) joined = joined.Filter(there);
+  if (type == JoinType::LeftAnti) joined = joined.Filter(Coalesce({there, Lit(false)}).Not());
+  std::vector<Expr> out;
+  for (const auto& c : left.columns) out.push_back(Col(c.physical));
+  if (type == JoinType::Inner || type == JoinType::Left) {
+    for (auto c : right.columns) {
+      c.nullable |= type == JoinType::Left;
+      c.hidden |= merged.contains(c.physical);
+      out.push_back(tests && type == JoinType::Left ? IfElse(there, Col(c.physical), LitNull(c.type)).Alias(c.physical) : Col(c.physical));
+      columns.push_back(std::move(c));
+    }
+  }
+  Relation rel{joined.Select(std::move(out)), std::move(columns)};
+  source.joined = rel.query;
+  source.columns = rel.columns;
+  rel.inputs = std::make_shared<const JoinInputs>(std::move(source));
+  return rel;
+}
+
 // Join the two inputs of an outer join (LEFT / RIGHT / FULL) or of a USING or NATURAL join. When it is
 // planned again, its columns keep their physical names.
 Relation PlanJoin(PlannerState& st, JoinInputs source) {
+  if (source.asof) return PlanAsofJoin(st, std::move(source));
   Relation left = source.inputs[0], right = source.inputs[1];
   const struct { JoinType join_type; Position pos; } ref{*source.type, source.pos};
+  const auto executed = !source.unmatched ? ref.join_type : ref.join_type == JoinType::Left ? JoinType::LeftAnti : JoinType::RightAnti;
+  // A column of a side in the rows of the join, by itself or in another expression.
+  const auto value = [&](const ColumnRef& c, bool of_right) {
+    return source.unmatched && of_right == (ref.join_type == JoinType::Left) ? LitNull(c.type) : Col(c.physical);
+  };
   const auto remember = [&](Relation out) {
+    if (source.unmatched) return out;  // Further conditions stay above it.
     source.joined = out.query;
     source.columns = out.columns;
     out.inputs = std::make_shared<const JoinInputs>(std::move(source));
@@ -1419,11 +1612,9 @@ Relation PlanJoin(PlannerState& st, JoinInputs source) {
     }
     left.query = left.query.Select(std::move(lproj));
     right.query = right.query.Select(std::move(rproj));
-    const bool flip = !st.inferred_params &&
-                      EstimateCardinality(left.query) < EstimateCardinality(right.query);
-    Query joined = flip
-        ? right.query.Join(left.query, rkeys, lkeys, FlipJoinType(ref.join_type))
-        : left.query.Join(right.query, lkeys, rkeys, ref.join_type);
+    Query joined = KeepLeft(st, left.query, right.query, executed)
+        ? right.query.Join(left.query, rkeys, lkeys, FlipJoinType(executed))
+        : left.query.Join(right.query, lkeys, rkeys, executed);
     if (ref.join_type == JoinType::LeftSemi || ref.join_type == JoinType::LeftAnti) {
       // Semi and anti joins output only the left input; there is no merged key.
       std::vector<Expr> left_only;
@@ -1444,8 +1635,8 @@ Relation PlanJoin(PlannerState& st, JoinInputs source) {
       const auto& lc = left.columns[up.l_idx];
       const auto& rc = right.columns[up.r_idx];
       std::string merged_p = source.columns.empty() ? st.FreshCol("__c") : source.columns[out_cols.size()].physical;
-      Expr l_cast = lc.untyped_null ? LitNull(up.common) : SqlCast(Col(lc.physical), lc.type, up.common, ref.pos);
-      Expr r_cast = rc.untyped_null ? LitNull(up.common) : SqlCast(Col(rc.physical), rc.type, up.common, ref.pos);
+      Expr l_cast = lc.untyped_null ? LitNull(up.common) : SqlCast(value(lc, false), lc.type, up.common, ref.pos);
+      Expr r_cast = rc.untyped_null ? LitNull(up.common) : SqlCast(value(rc, true), rc.type, up.common, ref.pos);
       const bool merged_untyped = lc.untyped_null && rc.untyped_null;
       std::vector<size_t> merged_params;
       if (merged_untyped) {
@@ -1468,14 +1659,14 @@ Relation PlanJoin(PlannerState& st, JoinInputs source) {
       auto c = left.columns[i];
       if (left_nulls) c.nullable = true;
       if (l_used.count(i)) c.hidden = true;
-      out_proj.push_back(Col(c.physical));
+      out_proj.push_back(value(c, false).Alias(c.physical));
       out_cols.push_back(std::move(c));
     }
     for (size_t i = 0; i < right.columns.size(); ++i) {
       auto c = right.columns[i];
       if (right_nulls) c.nullable = true;
       if (r_used.count(i)) c.hidden = true;
-      out_proj.push_back(Col(c.physical));
+      out_proj.push_back(value(c, true).Alias(c.physical));
       out_cols.push_back(std::move(c));
     }
     return remember({joined.Select(std::move(out_proj)), std::move(out_cols)});
@@ -1551,16 +1742,12 @@ Relation PlanJoin(PlannerState& st, JoinInputs source) {
   std::optional<Expr> res_expr;
   if (!res_terms.empty()) res_expr = FoldBalanced(std::move(res_terms), &Expr::And);
   if (eqs.empty() && !res_expr) res_expr = Lit(true);
-  const auto type = eqs.empty() && ref.join_type == JoinType::Inner ? JoinType::Cross : ref.join_type;
+  const auto type = eqs.empty() && ref.join_type == JoinType::Inner ? JoinType::Cross : executed;
 
-  // Without keys, an outer join tests each pair once in either order, so an error in the condition
-  // does not depend on it. The order matters more there: the input kept in memory cannot spill.
-  const bool semi = ref.join_type == JoinType::LeftSemi || ref.join_type == JoinType::LeftAnti ||
-                    ref.join_type == JoinType::RightSemi || ref.join_type == JoinType::RightAnti;
-  const bool any_order = (eqs.empty() && !semi) || !res_expr || IsNonThrowingBound(combined, *res_expr, detail::Overflow::MayHide);
-  const bool flip = !st.inferred_params && any_order &&
-                    EstimateCardinality(left.query) < EstimateCardinality(right.query);
-  Query joined = flip
+  // Without keys, the order matters even more: the input kept in memory cannot spill. And then nothing drops a row before the join tests it, so a
+  // RIGHT JOIN is as free as one of all pairs.
+  const bool free = eqs.empty() && type == JoinType::Right;
+  Query joined = KeepLeft(st, left.query, right.query, free ? JoinType::Cross : type, combined, res_expr)
       ? right.query.Join(left.query, rkeys, lkeys, FlipJoinType(type), res_expr)
       : left.query.Join(right.query, lkeys, rkeys, type, res_expr);
   // Semi and anti joins output only the matching side's input.
@@ -1571,9 +1758,9 @@ Relation PlanJoin(PlannerState& st, JoinInputs source) {
   }
   std::vector<Expr> clean;
   clean.reserve(combined.size());
-  for (const auto& c : combined) clean.push_back(Col(c.physical));
+  for (size_t i = 0; i < combined.size(); ++i) clean.push_back(value(combined[i], i >= left.columns.size()).Alias(combined[i].physical));
   Relation out{joined.Select(std::move(clean)), std::move(combined)};
-  if (!st.inferred_params && plain_keys && !res_expr &&
+  if (!st.inferred_params && plain_keys && !res_expr && !source.unmatched &&
       (ref.join_type == JoinType::Left || ref.join_type == JoinType::Right)) {
     if (ref.join_type == JoinType::Right) {
       std::swap(left, right);
@@ -1589,7 +1776,7 @@ Relation PlanJoin(PlannerState& st, JoinInputs source) {
 
 // Plan an explicit outer join (LEFT / RIGHT / FULL) or a USING or NATURAL join.
 Relation PlanOuterOrUsingJoin(PlannerState& st, const TableRefAst& ref) {
-  JoinInputs source{.type = ref.join_type, .using_columns = ref.using_cols, .pos = ref.pos};
+  JoinInputs source{.type = ref.join_type, .using_columns = ref.using_cols, .pos = ref.pos, .asof = ref.asof};
   source.inputs.push_back(PlanSingleTableRef(st, *ref.left));
   source.inputs.push_back(PlanSingleTableRef(st, *ref.right));
   if (ref.natural) source.using_columns = NaturalJoinColumns(source.inputs[0], source.inputs[1], ref.pos);
@@ -1630,20 +1817,20 @@ void CollectColumns(const detail::ExprNode& node, std::set<std::string>& names) 
   for (const auto& field : node.fields) CollectColumns(*field.second, names);
 }
 
-// What an expression can be in a row where the columns in `nulls` are null. For one that is not Boolean,
-// `yes` and `no` both stand for any value. Whatever is not known here can be anything.
+// What an expression can be in a row where the columns in `nulls` are null, and those in `values` are not. For one that is not
+// Boolean, `yes` and `no` both stand for any value. Whatever is not known here can be anything.
 struct Outcomes {
   bool yes = true, no = true, null = true;
 };
-Outcomes OutcomesWithNulls(const detail::ExprNode& e, const std::set<std::string>& nulls) {
+Outcomes OutcomesWithNulls(const detail::ExprNode& e, const std::set<std::string>& nulls, const std::set<std::string>& values = {}) {
   detail::CheckStack();
   using detail::Op;
   constexpr Outcomes kNull{false, false, true};
-  const auto of = [&](const auto& operand) { return operand ? OutcomesWithNulls(*operand, nulls) : Outcomes{}; };
+  const auto of = [&](const auto& operand) { return operand ? OutcomesWithNulls(*operand, nulls, values) : Outcomes{}; };
   const auto is_null = [](const Outcomes& o) { return !o.yes && !o.no; };
   const auto left = of(e.left), right = of(e.right);
   switch (e.op) {
-    case Op::Column: return nulls.contains(e.name) ? kNull : Outcomes{};
+    case Op::Column: return nulls.contains(e.name) ? kNull : Outcomes{true, true, !values.contains(e.name)};
     case Op::TypedNull: return kNull;
     case Op::Literal: return e.type == Type::Boolean ? Outcomes{e.value != 0, e.value == 0, false} : Outcomes{true, true, false};
     case Op::Alias: return left;
@@ -1711,6 +1898,33 @@ void KeepNames(std::vector<ColumnRef>& columns, const std::vector<ColumnRef>& kn
     if (const auto at = place(c); at < known.size()) take(c, known[at]);
 }
 
+// Whether `conditions`, which stay above an outer join, leave only those of its rows that have no match, as in
+// `a LEFT JOIN b ON a.k = b.k WHERE b.k IS NULL`. An anti join gives these without making a row for each match first. `other` is the side whose
+// columns are null in them. In a row with a match, a column of it is not null if it has no nulls at all, or if ON would not be true for a null.
+// Nobody may miss an error then: of ON, which no longer sees each pair, of the other side, whose columns nobody reads any more, and of a
+// condition that a row with a match would have met.
+bool LeavesUnmatched(PlannerState& st, const Relation& rel, const JoinInputs& source, size_t other, std::span<const Expr> conditions) {
+  std::set<std::string> reads, values;
+  for (const auto& c : conditions) CollectColumns(detail::ExprAccess::Get(c), reads);
+  std::vector<Expr> on;
+  for (const auto& c : source.on) on.push_back(BindCondition(st, c, rel.columns));
+  const auto& input = source.inputs[other];
+  for (const auto& c : input.columns)
+    if (reads.contains(c.physical) &&
+        (detail::QueryAccess::HasNoNulls(input.query, c.physical) ||
+         std::ranges::any_of(on, [&](const Expr& e) { return !OutcomesWithNulls(detail::ExprAccess::Get(e), {c.physical}).yes; })))
+      values.insert(c.physical);
+  for (const auto& name : source.using_columns) {
+    const auto *key = ResolveColumn(input.columns, "", name, source.pos), *partner = ResolveColumn(source.inputs[1 - other].columns, "", name, source.pos);
+    if (key->type != partner->type) return false;  // One of the two is cast, and that can fail.
+    values.insert(key->physical);
+  }
+  const auto safe = [&](const Expr& e) { return IsNonThrowingBound(rel.columns, e, detail::Overflow::MayHide); };
+  // Each condition sees the rows that those before it leave. So those after the one that decides have never seen a match.
+  const auto decides = std::ranges::find_if(conditions, [&](const Expr& e) { return !OutcomesWithNulls(detail::ExprAccess::Get(e), {}, values).yes; });
+  return decides != conditions.end() && std::all_of(conditions.begin(), decides + 1, safe) && std::ranges::all_of(on, safe) && !CanFailInside(input.query);
+}
+
 // A condition goes below the join `rel` where that gives the same rows and no new error. Those in `later`
 // still have to hold further up, so they only tell which rows the join need not keep. An outer join
 // that keeps none becomes inner joins, which hold the conditions themselves.
@@ -1739,14 +1953,15 @@ PlacedConditions PlaceTogether(PlannerState& st, const Relation& rel, std::vecto
   if (outer) source.type = keeps[0] ? (keeps[1] ? JoinType::Full : JoinType::Left) : keeps[1] ? JoinType::Right : JoinType::Inner;
   // Among other inner joins, a condition in ON that reads one table is tested on all rows of that table.
   // One that can fail has to see only those that meet the rest of ON, so its join stays as it is.
-  const bool opens = outer && source.type == JoinType::Inner && source.using_columns.empty() &&
+  const bool opens = outer && !source.asof && source.type == JoinType::Inner && source.using_columns.empty() &&
                      std::ranges::all_of(source.on, [&](const ExprAst& c) {
                        return IsNonThrowingBound(rel.columns, BindCondition(st, c, rel.columns));
                      });
 
   // A semi or anti join returns the columns of one side. Fewer rows of the other would change its answer.
+  // And an ASOF JOIN would take another one in place of a row that is missing.
   const std::array returns{source.type != JoinType::RightSemi && source.type != JoinType::RightAnti,
-                           source.type != JoinType::LeftSemi && source.type != JoinType::LeftAnti};
+                           source.type != JoinType::LeftSemi && source.type != JoinType::LeftAnti && !source.asof};
 
   // A column that USING merged here has the values of a side whose rows all have a match, or that is the
   // only one with unmatched rows. Equal floating-point values can differ: 0.0 equals -0.0.
@@ -1760,6 +1975,7 @@ PlacedConditions PlaceTogether(PlannerState& st, const Relation& rel, std::vecto
     }
   }
 
+  std::vector<Expr> bound_above;
   for (size_t i = 0; i < preds.size(); ++i) {
     std::set<std::string> reads;
     CollectColumns(detail::ExprAccess::Get(bound[i]), reads);
@@ -1780,6 +1996,7 @@ PlacedConditions PlaceTogether(PlannerState& st, const Relation& rel, std::vecto
     const size_t side = fits(0) || (opens && safe) ? 0 : fits(1) ? 1 : 2;
     if (side == 2) {
       above.push_back(std::move(preds[i]));
+      bound_above.push_back(bound[i]);
       continue;
     }
     ForEachColumn(preds[i], [&](ExprAst& c) {
@@ -1788,6 +2005,16 @@ PlacedConditions PlaceTogether(PlannerState& st, const Relation& rel, std::vecto
     below[side].push_back(std::move(preds[i]));
   }
 
+  if (const size_t other = keeps[0] ? 1 : 0; keeps[0] != keeps[1] && !source.asof && LeavesUnmatched(st, rel, source, other, bound_above)) {
+    source.unmatched = true;
+    // `b.k IS NULL` holds for all of these rows. One that can fail has to be tested all the same.
+    std::vector<ExprAst> open;
+    for (size_t i = 0; i < above.size(); ++i) {
+      const auto now = OutcomesWithNulls(detail::ExprAccess::Get(bound_above[i]), columns[other]);
+      if (now.no || now.null || !IsNonThrowingBound(rel.columns, bound_above[i], detail::Overflow::MayHide)) open.push_back(std::move(above[i]));
+    }
+    above = std::move(open);
+  }
   if (opens) {
     // The same as if the query had JOIN here, so the tables of both sides can be joined in any order.
     JoinInputs inner;
@@ -2554,35 +2781,39 @@ std::pair<std::optional<double>, double> MostValues(const Relation& rel, const s
   return {column < stats.col_ndv.size() ? stats.col_ndv[column] : std::nullopt, stats.base_rows};
 }
 
-// Whether the only key, a column of whole numbers, has very many values. Nothing if nobody knows. With fewer, one set of the
-// different (key, value) pairs is faster than to group by both first, and takes a fraction of the memory.
-std::optional<bool> HasManyGroups(const Relation& rel, const GroupEnv& group) {
+// Whether the only key, a column of whole numbers, has very many values: more than one for each `rows_each` rows. Nothing if
+// nobody knows. With fewer, one set of the different (key, value) pairs is faster than to group by both first, and takes a
+// fraction of the memory.
+std::optional<bool> HasManyGroups(const Relation& rel, const GroupEnv& group, double rows_each) {
   if (group.keys.size() != 1) return {};
   const auto& key = group.keys.front();
   const auto* column = GroupKeyColumn(rel, *key.ast);
   if (!column || (key.type != Type::Int32 && key.type != Type::Int64)) return {};
-  constexpr double kFewKeys = 1.0 / 256;  // For each row. To group by both was faster with 1 / 100, also for sorted rows.
   const auto [keys, rows] = MostValues(rel, column->physical);
-  return keys ? std::optional(*keys > rows * kFewKeys) : std::nullopt;
+  return keys ? std::optional(*keys * rows_each > rows) : std::nullopt;
 }
 
-// DistinctState can skip adjacent equal (key, value) pairs for these
-// integer columns. Text tuples are cheaper to deduplicate separately.
-// So are pairs with very many keys: each thread has a part of nearly every group then, and to put these together takes
-// longer than a step of its own.
+// Whether the sets of DistinctParts are the fastest way for the only aggregate, a count(DISTINCT). Without a key they nearly
+// always are. With very many keys each thread has a part of nearly every group, and to put these together takes longer than a
+// step of its own.
 bool PreferSingleStageDistinctCount(const Relation& rel, const GroupEnv& group) {
   using detail::Op;
   if (group.aggs.size() != 1 || group.keys.size() > 1) return false;
   const auto& count = detail::ExprAccess::Get(group.aggs.front().agg_expr).left;  // beneath Alias
-  if (!count || count->op != Op::CountDistinct || count->left->op != Op::Column) return false;
-  const auto& fields = rel.query.schema().fields;
-  const auto value = std::ranges::find(fields, count->left->name, &Field::name);
-  if (value == fields.end() || value->type != Type::Int64) return false;
-  if (!group.keys.empty()) return HasManyGroups(rel, group) == false;
-
-  // A global DISTINCT can use one bit per value for dense integers. Keep
-  // that plan when the column's range is smaller than the input row count.
-  const auto [values, rows] = MostValues(rel, value->name);
+  if (!count || count->op != Op::CountDistinct) return false;
+  const auto type = detail::BindSelect(detail::BindInput(rel.query.schema()), {detail::ExprAccess::Make(*count->left)}).schema.fields.front().type;
+  // Few values are possible, or the sets do not take them.
+  if (type == Type::Boolean || (type.integer_bits() && type.integer_bits() <= 16) || type.is_nested()) return false;
+  if (!group.keys.empty()) {
+    const bool wide = type.id() == TypeId::Decimal128 && type.precision() > 18;
+    // One set was up to twice as fast with up to a group for 64 rows, but for pairs that all differ on 64 threads. With a group
+    // for 20 rows it can take twice as long.
+    return !type.has_byte_offsets() && !wide && HasManyGroups(rel, group, 64) == false;
+  }
+  if (count->left->op != Op::Column) return true;
+  // A grouping can use one bit per value for dense integers. Keep that plan when the column's range is smaller than the input
+  // row count.
+  const auto [values, rows] = MostValues(rel, count->left->name);
   return !values || *values >= rows;
 }
 
@@ -3394,7 +3625,7 @@ Relation PlanSelectOnce(PlannerState& st, const SelectAst& sel, const std::vecto
   auto resolve_gb_expr = [&](const ExprAst& g) -> ExprAst {
     if (g.kind == ExprKind::Number && !g.flag) {
       const int64_t idx = ParseSqlInt64(g.text, g.pos);
-      if (idx < 1 || static_cast<size_t>(idx) > items.size()) {
+      if (idx < 1 || static_cast<uint64_t>(idx) > items.size()) {
         Fail(g.pos, "GROUP BY position " + std::to_string(idx) + " is out of range");
       }
       const auto& target = items[static_cast<size_t>(idx - 1)].expr;
@@ -3781,10 +4012,9 @@ Relation PlanSelectOnce(PlannerState& st, const SelectAst& sel, const std::vecto
       // GroupBy binds a lone distinct aggregate in two stages. A companion
       // row count selects its native distinct plan. No projection reads the
       // count, so column pruning drops it before execution.
-      if (gb_aggs.size() == 1 && PreferSingleStageDistinctCount(rel, genv)) {
-        gb_aggs.push_back(CountRows().Alias(st.FreshCol("__gcnt")));
-      }
-      const auto many = has_distinct_agg && gb_aggs.size() > 1 ? HasManyGroups(rel, genv) : std::nullopt;
+      const bool single = gb_aggs.size() == 1 && PreferSingleStageDistinctCount(rel, genv);
+      if (single) gb_aggs.push_back(CountRows().Alias(st.FreshCol("__gcnt")));
+      const auto many = single ? std::optional(false) : has_distinct_agg && gb_aggs.size() > 1 ? HasManyGroups(rel, genv, 256) : std::nullopt;
       rel.query = many ? detail::QueryAccess::GroupBy(rel.query, std::move(gb_keys), std::move(gb_aggs), many)
                        : GroupByKeys(rel.query, std::move(gb_keys), std::move(gb_aggs));
     }
@@ -4174,7 +4404,7 @@ Relation PlanSelectOnce(PlannerState& st, const SelectAst& sel, const std::vecto
   for (const auto& o : eff_order_by) {
     if (o.expr.kind == ExprKind::Number && !o.expr.flag) {
       const int64_t idx = ParseSqlInt64(o.expr.text, o.expr.pos);
-      if (idx < 1 || static_cast<size_t>(idx) > out_cols.size()) {
+      if (idx < 1 || static_cast<uint64_t>(idx) > out_cols.size()) {
         Fail(o.expr.pos, "ORDER BY position " + std::to_string(idx) + " is out of range");
       }
       sort_keys.push_back({out_cols[static_cast<size_t>(idx - 1)].physical, o.descending, o.nulls_first});
@@ -4221,7 +4451,7 @@ Relation PlanSelectOnce(PlannerState& st, const SelectAst& sel, const std::vecto
   for (const auto& d : eff_distinct_on) {
     if (d.kind == ExprKind::Number && !d.flag) {
       const int64_t idx = ParseSqlInt64(d.text, d.pos);
-      if (idx < 1 || static_cast<size_t>(idx) > out_cols.size()) {
+      if (idx < 1 || static_cast<uint64_t>(idx) > out_cols.size()) {
         Fail(d.pos, "DISTINCT ON position " + std::to_string(idx) + " is out of range");
       }
       push_distinct_on(out_cols[static_cast<size_t>(idx - 1)].physical);
@@ -4560,7 +4790,7 @@ Relation CombineSetOp(PlannerState& st, const SetOpAst& op, Relation left, Relat
       RequireOneOutput(o.expr, false, written, std::vector<bool>(written.size()));
       if (o.expr.kind == ExprKind::Number && !o.expr.flag) {
         const int64_t idx = ParseSqlInt64(o.expr.text, o.expr.pos);
-        if (idx < 1 || static_cast<size_t>(idx) > out_cols.size()) {
+        if (idx < 1 || static_cast<uint64_t>(idx) > out_cols.size()) {
           Fail(o.expr.pos, "ORDER BY position out of range");
         }
         order.push_back({out_cols[static_cast<size_t>(idx - 1)].physical, o.descending, o.nulls_first});
@@ -4916,7 +5146,7 @@ Relation PlanQuery(PlannerState& st, const QueryAst& ast, const Relation* aggreg
     for (const auto& o : ExpandOrderByAll(ast.order_by, rel.columns.size())) {
       if (o.expr.kind == ExprKind::Number && !o.expr.flag) {
         const int64_t idx = ParseSqlInt64(o.expr.text, o.expr.pos);
-        if (idx < 1 || static_cast<size_t>(idx) > rel.columns.size()) Fail(o.expr.pos, "ORDER BY position out of range");
+        if (idx < 1 || static_cast<uint64_t>(idx) > rel.columns.size()) Fail(o.expr.pos, "ORDER BY position out of range");
         keys.push_back({rel.columns[static_cast<size_t>(idx - 1)].physical, o.descending, o.nulls_first});
       } else {
         RefuseOuterRead(st, o.expr, rel.columns);
@@ -5648,9 +5878,9 @@ static SqlExecutionResult ExecuteAs(const detail::ActiveStatement& active, Sessi
     out.profile = false;  // A statement that returns no rows has no place for one, and it would take memory beside the limit.
     return out;
   };
-  auto collect = [&](const Query& q, ExecutionOptions opts) -> Table {
+  auto collect = [&](const Query& q, ExecutionOptions opts, bool stored = false) -> Table {
     check_cancelled();
-    auto running = detail::QueryAccess::StartCollect(q, opts);
+    auto running = detail::QueryAccess::StartCollect(q, opts, stored);
     error_stands = true;
     // A cancel of this session finds the query itself. One of the session that asked for this statement does not.
     const auto on_cancel = active.token().OnCancel(running.Canceller());
@@ -5660,6 +5890,7 @@ static SqlExecutionResult ExecuteAs(const detail::ActiveStatement& active, Sessi
       detail::ThrowCancelled();
     }
     Table table = running.Finish();
+    if (stored) SettleEntries(table);
     error_stands = false;
     run.held += running.HandedOver();
     return table;
@@ -5793,7 +6024,7 @@ static SqlExecutionResult ExecuteAs(const detail::ActiveStatement& active, Sessi
       const Query planned = plan([&](PlannerState& st) { return PlanQuery(st, *ct->query).query; });
       // The rows can come from columns that hold no null. The columns of the new table can, as after
       // CREATE TABLE with their types.
-      table = collect(detail::QueryAccess::Nullable(planned), options);
+      table = collect(detail::QueryAccess::Nullable(planned), options, true);
     } else {
       table = Table::FromBatches(ColumnsOf(*ct), {});
     }
@@ -5866,7 +6097,7 @@ static SqlExecutionResult ExecuteAs(const detail::ActiveStatement& active, Sessi
       return {std::nullopt, write->Write(prepared.query, prepared.schema, prepared.columns, options, cancelled, error_stands)};
     std::optional<Table> rows;
     try {
-      rows = detail::WithSchema(run.collect(prepared.query), prepared.schema);
+      rows = detail::WithSchema(collect(prepared.query, rest(), true), prepared.schema);
     } catch (const EngineError& e) {
       if (e.code() == ErrorCode::Cancelled || typeid(e) != typeid(EngineError)) throw;  // One of the host stays as it is.
       throw EngineError(e.code(), std::string("INSERT into ") + ins->name + ": " + e.what());
@@ -5923,7 +6154,16 @@ static SqlExecutionResult ExecuteAs(const detail::ActiveStatement& active, Sessi
     }
     const Query planned = plan([&](PlannerState& st) { return PlanQuery(st, *cp->query).query; });
     check_cancelled();
-    auto running = hooks.write(planned, cp->path, cp->compression, cp->compression_level, cp->overwrite, options, cancelled);
+    detail::CopyWriteOptions write_options{cp->compression, cp->compression_level, cp->overwrite, {},
+                                           cp->bloom_filter_false_positive_ratio, cp->bloom_filter_max_bytes};
+    if (!cp->bloom_filter_columns.empty()) {
+      const auto& schema = planned.schema();
+      std::vector<bool> taken(schema.fields.size(), false);
+      write_options.bloom_filter_columns.reserve(cp->bloom_filter_columns.size());
+      for (const auto& col : cp->bloom_filter_columns)
+        write_options.bloom_filter_columns.push_back(schema.fields[StoredColumn(schema, col, taken, "COPY", cp->pos)].name);
+    }
+    auto running = hooks.write(planned, cp->path, write_options, options, cancelled);
     error_stands = true;
     const auto on_cancel = active.token().OnCancel(running.Canceller());
     if (cancelled()) running.Cancel();

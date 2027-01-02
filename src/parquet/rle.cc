@@ -146,9 +146,25 @@ void RleDecoder::Reset(std::span<const uint8_t> data, unsigned width) {
   width_ = width;
   remaining_ = tail_begin_ = tail_end_ = 0;
   packed_ = nullptr;
+  short_ = false;
+}
+
+// Impala 1.2 rounds the length of the last packed run up to a whole group, but leaves the bytes out that no value needs. The
+// run then counts as many values as have all of their bits. So a page that lacks one is still an error.
+void RleDecoder::LastOfShortRun() {
+  const auto values = static_cast<uint32_t>(input_.size() * 8 / width_);
+  if (!values) Invalid("truncated Parquet packed run");
+  std::array<uint8_t, 32> group{};  // The unpackers read all bytes of a group, which has up to 32.
+  std::ranges::copy(input_, group.begin());
+  UnpackGroups(group.data(), tail_.data(), 1, width_);
+  tail_begin_ = 0;
+  tail_end_ = remaining_ = values;
+  input_ = {};
+  short_ = false;
 }
 
 void RleDecoder::NextRun() {
+  if (short_) return LastOfShortRun();
   uint32_t header = 0;
   for (unsigned shift = 0;; shift += 7) {
     if (input_.empty()) Invalid("truncated Parquet RLE header");
@@ -162,8 +178,15 @@ void RleDecoder::NextRun() {
   if (header & 1) {
     if (count > uint32_t(INT32_MAX) / 8) Invalid("Parquet packed run is too long");
     const auto bytes = uint64_t(count) * width_;
-    if (bytes > input_.size()) Invalid("truncated Parquet packed run");
     packed_ = input_.data();
+    if (bytes > input_.size()) {
+      const auto groups = input_.size() / width_;
+      input_ = input_.subspan(groups * width_);
+      short_ = !input_.empty();
+      if (!groups) return LastOfShortRun();
+      remaining_ = static_cast<uint32_t>(groups * 8);
+      return;
+    }
     input_ = input_.subspan(bytes);
     remaining_ = count * 8;
   } else {

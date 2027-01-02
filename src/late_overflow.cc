@@ -29,13 +29,6 @@ bool IsNullOfNulls(const BoundExpr& e) {
   }
 }
 
-// Whether the expression has no more than `room` nodes, where a shared one counts each time.
-bool IsShort(const BoundExpr& e, int& room) {
-  CheckStack();
-  return --room >= 0 && (!e.left || IsShort(*e.left, room)) && (!e.right || IsShort(*e.right, room)) &&
-         (!e.otherwise || IsShort(*e.otherwise, room)) && std::ranges::all_of(e.fields, [&](const auto& field) { return IsShort(*field, room); });
-}
-
 ExprPtr ColumnAt(const Field& field, size_t column) {
   return std::make_shared<const BoundExpr>(BoundExpr{Op::Column, field.type, field.nullable, column});
 }

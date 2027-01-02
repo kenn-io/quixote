@@ -120,17 +120,22 @@ std::vector<Cell> Expected(const PagedScan& source) {
 }
 
 // Runs the scan, or the query that `over` puts on top of it. The consumer takes each batch at once, but
-// none before `takes` holds.
+// none before `takes` holds. It is another stage, which may take the rows in any order, or the caller, who may keep all rows.
+enum class Consumer { Stage, AnyOrder, Caller, Keeps };
+using Over = std::function<Query(Query, Session&)>;
 std::vector<Cell> Run(const std::shared_ptr<PagedScan>& source, uint64_t limit = kLimit,
-                      const std::function<bool()>& takes = {}, const std::function<Query(Query)>& over = {}) {
+                      const std::function<bool()>& takes = {}, const Over& over = {},
+                      Consumer consumer = Consumer::Stage) {
   const auto contexts = source->scripts.size();
   auto runtime = MakeTestRuntime({contexts, 1, 2 * kLimit});
   Session session(runtime, kLimit);
   auto scan = QueryAccess::Make(session, std::make_shared<Input>(source));
-  if (over) scan = over(std::move(scan));
+  if (over) scan = over(std::move(scan), session);
   const auto& data = QueryAccess::Data(scan);
   auto output = std::make_shared<OutputState>();
-  output->internal_sink = true;
+  output->internal_sink = consumer == Consumer::Stage || consumer == Consumer::AnyOrder;
+  output->ordered_output = consumer != Consumer::AnyOrder;
+  output->rows_stay = consumer == Consumer::Keeps;
   auto body = MakePipeline(data.input, data.plan, output, false, contexts, limit).invoke;
   std::vector<Cell> received;
   auto query = RuntimeAccess::Start(session, [&, body = std::move(body)](QueryState& state, size_t index) {
@@ -161,6 +166,7 @@ std::vector<Cell> Run(const std::shared_ptr<PagedScan>& source, uint64_t limit =
   query.reset();
   CHECK(output->finished && !output->failed);
   CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
+  if (!output->ordered_output) std::ranges::sort(received);
   return received;
 }
 
@@ -182,18 +188,19 @@ std::function<bool()> LooksAgain(const std::shared_ptr<PagedScan>& source, size_
 }
 const auto always = [] { return true; };
 
-// How many pages the second context has read when it finds that it has to wait. The first one has none yet.
-size_t PagesBeforeWaiting(uint64_t ordinal, uint64_t limit, uint64_t hoard = 0) {
+// How many pages the second context has read when it finds that it has to wait. The first one has none yet. With other steps above the
+// scan, the second one can also wait for these, so it has to come three times without a further page.
+size_t PagesBeforeWaiting(uint64_t ordinal, uint64_t limit, uint64_t hoard = 0, Consumer consumer = Consumer::Stage, const Over& over = {}) {
   auto source = std::make_shared<PagedScan>(std::vector{Pages(0, 1), Pages(ordinal, 4)});
   if (ordinal > kPage) source->scripts[0].push_back({kPage, ordinal - kPage, true});
   source->scripts[1][0].hoard = hoard;
   size_t read = 0;
-  source->scripts[0][0].until = [&, s = source.get()] {
-    if (!s->waits[1]) return false;
-    read = s->read[1];
-    return true;
+  source->scripts[0][0].until = [&, s = source.get(), since = size_t{0}]() mutable {
+    const size_t waits = s->waits[1], before = std::exchange(read, s->read[1].load());
+    if (read != before) since = waits;
+    return over ? read && waits > since + 2 : waits > 0;
   };
-  CHECK(Run(source, limit) == Expected(*source));
+  CHECK(Run(source, limit, over ? std::function<bool()>(always) : nullptr, over, consumer) == Expected(*source));
   return read;
 }
 
@@ -204,6 +211,87 @@ void AContextWaitsAfterOnePage() {
   CHECK(PagesBeforeWaiting(kPage, 2 * kContextMemory - 2) == 1);
   CHECK(PagesBeforeWaiting(kPage, 2 * kContextMemory, kContextMemory + (100 << 10)) == 1);
   CHECK(PagesBeforeWaiting(kPage, 2 * kContextMemory, kContextMemory / 2) == 3);
+}
+
+// For the caller, contexts also read ahead with less memory, but only while half of it is free.
+void LittleMemoryIsEnoughForTheCaller() {
+  constexpr uint64_t little = 2 * kContextMemory - 2;
+  CHECK(PagesBeforeWaiting(kPage, little, 0, Consumer::Caller) == 3);
+  CHECK(PagesBeforeWaiting(kPage, little, little / 2, Consumer::Caller) == 1);
+  CHECK(PagesBeforeWaiting(kFirstLead + kPage, little, 0, Consumer::Caller) == 1);
+}
+
+// A join and a union hand the rows on as they come. So the scan below them reads ahead for the caller, too. But it does not below a
+// sort, which needs the memory for its rows, or below a limit, which may need no more of them.
+void StepsOnTheWayToTheCallerDoNotMatter() {
+  constexpr uint64_t little = 2 * kContextMemory - 2;
+  const Schema other{{{"y", Type::Int64, false, {}}}, {}};
+  const auto few = [&](Session& session) { return session.FromTable(Table::FromBatches(other, {FixtureBatch(other, {{int64_t{1}, int64_t{7}}})})); };
+  const Over join = [&](Query scan, Session& session) { return scan.Join(few(session), {"x"}, {"y"}, JoinType::Left).Select({Col("x")}); };
+  const Over sorted = [&](Query scan, Session& session) { return join(std::move(scan), session).Sort({{"x"}}); };
+  const Over both = [&](Query scan, Session& session) { return scan.UnionAll(few(session).Filter(Col("y").Less(Lit(int64_t{0}))).Select({Col("y").Alias("x")})); };
+  const Over limited = [&](Query scan, Session& session) { return both(std::move(scan), session).Limit(1000); };
+  for (const auto& over : {join, both}) {
+    CHECK(PagesBeforeWaiting(kPage, little, 0, Consumer::Caller, over) == 3);
+    CHECK(PagesBeforeWaiting(kPage, little, little / 2, Consumer::Caller, over) == 1);
+    CHECK(PagesBeforeWaiting(kPage, little, 0, Consumer::Stage, over) == 1);
+  }
+  CHECK(PagesBeforeWaiting(kPage, little, 0, Consumer::Caller, sorted) == 1);
+  CHECK(PagesBeforeWaiting(kPage, little, 0, Consumer::Caller, limited) == 1);
+  // If nobody needs the order of a union, as below a grouping, its parts do not keep one, and nobody waits for a turn.
+  CHECK(PagesBeforeWaiting(kPage, little, 0, Consumer::AnyOrder, both) == 4);
+}
+
+// A join keeps all rows of its right side, as a collected result does. So the scan of that side reads ahead too, whatever comes after
+// the join. The rows leave the join in any order here, so a sort puts them right.
+void TheRightSideOfAJoinReadsAhead() {
+  constexpr uint64_t little = 2 * kContextMemory - 2;
+  const Schema other{{{"y", Type::Int64, false, {}}}, {}};
+  const Over right = [&](Query scan, Session& session) {
+    const auto few = session.FromTable(Table::FromBatches(other, {FixtureBatch(other, {{int64_t{1}, int64_t{7}}})}));
+    return few.Join(std::move(scan), {"y"}, {"x"}, JoinType::Right).Select({Col("x")}).Sort({{"x"}});
+  };
+  for (const auto consumer : {Consumer::Caller, Consumer::Stage}) {
+    CHECK(PagesBeforeWaiting(kPage, little, 0, consumer, right) == 3);
+    CHECK(PagesBeforeWaiting(kPage, little, little / 2, consumer, right) == 1);
+    CHECK(PagesBeforeWaiting(kFirstLead + kPage, little, 0, consumer, right) == 1);
+  }
+}
+
+// How many pages of 40 kB the second context has read when it finds that it has to wait, with a memory of 1 MiB. All other contexts
+// stay in their first page until then, and it begins when they are there: what they are about to finish counts.
+size_t LargePagesBeforeWaiting(size_t contexts, Consumer consumer) {
+  auto& rows = ReadAheadSettings().first_rows;
+  const uint64_t usual = rows.exchange(1'000'000), page = 5000, count = 30;
+  std::vector<std::vector<Page>> scripts;
+  for (size_t c = 0; c < contexts; ++c) scripts.push_back(Pages((c < 2 ? c : c + count - 1) * page, c == 1 ? count : 1, page));
+  auto source = std::make_shared<PagedScan>(std::move(scripts));
+  std::atomic<size_t> read = 0, begun = 0;
+  source->scripts[1][0].until = [&] { return begun == contexts - 1; };
+  for (size_t c = 0; c < contexts; ++c)
+    if (c != 1)
+      source->scripts[c][0].until = [&, s = source.get(), first = true]() mutable {
+        if (std::exchange(first, false)) ++begun;
+        if (!read && (s->waits[1] || s->read[1] == count)) read = s->read[1].load();
+        return read > 0;
+      };
+  CHECK(Run(source, 1 << 20, {}, {}, consumer) == Expected(*source));
+  rows = usual;
+  return read;
+}
+
+// What waits for the caller takes at most a quarter of the memory. The pages that other contexts are about to finish count too,
+// because nothing holds those up.
+void PagesInTheMakingCount() {
+  CHECK(LargePagesBeforeWaiting(2, Consumer::Caller) == 3);
+  CHECK(LargePagesBeforeWaiting(5, Consumer::Caller) == 1);
+}
+
+// A caller who keeps all rows needs their memory anyway. But contexts only go on side by side while half of it is free, because each of
+// them also has pages of its own until its row group ends.
+void KeptRowsLeaveHalfOfTheMemoryFree() {
+  const auto pages = LargePagesBeforeWaiting(2, Consumer::Keeps);
+  CHECK(pages > 6 && pages < 13);
 }
 
 // The consumer takes every page and waits for the next one. So contexts may read further ahead, and the
@@ -262,11 +350,11 @@ void ALimitReadsNoFurther() {
   source->scripts[0][0].until = [&waits = source->waits] { return waits[1] > 0; };
   auto first = Expected(*source);
   first.resize(250);
-  CHECK(Run(source, kLimit, {}, [](Query scan) { return scan.Limit(250); }) == first);
+  CHECK(Run(source, kLimit, {}, [](Query scan, Session&) { return scan.Limit(250); }) == first);
   CHECK(source->read[1] == 0);
   // One that is larger than the file does not change anything.
   source = std::make_shared<PagedScan>(std::vector{Pages(0, 4), Pages(4 * kPage, 4)});
-  CHECK(Run(source, kLimit, {}, [](Query scan) { return scan.Limit(5000); }) == Expected(*source));
+  CHECK(Run(source, kLimit, {}, [](Query scan, Session&) { return scan.Limit(5000); }) == Expected(*source));
 }
 
 // A skipped range brings later rows into the window, although no batch can go out yet.
@@ -295,7 +383,7 @@ void TheLeadStaysBelowALimit() {
     };
     auto expected = Expected(*source);
     if (limited) expected.resize(10 * kPage);
-    CHECK(Run(source, kLimit, limited ? std::function<bool()>(always) : nullptr, [&](Query scan) {
+    CHECK(Run(source, kLimit, limited ? std::function<bool()>(always) : nullptr, [&](Query scan, Session&) {
       auto both = scan.UnionAll(scan.Limit(0));
       return limited ? both.Limit(10 * kPage) : both;
     }) == expected);
@@ -371,6 +459,11 @@ int main() {
   ReadAheadSettings().query_bytes = kContextMemory;
   RUN(ANearRowGroupIsReadCompletely());
   RUN(AContextWaitsAfterOnePage());
+  RUN(LittleMemoryIsEnoughForTheCaller());
+  RUN(StepsOnTheWayToTheCallerDoNotMatter());
+  RUN(TheRightSideOfAJoinReadsAhead());
+  RUN(PagesInTheMakingCount());
+  RUN(KeptRowsLeaveHalfOfTheMemoryFree());
   RUN(TheLeadGrowsForAConsumerThatWaits());
   RUN(TheLeadHasALimit());
   RUN(TheLeadStaysForASlowConsumer());

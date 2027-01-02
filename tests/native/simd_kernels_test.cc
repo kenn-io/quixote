@@ -236,6 +236,80 @@ void CheckMaskOfOpenRows() {
   }
 }
 
+// Ranges of texts go by the first eight bytes, and look further only where these are equal. What could go wrong there are texts that are
+// shorter, have a zero byte or one above 127, or begin alike for eight bytes and more. So this compares each with each.
+void CheckTextRanges() {
+  using namespace quixote;
+  const std::string zero(1, '\0'), url = "https://www.example.com/";
+  const std::vector<std::string> texts{
+      "", zero, zero + zero, "a", "a" + zero, "a" + zero + "b", "ab", "abc", "b", "B", "\x7f", "\x80", "\xff", std::string(8, '\xff'), std::string(9, '\xff'), std::string(8, '\x80'),
+      "1234567", "1234567" + zero, "1234567" + zero + "9", "12345678", "12345678" + zero, "123456789", "12345679", "2012-06-01", "2012-06-02", url, url + "a", url + "a" + zero, url + "b", "\xc3\xa9t\xc3\xa9", "zzzzzzzz"};
+  const size_t n = texts.size(), rows = 3 * n + 7;
+  const size_t offset = 3, begin_row = 2, skipped = offset + begin_row;  // The column is a slice, and the batch begins later still.
+  const auto at = [&](size_t row) -> const std::string& { return texts[row * 7 % n]; };
+  const auto ledger = std::make_shared<MemoryLedger>();
+  auto valid = std::make_shared<std::vector<std::byte>>(rows / 8 + 1);
+  for (size_t i = 0; i < valid->size(); ++i) (*valid)[i] = std::byte(0b11101101 ^ (i % 3));
+  auto narrow = std::make_shared<std::vector<int32_t>>(1);
+  auto wide = std::make_shared<std::vector<int64_t>>(1);
+  auto numbers = std::make_shared<std::vector<uint32_t>>();
+  std::string all;
+  for (size_t row = 0; row < rows; ++row) {
+    all += at(row);
+    narrow->push_back(static_cast<int32_t>(all.size()));
+    wide->push_back(static_cast<int64_t>(all.size()));
+    numbers->push_back(static_cast<uint32_t>(rows - 1 - row));  // For a column with a dictionary: the same texts in the other direction.
+  }
+  const auto budget = std::make_shared<QueryBudget>(ledger, uint64_t{1} << 28);
+  GuardPage page;  // To read behind the last text is a fault.
+  auto* const begin = page.end - all.size();
+  std::memcpy(begin, all.data(), all.size());
+  const auto bytes = [&] { return Buffer::Import(ledger, std::make_shared<int>(), {begin, all.size()}); };
+  const auto numbers_of = [&](const auto& list) { return Buffer::Import(ledger, list, std::as_bytes(std::span(*list))); };
+  const Schema schema{{{"s", Type::Utf8, true, {}}}};
+  const auto s = Col("s");
+  enum class Form { Narrow, Wide, Coded };
+  for (const bool nulls : {false, true}) for (const auto form : {Form::Narrow, Form::Wide, Form::Coded}) {
+    const auto validity = nulls ? Buffer::Import(ledger, valid, *valid) : Buffer();
+    Column column{bytes(), validity, offset, 0, form == Form::Wide ? numbers_of(wide) : numbers_of(narrow), uint8_t(form == Form::Wide ? 8 : 4)};
+    if (form == Form::Coded) {
+      column.validity = {};
+      column.offset = 0;
+      auto entries = NestedColumns::MakeDictionary(budget, Type::Utf8, rows, column);
+      column = Column(numbers_of(numbers), validity, offset);
+      column.children = std::move(entries);
+    }
+    const std::vector<Column> columns{column};
+    const auto check = [&](const Expr& expr, const auto& holds) {
+      const auto plan = BindFilter(BindInput(schema), expr);
+      PredicateMask predicate;
+      CHECK(plan.predicates.size() == 1 && predicate.Bind(*plan.predicates[0], columns, begin_row));
+      for (size_t first = 0; first < rows - skipped; first += 61) {
+        const auto count = static_cast<unsigned>(std::min<size_t>(61, rows - skipped - first));
+        uint64_t want = 0;
+        for (unsigned i = 0; i < count; ++i) {
+          const auto row = skipped + first + i;
+          const bool known = !nulls || std::to_integer<bool>((*valid)[row / 8] >> (row % 8) & std::byte{1});
+          want |= uint64_t{known && holds(at(form == Form::Coded ? rows - 1 - row : row))} << i;
+        }
+        for (const uint64_t open : {UINT64_MAX, UINT64_C(0x0101010101010101), UINT64_C(0)}) CHECK(predicate.Mask(first, count, open) == (want & open));
+      }
+    };
+    for (const auto& a : texts) {
+      const auto literal = LitUtf8(a);
+      check(s.Less(literal), [&](const auto& x) { return x < a; });
+      check(s.LessEqual(literal), [&](const auto& x) { return x <= a; });
+      check(s.Greater(literal), [&](const auto& x) { return x > a; });
+      check(s.GreaterEqual(literal), [&](const auto& x) { return x >= a; });
+      check(s.Less(literal).Not(), [&](const auto& x) { return !(x < a); });
+      for (const auto& b : {texts[5], texts[19], texts[26]}) {
+        check(ExprAccess::Between(s, literal, LitUtf8(b)), [&](const auto& x) { return a <= x && x <= b; });
+        check(ExprAccess::Between(s, literal, LitUtf8(b), true).Not(), [&](const auto& x) { return !(std::min(a, b) <= x && x <= std::max(a, b)); });
+      }
+    }
+  }
+}
+
 void CheckCompaction() {
   GuardPage page;
   for (unsigned n = 0; n <= 129; ++n) {
@@ -601,6 +675,7 @@ int main() {
   CheckFilters<int64_t>();
   RUN(CheckCompoundMask());
   RUN(CheckMaskOfOpenRows());
+  RUN(CheckTextRanges());
   RUN(CheckCompaction());
   CheckPairMasks<int32_t>();
   CheckPairMasks<int64_t>();

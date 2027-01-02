@@ -265,6 +265,7 @@ struct TableRefAst {
   detail::TreePtr<TableRefAst> right;
   JoinType join_type = JoinType::Inner;
   bool comma_join = false;
+  bool asof = false;  // each row meets at most one of the other table, the nearest one in time
   std::optional<ExprAst> on;
   std::vector<std::string> using_cols;
   bool natural = false;  // USING every column name both inputs have, known once they are planned
@@ -477,6 +478,9 @@ struct CopyAst {
   std::string compression;  // Empty: the format's default.
   std::optional<int> compression_level;
   bool overwrite = true;
+  std::vector<std::string> bloom_filter_columns;
+  std::optional<double> bloom_filter_false_positive_ratio;
+  std::optional<uint32_t> bloom_filter_max_bytes;
 };
 
 struct ShowTablesAst {
@@ -538,6 +542,13 @@ std::vector<StatementAst> ParseScript(std::string_view script, HostAggregateName
 // thread that parses; tests lower it there to reach the rejection with small
 // inputs instead of copying a million nodes.
 inline thread_local size_t sql_max_grouping_nodes = size_t{1} << 20;
+
+// Whether PlanStatement() gives a query for it, whose rows can come as a stream. All others need ExecuteStatement().
+inline bool ProducesRows(const StatementAst& statement) {
+  const auto* const explain = std::get_if<ExplainAst>(&statement.body);
+  return std::holds_alternative<QueryAst>(statement.body) || std::holds_alternative<ShowTablesAst>(statement.body) ||
+         std::holds_alternative<DescribeAst>(statement.body) || (explain && !explain->analyze);
+}
 
 // Prepared parameter binding (used by ADBC prepared statements).
 struct BoundParam {

@@ -3870,6 +3870,14 @@ void TypedNullBetweenInExprsSingleRowAndAssert() {
   }
   CHECK(assert_failed);
 
+  // OrNull and Fails: x is 1, 2, NULL and 5, and the sum does not fit for 5.
+  const auto sum = Lit(std::numeric_limits<int64_t>::max() - 2).Add(Col("x"));
+  auto kept = q.Select({ExprAccess::OrNull(sum).Subtract(Col("x")).Alias("v"), ExprAccess::Fails(sum).Alias("f"), ExprAccess::OrNull(Col("x")).Alias("x"), ExprAccess::OrNull(sum.Cast(Type::Utf8)).IsNull().Alias("t")}).Collect();
+  CHECK(Values(kept, 0) == (std::vector<Cell>{std::numeric_limits<int64_t>::max() - 2, std::numeric_limits<int64_t>::max() - 2, {}, {}}));
+  CHECK(Values(kept, 1) == (std::vector<Cell>{0, 0, 0, 1}));
+  CHECK(Values(kept, 2) == (std::vector<Cell>{1, 2, {}, 5}));
+  CHECK(Values(kept, 3) == (std::vector<Cell>{0, 0, 1, 1}));
+
   // SingleRow: 0 rows -> 1 NULL row, 1 row -> 1 row, >1 rows across batches -> Invalid error.
   auto s0 = QueryAccess::SingleRow(q.Filter(Lit(false))).Collect();
   CHECK(s0.num_rows() == 1);

@@ -10,7 +10,6 @@ import subprocess
 import sys
 import tarfile
 import tempfile
-from compression import zstd as archive_zstd
 
 from workspace import CCACHE_MAX_SIZE, check
 
@@ -47,45 +46,18 @@ def write_sdk_inventory(prefix, destination):
         output.write('\n')
 
 
-def seal_native_tests(build, destination, *, ctest="ctest", retain_executables=False):
-    """Record a passing suite, retaining consumers, fixtures and special images."""
+def record_native_tests(build, destination, *, ctest="ctest"):
+    """Write down the tests of a suite that passed, and which programs and files they used. The programs are not kept."""
     catalog = json.loads(subprocess.check_output(
         [ctest, "--test-dir", str(build), "--show-only=json-v1"], text=True))
     paths = {Path(arg) for test in catalog["tests"] for arg in test["command"]
              if Path(arg).is_relative_to(build) and Path(arg).is_file()}
     paths.update(path for path in build.rglob('*')
                  if path.suffix in ('.so', '.dylib') and path.is_file() and not path.is_symlink())
-    special = set()
-    for test in catalog['tests']:
-        labels = [label for prop in test.get('properties', []) if prop['name'] == 'LABELS'
-                  for label in prop['value']]
-        if any(word in text.lower() for text in [test['name'], *labels]
-               for word in ('calibrat', 'control', 'benchmark', 'probe')):
-            special.update(Path(arg) for arg in test['command'])
-    retained = {path for path in paths if retain_executables or path in special or
-                path.is_relative_to(build / 'tests/consumer') or
-                path.suffix in ('.so', '.dylib') or not os.access(path, os.X_OK)}
-    retired = {str(path.relative_to(build)): {
+    files = {str(path.relative_to(build)): {
         'sha256': hashlib.sha256(path.read_bytes()).hexdigest(), 'size': path.stat().st_size}
-        for path in paths - retained}
-    members = {str(path.relative_to(build)): hashlib.sha256(path.read_bytes()).hexdigest()
-               for path in retained}
-    archive = destination.with_suffix('.tar.zst')
-    with archive_zstd.open(archive, 'xb', level=3) as output:
-        with tarfile.open(fileobj=output, mode='w|') as tar:
-            for path in sorted(retained):
-                tar.add(path, arcname=str(path.relative_to(build)), recursive=False)
-    actual = {}
-    with archive_zstd.open(archive, 'rb') as source:
-        with tarfile.open(fileobj=source, mode='r|') as tar:
-            for member in tar:
-                assert member.isfile() and member.name not in actual
-                actual[member.name] = hashlib.sha256(tar.extractfile(member).read()).hexdigest()
-    if actual != members:
-        raise RuntimeError("native executable archive verification failed")
-    destination.with_suffix('.json').write_text(json.dumps(
-        dict(tests=catalog, members=members, retired_images=retired,
-             archive_sha256=hashlib.sha256(archive.read_bytes()).hexdigest()), indent=2) + '\n')
+        for path in sorted(paths)}
+    destination.write_text(json.dumps(dict(tests=catalog, files=files), indent=2) + '\n')
 
 
 def python_command(interpreter, *args):
@@ -146,16 +118,16 @@ def main():
     for cache in (args.native_build_dir, args.wheel_build_dir):
         if cache and not cache.resolve().is_relative_to(build_directory):
             parser.error("build directories must be inside workspace-build-directory")
-    ccache = shutil.which("ccache") or str(ROOT / "prefix/ccache/ccache")
-    if not os.access(ccache, os.X_OK):
-        parser.error("install ccache locally; see docs/development.md")
+    ccache = shutil.which("ccache")
+    if not ccache:
+        parser.error("put ccache on PATH; see docs/development.md")
     linker_options = [f"-DCMAKE_{kind}_LINKER_FLAGS=-Wl,-S"
                       for kind in ("EXE", "SHARED", "MODULE")] if MACOS else []
     if not MACOS:
-        mold = Path(shutil.which("ld.mold") or ROOT / "prefix/mold/bin/ld.mold")
-        if not os.access(mold, os.X_OK):
-            parser.error("install mold locally or add it to PATH; see docs/development.md")
-        linker_options = [f"-DCMAKE_{kind}_LINKER_FLAGS=-B{mold.parent} -fuse-ld=mold -Wl,--strip-debug"
+        mold = shutil.which("ld.mold")
+        if not mold:
+            parser.error("put mold on PATH; see docs/development.md")
+        linker_options = [f"-DCMAKE_{kind}_LINKER_FLAGS=-B{Path(mold).parent} -fuse-ld=mold -Wl,--strip-debug"
                           for kind in ("EXE", "SHARED", "MODULE")]
     if args.work_dir:
         work = args.work_dir.resolve()
@@ -255,7 +227,7 @@ def main():
         run(f"{preset}-configure", configure + linker_options)
         run(f"{preset}-build", ["cmake", "--build", sdk_build])
         run(f"{preset}-test", ["ctest", "--test-dir", sdk_build, "--parallel", str(os.process_cpu_count() or 1), "--output-on-failure"])
-        seal_native_tests(sdk_build, work / f"native-{preset}")
+        record_native_tests(sdk_build, work / f"native-{preset}.json")
         original = work / f"install-{preset}"
         run(f"{preset}-install", ["cmake", "--install", sdk_build,
                                   "--prefix", original, "--component", "Development"])
@@ -306,7 +278,7 @@ def main():
         run(f"{name}-consumer-build", ["cmake", "--build", build])
         run(f"{name}-consumer-test", ["ctest", "--test-dir", build, "--output-on-failure"],
             extra_env={LOADER_PATH: str(sdk / "lib")} if host_parquet else None)
-        seal_native_tests(build, work / f"native-consumer-{name}", retain_executables=True)
+        record_native_tests(build, work / f"native-consumer-{name}.json")
 
     if args.native_only:
         print("NATIVE_QUALIFIED", work, flush=True)

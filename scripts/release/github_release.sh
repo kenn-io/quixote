@@ -35,7 +35,7 @@ say "it calls itself $version" grep -qxF "version = \"$version\"" <(git show "$c
 # Everything but these files can change what is in a package: the sources, the build scripts, the workflows that build and publish
 # the packages, and the versions of the libraries.
 matters() {
-  grep -vE '^(docs|examples|tests|benchmarks|scripts/release|\.github/assets)/|^[A-Z]+\.md$|^zensical\.toml$|^(pyproject\.toml|uv\.lock)$|^\.github/workflows/(ci|docs|nightly|sanitizers|windows)\.yml$'
+  grep -vE '^(docs|examples|tests|benchmarks|scripts/release|\.github/assets)/|^[A-Z]+\.md$|^(zensical\.toml|renovate\.json)$|^(pyproject\.toml|uv\.lock)$|^\.github/workflows/(ci|docs|nightly|sanitizers|windows)\.yml$'
 }
 changed=$(git diff --name-only "$engine" "$commit" | matters)
 say "the packages are built from the sources and with the scripts of ${engine:0:9}${changed:+, but these differ: $changed}" [ -z "$changed" ]
@@ -65,6 +65,14 @@ for workflow in ci.yml docs.yml wheels.yml windows.yml sanitizers.yml; do
     --jq '[.[] | select(.conclusion != "skipped")][0] | "\(.status) \(.conclusion)"')
   say "$workflow: ${state:-no answer}" [ "$state" = "completed success" ]
 done
+# The programs that the run of publish.yml has built at the tag. publish_check.sh has tried them and left them here.
+programs=$work/staged/candidate/command
+if [ "$mode" != check ]; then
+  right() { (cd "$programs" && [ "$(find . -name "quixote-*" | wc -l)" = 4 ] && [ "$(find . -type f | wc -l)" = 5 ] && sha256sum --quiet --strict --check SHA256SUMS); }
+  say "the four programs are in $programs, with the right checksums" right
+  attested() { for file in "$programs"/quixote-*; do gh attestation verify "$file" --repo "$repository" --source-digest "$commit" > /dev/null || return 1; done; }
+  say "GitHub attests that they were built from this commit" attested
+fi
 text=$work/release-$version.md
 write_text() { python3 -I "$here/release_text.py" "$version" "$commit" > "$text"; }
 say "the text is in $text, and its links lead somewhere" write_text
@@ -75,7 +83,7 @@ if [ "$bad" != 0 ]; then
 fi
 echo "All is well."
 if [ "$mode" = publish ]; then
-  gh release create "v$version" --repo "$repository" --verify-tag --latest --title "Quixote $version" --notes-file "$text"
+  gh release create "v$version" --repo "$repository" --verify-tag --latest --title "Quixote $version" --notes-file "$text" "$programs"/*
 else
   echo "Nothing was created."
 fi

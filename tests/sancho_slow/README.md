@@ -93,6 +93,9 @@ $ uv run --no-sync python tests/sancho_slow/every_place.py --lines 2 build/dev/s
 
 `valid_*.test` have cuts with the row that was still valid when they begin (`random_valid.py`). Many rows have the same time there or stand exactly at a beginning.
 
+`errors_*.test` have one or two rows with a number that is too large to be squared (`random_errors.py`). The interpreter says whether a program has an answer or has to end
+with an error, and both stand in the file. Where it is open whether an error counts, the program is left out.
+
 `chains_*.test` has tables that are made of one another below a `sort by`, with all that lets somebody see the order of their rows (`random_chains.py`).
 
 ## What is where
@@ -153,7 +156,8 @@ An expression has `op`, `type` and `optional`, and most have `parts`, which are 
 | `same`, `is_missing` | `parts` | `x same as y` and `x is missing`, which are never missing themselves |
 | `not`, `and`, `or` | `parts` | with three values, as in SQL |
 | `if`, `otherwise` | `parts` | the condition and both values, and a value with the one that takes its place |
-| `count`, `sum`, `mean`, `min`, `max` | `parts` | over the members of the group, or along rows of the table. A `count` without a part counts them all. A `sum` of nothing is 0 |
+| `count`, `sum`, `mean`, `min`, `max` | `parts` | over the members of the group, or along rows of the table. A `count` without a part counts them all, and one with `"distinct": true` each value once. A `sum` of nothing is 0 |
+| `any`, `every` | `parts` | whether the part is true for one of them, and whether it is false for none. False and true for nothing |
 | `quantile` | `q`, `parts` | also a `median`, with 0.5. Between two values in proportion. This one and the next two take floats |
 | `std`, `corr` | `parts` | the deviation of a sample, and the correlation of two parts. Both are missing for one row, and `corr` also if a part never changes |
 | `first`, `last` | `parts` | the value of the first or last member that has one, in the order of the source |

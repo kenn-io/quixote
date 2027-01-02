@@ -86,24 +86,17 @@ jobs:
           restore-keys: |
             ccache-linux-sanitizers-${{ strategy.job-index }}-
             ccache-linux-sanitizers-
+      - uses: jdx/mise-action@v5.6.2
+        with:
+          version: 2026.12.23
+          add_shims_to_path: false
+          cache: false
       - name: Prepare workspace-local tools
         run: |
-          mkdir -p prefix/ccache prefix/mold
-          curl -fL https://github.com/ccache/ccache/releases/download/v4.14.2/ccache-4.14.2-linux-x86_64-glibc.tar.xz -o prefix/ccache/archive
-          printf '%s  %s\n' bd1313f5316f594443dcb4113a4191c666ac6450e0cf016ff8cb8b080f46c160 prefix/ccache/archive | sha256sum --check
-          tar -xf prefix/ccache/archive -C prefix/ccache --strip-components=1
-          rm prefix/ccache/archive
-          curl -fL https://github.com/rui314/mold/releases/download/v3.0.0/mold-3.0.0-x86_64-linux.tar.gz -o prefix/mold/archive
-          printf '%s  %s\n' 6c90d4a474c7c0409dfb575be03a5345878ac14fdba18de8b40fa58c60121189 prefix/mold/archive | sha256sum --check
-          tar -xf prefix/mold/archive -C prefix/mold --strip-components=1
-          rm prefix/mold/archive
-          uv python install --no-bin 3.14.4
+          uv python install --no-bin
           uv sync --locked --no-install-project --only-group interop
-          uv venv prefix/tools --python 3.14.4
-          uv pip install --python prefix/tools cmake==4.4.5 ninja==1.13.2
-          for dir in prefix/ccache prefix/mold/bin prefix/tools/bin; do echo "$PWD/$dir" >> "$GITHUB_PATH"; done
           # The restored cache carries earlier runs' counts; report this run's.
-          prefix/ccache/ccache --zero-stats
+          ccache --zero-stats
       - name: Build and run each suite
         timeout-minutes: 45
         run: |
@@ -153,8 +146,8 @@ jobs:
         if: always()
         run: |
           du -sh build prefix/ccache-store || true
-          prefix/ccache/ccache --show-stats --verbose || true
-          writes=$( (prefix/ccache/ccache --print-stats 2>/dev/null || true) | tr -d '\r' | awk '$1 == "local_storage_write" { print $2 }')
+          ccache --show-stats --verbose || true
+          writes=$( (ccache --print-stats 2>/dev/null || true) | tr -d '\r' | awk '$1 == "local_storage_write" { print $2 }')
           if [ "${writes:-0}" -gt 0 ]; then
             echo "save=true" >> "$GITHUB_OUTPUT"
           else

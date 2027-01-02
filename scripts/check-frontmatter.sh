@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run from the repository root. Without a base, check the staged change.
+# Run with `mise run check-frontmatter [base]`. Without a base, check the staged change.
 set -euo pipefail
 
 base=$(git rev-parse --verify --end-of-options "${1-HEAD}^{commit}")
@@ -20,10 +20,10 @@ if ! git --literal-pathspecs diff --exit-code --name-only -- "${files[@]}"; then
   exit 1
 fi
 
-if ! go run go.kenn.io/kit/cmd/kennlint@v0.71.0 frontmatter \
+if ! kennlint frontmatter \
   -exclude docs/release-bundle.md -exclude tests/consumer/numeric.parquet.md \
   -exclude CONTRIBUTING.md \
   -- "${files[@]}"; then
-  echo "Check type, title, description and generated (set generated.at on new pages; do not advance it on edits), then stage and rerun scripts/check-frontmatter.sh." >&2
+  echo "Check type, title, description and generated (set generated.at on new pages; do not advance it on edits), then stage and rerun mise run check-frontmatter." >&2
   exit 1
 fi

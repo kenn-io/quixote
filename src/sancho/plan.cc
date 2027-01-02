@@ -230,19 +230,13 @@ class Planner {
   }
 
   // Whether each value of the type has the same value in the type of the input. Nothing is rounded.
-  static bool Fits(const quixote::Type& type, const Column& column, const std::string& shown) {
+  static bool Fits(const quixote::Type& type, const Column& column) {
     switch (column.type.kind) {
       case Kind::Bool: return type == quixote::Type::Boolean;
       case Kind::Int: return type.integer_bits() != 0;
       case Kind::Float: return type.is_floating() || (type.integer_bits() && type.integer_bits() <= 32);
       case Kind::Text: return type.is_text();
-      case Kind::Instant:
-        if (type.id() != TypeId::Timestamp) return false;
-        if (type.timezone().empty())
-          // Not a CAST: that has microseconds, and then a row can find another one that is only later.
-          Refuse(column.place, shown + " is a " + type.ToString() + ", which names no moment without its time zone",
-                 "if it is UTC, a view in SQL can say so: `\"" + column.name + "\" AT TIME ZONE 'UTC'`", ErrorCode::Type);
-        return true;
+      case Kind::Instant: return type.id() == TypeId::Timestamp && !type.timezone().empty();
       case Kind::Decimal: {
         const auto before = column.type.precision - column.type.scale;
         if (type.id() == TypeId::Decimal128) return type.scale() <= column.type.scale && type.precision() - type.scale() <= before;
@@ -255,6 +249,16 @@ class Planner {
       case Kind::Period: case Kind::Missing: break;
     }
     return false;
+  }
+
+  [[noreturn]] static void RefuseType(const quixote::Type& type, const Column& column, const std::string& shown, bool no_values) {
+    if (no_values)
+      Refuse(column.place, shown + " is a " + type.ToString() + " without any value in the data, which is no " + Name(column.type), "write `" + Name(column.type) + "?` if the values can be missing", ErrorCode::Type);
+    if (column.type.kind == Kind::Instant && type.id() == TypeId::Timestamp)
+      // Not a CAST: that has microseconds, and then a row can find another one that is only later.
+      Refuse(column.place, shown + " is a " + type.ToString() + ", which names no moment without its time zone",
+             "if it is UTC, a view in SQL can say so: `\"" + column.name + "\" AT TIME ZONE 'UTC'`", ErrorCode::Type);
+    Refuse(column.place, shown + " is a " + type.ToString() + " in the data, which is no " + Name(column.type), OtherType(type, column), ErrorCode::Type);
   }
 
   // Nanoseconds since midnight. The engine has no number for a time of day, but for a difference in microseconds.
@@ -291,10 +295,22 @@ class Planner {
       if (same->second.size() > 1)
         Refuse(column.place, "the table '" + input.name + "' has several columns '" + column.name + "'");
       const auto* const at = same->second.front();
-      if (at->unreadable) Refuse(column.place, at->unreadable->why, {}, ErrorCode::NotImplemented);
-      if (!Fits(at->type, column, shown))
-        Refuse(column.place, shown + " is a " + at->type.ToString() + " in the data, which is no " + Name(column.type), OtherType(at->type, column), ErrorCode::Type);
+      // The type of a column without any value says nothing. PyArrow has one for that, and pandas makes numbers of it.
+      using detail::NoValues;
+      auto known = at->untyped_null || (at->unreadable && at->unreadable->no_values) ? NoValues::OfType : NoValues::Unknown;
+      if (at->unreadable && known == NoValues::Unknown) Refuse(column.place, at->unreadable->why, {}, ErrorCode::NotImplemented);
+      const bool fits = known == NoValues::Unknown && Fits(at->type, column);
+      if (!fits && known == NoValues::Unknown) known = detail::QueryAccess::HasNoValues(found->query, at->physical);
+      if (!fits && known != NoValues::OfType && !(known == NoValues::InRows && column.type.optional)) RefuseType(at->type, column, shown, known == NoValues::InRows);
       if (!needs.columns[c]) continue;
+      if (!fits) {
+        if (!column.type.optional)  // Then there may be no row.
+          checks.push_back(detail::ExprAccess::Assert(Lit(false), Message(column.place, shown + " has no value in the data, and its type allows none to be missing",
+                                                                          needed[c] ? "" : "write `" + Name(column.type) + "?`")));
+        out.names[c] = Fresh();
+        columns.push_back(LitNull(TypeOf(column.type)).Alias(out.names[c]));
+        continue;
+      }
       auto value = Col(at->physical);  // The texts of these checks say their place themselves.
       if (at->nullable && !column.type.optional && !detail::QueryAccess::HasNoNulls(found->query, at->physical))
         checks.push_back(detail::ExprAccess::Assert(value.IsNotNull(), Message(column.place, "a value of " + shown + " is missing, and its type allows none",
@@ -358,6 +374,7 @@ class Planner {
     std::vector<Waits> waits = {};      // Of each step.
     bool only_found = false;            // Whether nobody needs the rows for which the next lookup by a key finds nothing.
     std::map<const Value*, std::string> aggregates = {};  // Of a group, or along rows of this table.
+    std::set<std::pair<const Value*, std::size_t>> can_fail = {};  // Arguments that are missing where they do not fit, as JoinOther() looks for these rows.
     std::set<const Value*> asked = {};  // Those of the passes.
     std::string number = {};            // Of a row in its series, if something asked for it.
     Names keys = {};                    // Of a group.
@@ -651,9 +668,12 @@ class Planner {
   }
 
   // An argument of an aggregate, which is missing where its condition is not true. So such a row does not count, and an error in it neither.
+  // A count of rows has `true` in its place.
   static Expr Argument(const Work& work, const Value& value, std::size_t i) {
-    auto of = Compile(work, *value.parts[i]);
-    return value.filtered ? Where(work, *value.parts.back(), std::move(of), TypeOf(value.parts[i]->type)) : of;
+    const bool rows = !Arguments(value);
+    auto of = rows ? Lit(true) : Compile(work, *value.parts[i]);
+    if (value.filtered) of = Where(work, *value.parts.back(), std::move(of), rows ? quixote::Type::Boolean : TypeOf(value.parts[i]->type));
+    return work.can_fail.contains({&value, i}) ? detail::ExprAccess::OrNull(std::move(of)) : of;
   }
 
   // `of` where the condition is true, or nothing. The first part of an `and` that is not true settles it, also if it is missing.
@@ -664,10 +684,13 @@ class Planner {
   }
 
   static Expr AggregateOf(const Work& work, const Value& value) {
-    if (!Arguments(value)) return value.filtered ? Where(work, *value.parts.back(), Lit(true), quixote::Type::Boolean).Count() : CountRows();
+    if (!Arguments(value) && !value.filtered) return CountRows();
     const auto of = Argument(work, value, 0);
     switch (value.op) {
       case Op::Count: return of.Count();
+      case Op::CountDistinct: return of.CountDistinct();
+      // How many rows settle it. Compile() makes true or false of the number.
+      case Op::Any: case Op::Every: return IfElse(value.op == Op::Any ? of : of.Not(), Lit(true), LitNull(quixote::Type::Boolean)).Count();
       case Op::Sum: return of.Sum();
       case Op::Mean: return (value.type.kind == Kind::Duration ? of.Cast(quixote::Type::Duration(TimeUnit::Nano)) : of).Avg();
       case Op::Min: return of.Min();
@@ -775,7 +798,7 @@ class Planner {
   // The name of the column that has `value`, if there is one.
   static std::optional<std::string> Plain(const Work& work, const Value& value) {
     if (LooksAlong(value) && (value.window.full || value.op == Op::Sum)) return {};
-    if (OfOther(value) && (value.op == Op::Sum || value.op == Op::Count)) return {};
+    if (OfOther(value) && OfNothing(value.op)) return {};
     if (value.op == Op::Mean && value.type.kind == Kind::Duration) return {};  // It is no number of nanoseconds yet.
     switch (value.op) {
       case Op::Source: return There(work, work.source, value.index);
@@ -786,7 +809,7 @@ class Planner {
         // The engine has no sum of nothing, and here that is 0.
         if (value.parts[0]->type.optional || value.filtered || work.table.kind == TableCore::Kind::OneGroup) return {};
         [[fallthrough]];
-      case Op::Count: case Op::Mean: case Op::Min: case Op::Max: case Op::Quantile: case Op::Std: case Op::Corr:
+      case Op::Count: case Op::CountDistinct: case Op::Mean: case Op::Min: case Op::Max: case Op::Quantile: case Op::Std: case Op::Corr:
       case Op::First: case Op::Last: case Op::TimeMean: case Op::ArgMin: case Op::ArgMax:
       case Op::Prior: case Op::Next:
         if (const auto name = work.aggregates.find(&value); name != work.aggregates.end()) return name->second;
@@ -914,6 +937,7 @@ class Planner {
   static Expr LatestKnown(const TableCore& table, const Expr& by) {
     const auto& type = table.columns[*table.time].type;
     const auto end = Earlier(by, table.delay);
+    if (table.period) return LastEndedPeriod(end, *table.period, type.kind == Kind::Instant);
     return type.kind == Kind::Date ? LastEndedDay(end, type.zone) : end;
   }
 
@@ -1001,7 +1025,7 @@ class Planner {
   std::optional<Around> AroundOne(const Work& work, const Lookup& lookup) const {
     Around out;
     int64_t start = 0;
-    if (const auto& other = core_[lookup.table]; other.columns[*other.time].type.kind == Kind::Date) return {};
+    if (const auto& other = core_[lookup.table]; other.columns[*other.time].type.kind == Kind::Date || (other.period && lookup.known)) return {};
     const auto same = [&](const Value* a) {
       if (!out.moment) out.moment = a;
       const auto& b = *out.moment;
@@ -1062,7 +1086,8 @@ class Planner {
     auto rows = done_[lookup.table]->query.Select(OrOne(std::move(other.columns), Fresh()));
     std::vector<Expr> inner;
     for (const auto* condition : other.inner) inner.push_back(Compile(work, *condition));
-    if (!inner.empty()) rows = rows.Filter(sql::FoldBalanced(std::move(inner), &Expr::And));
+    const auto all_rows = rows;
+    if (!inner.empty()) rows = rows.Filter(sql::FoldBalanced(inner, &Expr::And));
     // They come by their time alone, and those of one time in the order of the table.
     auto order = OrderOfRows(table, other.found, other.place);
     if (const auto* time = table.time ? &other.found[*table.time] : nullptr; time && !time->empty()) order.insert(order.begin(), {*time});
@@ -1085,9 +1110,35 @@ class Planner {
     const bool alone = other.both.empty() && std::ranges::all_of(other.values, [&](const Value* value) { return std::ranges::none_of(value->parts, [&](const auto& part) { return Reads(*part, step).second; }); });
     const auto around = cut && alone && !other.needs_join ? AroundOne(work, lookup) : std::nullopt;
     const auto between = cut && alone && !other.needs_join && !around ? Between(lookup, other) : std::nullopt;
-    const auto join = [&](const Query& with, const Names& left, const Names& right) {
-      const auto out = work.query.Join(with, left, right, JoinType::Left);
+    // An argument is computed for all rows, before anybody knows which ones the rows of this table ask for. So an int that does not fit is missing at first,
+    // and the rows with one are looked at below. There are seldom any. What else can fail in such an argument waits with it. Behind a join there are only
+    // rows that somebody asks for.
+    std::vector<Expr> fails, errors;
+    if (around || between || (!cut && alone)) {
+      const auto input = detail::BindInput(rows.schema());
+      for (const auto* value : other.values)
+        for (std::size_t i = 0; i < std::max<std::size_t>(Arguments(*value), value->filtered); ++i) {
+          const auto of = Argument(work, *value, i);
+          detail::ChargePlanWork(input.schema.fields.size());
+          if (!detail::MayOverflow(*detail::BindSelect(input, {of.Alias("")}).values[0])) continue;
+          work.can_fail.insert({value, i});
+          fails.push_back(detail::ExprAccess::Fails(of));
+          errors.push_back(of.IsNull().And(of.IsNotNull()));  // That is false, or it fails.
+        }
+    }
+    const auto join = [&](const Query& with, const Names& left, const Names& right, JoinType type = JoinType::Left, std::optional<Expr> condition = {}) {
+      const auto out = work.query.Join(with, left, right, type, std::move(condition));
       work.query = work.needs.order || work.needs.ordered ? detail::QueryAccess::KeepOrder(out) : out;
+    };
+    // Whether the time of such a row lies in the cut.
+    const auto in_cut = [&](bool from_start) {
+      std::vector<Expr> out;
+      if (!cut) return out;
+      const auto time = Col(There(work, other.found, *table.time));
+      if (lookup.upper) out.push_back(lookup.through ? time.LessEqual(Col(other.upper)) : time.Less(Col(other.upper)));
+      if (lookup.known) out.push_back(time.LessEqual(LatestKnown(table, Col(other.known))));
+      if (lookup.lower && from_start) out.push_back(lookup.from ? time.GreaterEqual(Col(other.lower)) : time.Greater(Col(other.lower)));
+      return out;
     };
     if (around || between) {
       // The engine keeps rows of one time as they come, which matters for the first and the last one. The columns of the join are the same in all.
@@ -1121,19 +1172,13 @@ class Planner {
         other.right.push_back(OnlyKey(rows));
       }
       if (work.row.empty()) work.query = work.query.Window({}, {}, {RowNumber().Alias(work.row = Fresh())});
-      std::vector<Expr> conditions;
-      if (cut) {
+      auto conditions = in_cut(!lookup.valid);
+      if (lookup.valid) {
         const auto time = Col(There(work, other.found, *table.time));
-        if (lookup.upper) conditions.push_back(lookup.through ? time.LessEqual(Col(other.upper)) : time.Less(Col(other.upper)));
-        if (lookup.known) conditions.push_back(time.LessEqual(LatestKnown(table, Col(other.known))));
-        const auto begins = [&] { return lookup.from ? time.GreaterEqual(Col(other.lower)) : time.Greater(Col(other.lower)); };
-        if (lookup.lower && !lookup.valid) conditions.push_back(begins());
-        if (lookup.valid) {
-          const auto [valid, first] = ValidAt(work, lookup, other, rows, number_of_row);
-          // None is earlier than `first`. The condition behind that says which of them count, and the join cannot look up an `or`.
-          conditions.push_back(time.GreaterEqual(Col(first)));
-          conditions.push_back(begins().Or(Col(number_of_row).Equal(Col(valid))));
-        }
+        const auto [valid, first] = ValidAt(work, lookup, other, rows, number_of_row);
+        // None is earlier than `first`. The condition behind that says which of them count, and the join cannot look up an `or`.
+        conditions.push_back(time.GreaterEqual(Col(first)));
+        conditions.push_back((lookup.from ? time.GreaterEqual(Col(other.lower)) : time.Greater(Col(other.lower))).Or(Col(number_of_row).Equal(Col(valid))));
       }
       for (const auto* condition : other.both) conditions.push_back(Compile(work, *condition));
       // The join looks up a range among its conditions, and compares only those rows of the other table. It would not see one in a filter above it.
@@ -1145,6 +1190,20 @@ class Planner {
         join(both.GroupBy({Col(work.row).Alias(number)}, std::move(values)), {work.row}, {number});
       }
       if (std::ranges::any_of(other.values, [](const Value* value) { return value->op == Op::TimeMean; })) JoinOverTime(work, lookup, other, both, order);
+    }
+    if (!fails.empty()) {
+      // A row of this table that asks for one of these ends the query with the error. All others stay. Before a `valid from` one row counts, and an error in
+      // any of them.
+      auto failed = all_rows.Filter(sql::FoldBalanced(std::move(fails), &Expr::Or));
+      if (!inner.empty()) failed = failed.Filter(sql::FoldBalanced(std::move(inner), &Expr::And));
+      auto conditions = in_cut(!lookup.valid);
+      if (lookup.valid) {
+        // Without a start, or with one after the end, there is no range for which an earlier row could count.
+        conditions.push_back(Col(other.lower).IsNotNull());
+        if (lookup.upper) conditions.push_back(Col(other.lower).LessEqual(Col(other.upper)));
+      }
+      conditions.push_back(sql::FoldBalanced(std::move(errors), &Expr::Or));
+      join(failed, other.left, other.right, JoinType::LeftAnti, sql::FoldBalanced(std::move(conditions), &Expr::And));
     }
     work.steps[step].clear();
   }
@@ -1381,11 +1440,13 @@ class Planner {
         for (std::size_t i = 0; i < value.parts.size(); ++i) parts.push_back(part(i));
         return FindFunction(value.text)->plan(value, std::move(parts));
       }
-      case Op::Count: case Op::Sum: case Op::Mean: case Op::Min: case Op::Max: case Op::Quantile: case Op::Std: case Op::Corr:
+      case Op::Count: case Op::CountDistinct: case Op::Any: case Op::Every: case Op::Sum: case Op::Mean: case Op::Min: case Op::Max: case Op::Quantile: case Op::Std: case Op::Corr:
       case Op::First: case Op::Last: case Op::TimeMean: case Op::ArgMin: case Op::ArgMax: {
         auto out = Col(AggregateThere(work, value));
         if ((OfOther(value) && value.op == Op::Sum && value.type.kind == Kind::Int) || (value.op == Op::Mean && value.type.kind == Kind::Duration)) out = out.Cast(quixote::Type::Int64);
-        if (value.op == Op::Sum || value.op == Op::Count) out = Coalesce({out, Constant({.op = Op::Literal, .type = value.type, .text = "0"})});
+        const bool any = value.op == Op::Any, settled = any || value.op == Op::Every;
+        if (OfNothing(value.op)) out = Coalesce({out, Constant({.op = Op::Literal, .type = settled ? Type{Kind::Int} : value.type, .text = "0"})});
+        if (settled) out = any ? out.Greater(Lit(int64_t{0})) : out.Equal(Lit(int64_t{0}));
         return value.window.full ? IfElse(Col(work.number).GreaterEqual(Lit(value.window.length)), out, LitNull(TypeOf(value.type))) : out;
       }
       case Op::Missing: return LitNull(TypeOf(value.type));

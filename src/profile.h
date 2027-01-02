@@ -12,7 +12,8 @@ template<class F> void VisitProfileMetrics(const OperatorProfile& p, F emit) {
 #define FIELD(x) emit(#x, p.x)
   FIELD(rows_in); FIELD(rows_out); FIELD(batches_in); FIELD(batches_out);
   FIELD(wall_ns); FIELD(cpu_ns); FIELD(io_reads); FIELD(io_bytes); FIELD(io_ns);
-  FIELD(row_groups_total); FIELD(row_groups_pruned); FIELD(pages_total); FIELD(pages_pruned);
+  FIELD(row_groups_total); FIELD(row_groups_pruned); FIELD(bloom_filter_row_groups_pruned); FIELD(bloom_filters_omitted);
+  FIELD(pages_total); FIELD(pages_pruned);
   FIELD(runtime_filter_rows_in); FIELD(runtime_filter_rows_pruned);
   FIELD(build_rows); FIELD(probe_rows); FIELD(build_ns); FIELD(probe_ns); FIELD(spill_bytes_written); FIELD(spill_bytes_read);
   FIELD(spill_ns); FIELD(peak_working_bytes); FIELD(start_ns); FIELD(end_ns);

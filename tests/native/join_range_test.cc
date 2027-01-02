@@ -236,6 +236,24 @@ void NoOrderForLittle() {
   CHECK(RangeLimits().orders == before);
 }
 
+// An index block larger than the target's address limit skips the order and falls back to testing rows one by one.
+void NoOrderAboveAddressLimit() {
+  Session session(MakeTestRuntime({.cpu_threads = 1, .memory_limit = 2 * kMuch}), kMuch);
+  MakeTables(session);
+  const auto sql = Statement("p", "FULL JOIN", "b", shapes[0].condition);
+  const auto expected = OneByOne([&] { return PairsOf(session.Sql(sql).Stream()); });
+  const auto before_default = RangeLimits().orders.load();
+  CHECK(PairsOf(session.Sql(sql).Stream()) == expected);
+  CHECK(RangeLimits().orders > before_default);
+  RangeLimits().max_index_bytes = 1024;
+  struct Reset {
+    ~Reset() { RangeLimits().max_index_bytes = std::numeric_limits<std::size_t>::max(); }
+  } reset;
+  const auto before_limited = RangeLimits().orders.load();
+  CHECK(PairsOf(session.Sql(sql).Stream()) == expected);
+  CHECK(RangeLimits().orders == before_limited);
+}
+
 struct Filter {
   std::vector<std::string> keys;
   Expr expr;
@@ -652,6 +670,7 @@ int main() {
   RUN(TheSameErrorsAsOneByOne(4));
   RUN(TheSameErrorsAsOneByOne(1, true));
   RUN(NoOrderForLittle());
+  RUN(NoOrderAboveAddressLimit());
   RUN(TheMemoryCanGoAtAnyMoment(1));
   RUN(TheMemoryCanGoAtAnyMoment(4));
   RUN(TheMemoryCanGoAtAnyMoment(1, true));

@@ -790,7 +790,7 @@ struct KeyColumn {
 
   Column Read(const std::shared_ptr<const ForeignBatches>& batches, size_t batch, uint64_t begin, uint64_t rows,
               const std::shared_ptr<QueryBudget>& budget, bool allow_pin,
-              std::shared_ptr<const Dictionary>& out_dict) const {
+              std::shared_ptr<const Dictionary>& out_dict, bool validated) const {
     const uint32_t id = of_batch[batch];
     auto entries = AcquireDict(batches, batch, budget, allow_pin, false, out_dict);
     const bool ascends = out_dict ? out_dict->Ascends()
@@ -798,7 +798,7 @@ struct KeyColumn {
     const auto& array = batches->arrays[batch];
     const std::shared_ptr<void> owner = std::const_pointer_cast<ForeignBatches>(batches);
     return ReadKey(schema(), *Array(array), field, array.offset + static_cast<int64_t>(begin), static_cast<int64_t>(rows),
-                   {owner, budget, true}, std::move(entries), ascends);
+                   {owner, budget, true}, std::move(entries), ascends, validated);
   }
 
   std::shared_ptr<const NestedColumns> SharedDictionary(const std::shared_ptr<const ForeignBatches>& batches,
@@ -892,8 +892,9 @@ void CheckBatches(const ForeignBatches& batches, const Schema& table, std::span<
   }
 }
 
-// Checks and converts some rows of a batch. The result keeps the memory of the producer.
-Batch ReadRows(const std::shared_ptr<const ForeignBatches>& batches, const Selected& columns, size_t index, uint64_t begin, uint64_t rows) {
+// Checks and converts some rows of a batch. The result keeps the memory of the producer. What it converts can take `most_bytes`.
+Batch ReadRows(const std::shared_ptr<const ForeignBatches>& batches, const Selected& columns, size_t index, uint64_t begin, uint64_t rows,
+               uint64_t most_bytes = UINT64_MAX) {
   struct Part {
     std::shared_ptr<const ForeignBatches> batches;
     std::vector<ArrowArray*> children;
@@ -916,15 +917,16 @@ Batch ReadRows(const std::shared_ptr<const ForeignBatches>& batches, const Selec
   part.value.private_data = state.release();
   // Lists and records have all of their items and fields. Each part would check those of the others again.
   const bool cut = begin || static_cast<int64_t>(rows) != whole.length;
-  return ReadArray(&columns.schema, &part.value, nullptr, true, cut);
+  return ReadArray(&columns.schema, &part.value, nullptr, true, cut, most_bytes);
 }
 
 class State final : public ScanState {
  public:
   State(std::shared_ptr<const TableInMemory> table, std::shared_ptr<QueryBudget> budget, const ScanProjection& projection, size_t contexts)
       : table_(std::move(table)), budget_(std::move(budget)), resource_(budget_), filtering_(projection.filtering),
-        end_row_(projection.end_row),
+        end_row_(projection.end_row), joins_(projection.hands_on), kept_tables_(projection.kept_tables), made_row_bytes_(projection.made_row_bytes),
         wanted_filters_(projection.filters), wanted_outputs_(projection.outputs), coded_text_(projection.coded_text),
+        gathered_text_(projection.gathered_text),
         coded_filters_(projection.coded_filters), byte_lengths_(projection.byte_lengths),
         char_lengths_(projection.char_lengths), validity_only_(projection.validity_only),
         validity_filters_(projection.validity_filters),
@@ -956,12 +958,13 @@ class State final : public ScanState {
         const auto claim = next_.fetch_add(1, std::memory_order_relaxed);
         if (claim + 1 >= claims_.size()) return {ScanStatus::Finished, {}, 0, 0};
         c.part = claims_[claim];
+        c.apart = false;
         c.last = claims_[claim + 1];
       }
       c.current = parts_[c.part++];
       c.has_current = true;
       ProfileScope read(work.scan_profile, "ArrowScan.Read");
-      Read(*first_columns_, c.current, c.first, c.first_dicts, true);
+      if (!joins_ || !ReadJoined(c)) Read(*first_columns_, c.current, c.first, c.first_dicts, true);
       c.rows = read.rows = c.current.rows;
     }
     const bool filter_in_scan =
@@ -969,13 +972,16 @@ class State final : public ScanState {
         (!entry_filters_.empty() || (has_decode_selected_ && !work.filter_plan->predicates.empty()));
     if (filter_in_scan) {
       if (c.begin < c.pending_end) {
-        return DrainPendingSlice(c, max_rows, byte_budget, *work.selection);
+        return DrainPendingSlice(c, work, max_rows, byte_budget);
       }
       uint64_t sel_rows = std::min(max_rows, c.rows - c.begin);
       const uint64_t max_sel_rows = std::max<uint64_t>(16, share / sizeof(uint32_t));
       sel_rows = std::min(sel_rows, max_sel_rows);
+      uint64_t bytes = 0;
       if (has_decode_filter_) {
-        sel_rows = FitDecodedRange(c.begin, sel_rows, MakeFilterDecodeSizer(c.first), byte_budget);
+        const auto wanted = sel_rows;
+        sel_rows = FitDecodedRange(c.begin, sel_rows, MakeFilterDecodeSizer(c.first), byte_budget, bytes);
+        NoteDecoded(work, bytes, sel_rows, wanted);
       }
       DecodeFilterSlice(c.first, c.begin, sel_rows, c.slice);
       work.tested_rows += sel_rows;
@@ -1005,7 +1011,7 @@ class State final : public ScanState {
         const auto uncompact_sizer = MakeOutputSizer(c, false);
         if (PreferUncompacted(c.begin, c.begin + cut_rows, compact_bytes, uncompact_sizer)) {
           use_compact = false;
-          cut_rows = FitDecodedRange(c.begin, sel_rows, uncompact_sizer, byte_budget);
+          cut_rows = FitDecodedRange(c.begin, sel_rows, uncompact_sizer, byte_budget, compact_bytes);
           take = static_cast<size_t>(std::lower_bound(selected.begin(), selected.end(), static_cast<uint32_t>(cut_rows)) -
                                      selected.begin());
           if (take == 0) cut_rows = selected[0];
@@ -1013,6 +1019,7 @@ class State final : public ScanState {
       }
       DictFilterHooks().decode_slices.fetch_add(1, std::memory_order_relaxed);
       c.compact = use_compact;
+      NoteDecoded(work, compact_bytes, cut_rows, sel_rows);
       if (take == selected.size() && cut_rows == sel_rows) {
         c.row = c.begin;
         c.count = sel_rows;
@@ -1042,15 +1049,20 @@ class State final : public ScanState {
       c.count = std::min(c.count, end_row_ - pos);
     }
     c.compact = false;
+    uint64_t bytes = 0;
     if (has_decode_selected_) {
       if (ReadsLater() && c.later.empty()) Read(*later_columns_, c.current, c.later, c.later_dicts, true);
       const auto sizer = MakeOutputSizer(c, filtering_);
-      c.count = FitDecodedRange(c.begin, c.count, sizer, byte_budget);
+      const auto wanted = c.count;
+      c.count = FitDecodedRange(c.begin, c.count, sizer, byte_budget, bytes);
+      NoteDecoded(work, bytes, c.count, wanted);
       c.compact = filtering_;
       DictFilterHooks().decode_slices.fetch_add(1, std::memory_order_relaxed);
     }
     if (filtering_ && has_decode_filter_) {
-      c.count = FitDecodedRange(c.begin, c.count, MakeFilterDecodeSizer(c.first), byte_budget);
+      const auto wanted = c.count;
+      c.count = FitDecodedRange(c.begin, c.count, MakeFilterDecodeSizer(c.first), byte_budget, bytes);
+      NoteDecoded(work, bytes, c.count, wanted);
     }
     c.row = c.begin;
     c.begin += c.count;
@@ -1209,6 +1221,7 @@ class State final : public ScanState {
     explicit Context(std::pmr::memory_resource* r) : pending_sel(r) {}
     const QueryState* query = nullptr;
     size_t part = 0, last = 0;  // The parts left of its claim.
+    bool apart = false;         // They are not joined.
     Part current{};
     bool has_current = false;
     uint64_t begin = 0, rows = 0;  // The next row of the part, and how many it has.
@@ -1366,20 +1379,25 @@ class State final : public ScanState {
     return selected.size();
   }
 
-  // Exact per-row decoded length bound for a contiguous range [base, base + count).
-  static uint64_t FitDecodedRange(uint64_t base, uint64_t count, const OutputSizer& sizer, uint64_t byte_budget) {
-    if (count <= 1) return count;
-    uint64_t bytes = 0;
+  // Exact per-row decoded length bound for a contiguous range [base, base + count). `used_bytes` is what these rows take.
+  static uint64_t FitDecodedRange(uint64_t base, uint64_t count, const OutputSizer& sizer, uint64_t byte_budget, uint64_t& used_bytes) {
+    used_bytes = 0;
     for (uint64_t k = 0; k < count; ++k) {
       const uint64_t row_bytes = sizer.RowBytes(static_cast<size_t>(base + k));
-      if (k && bytes + row_bytes > byte_budget) return k;
-      bytes += row_bytes;
+      if (k && used_bytes + row_bytes > byte_budget) return k;
+      used_bytes += row_bytes;
     }
     return count;
   }
 
-  ScanResult DrainPendingSlice(Context& c, uint64_t max_rows, uint64_t byte_budget,
-                               std::pmr::vector<uint32_t>& selection) {
+  // Tells the stage what it takes to write these texts out, of `count` of `wanted` rows. It finds from that how many fit next time.
+  static void NoteDecoded(ScanWork& work, uint64_t bytes, uint64_t count, uint64_t wanted) {
+    if (count) work.text_bytes += static_cast<double>(bytes) / static_cast<double>(count);
+    work.cut |= count < wanted;
+  }
+
+  ScanResult DrainPendingSlice(Context& c, ScanWork& work, uint64_t max_rows, uint64_t byte_budget) {
+    auto& selection = *work.selection;
     const uint64_t span_rows = std::min(max_rows, c.pending_end - c.begin);
     uint64_t slice_end = c.begin + span_rows;
     selection.clear();
@@ -1406,7 +1424,7 @@ class State final : public ScanState {
       const auto uncompact_sizer = MakeOutputSizer(c, false);
       if (PreferUncompacted(c.begin, slice_end, bytes, uncompact_sizer)) {
         use_compact = false;
-        const uint64_t uncompact_rows = FitDecodedRange(c.begin, span_rows, uncompact_sizer, byte_budget);
+        const uint64_t uncompact_rows = FitDecodedRange(c.begin, span_rows, uncompact_sizer, byte_budget, bytes);
         slice_end = c.begin + uncompact_rows;
         selection.clear();
         c.pending_pos = start_pos;
@@ -1423,6 +1441,7 @@ class State final : public ScanState {
     c.compact = use_compact;
     c.row = c.begin;
     c.count = slice_end - c.begin;
+    NoteDecoded(work, bytes, c.count, span_rows);
     c.begin = slice_end;
     return {ScanStatus::Ready, {}, c.count, c.current.ordinal + c.row,
             std::span<const uint32_t>(selection.data(), selection.size())};
@@ -1440,7 +1459,7 @@ class State final : public ScanState {
     };
     std::vector<bool> needs_text(wanted_filters_.size());
     for (const auto& expr : predicates_) {
-      if (!only_column(*expr)) VisitColumnRefs(*expr, [&](size_t c) { if (c < needs_text.size()) needs_text[c] = true; });
+      if (!only_column(*expr) && !WorksOnDictionary(*expr)) VisitColumnRefs(*expr, [&](size_t c) { if (c < needs_text.size()) needs_text[c] = true; });
     }
     for (size_t i = 0; i < predicates_.size(); ++i) {
       const auto col = only_column(*predicates_[i]);
@@ -1542,7 +1561,7 @@ class State final : public ScanState {
       }
     }
 
-    // Lazy fallback: for WorksOnDictionary (= / <>), SelectRows evaluates directly on coded columns zero-copy.
+    // Lazy fallback: for WorksOnDictionary, SelectRows evaluates directly on coded columns zero-copy.
     if (entry.works_on_dict) {
       return SelectRows(scratch, entry.plan, {&col, 1}, 0, count, selection, nullptr,
                         all ? std::nullopt : std::optional(SelectedPrefix{0, active}))
@@ -1725,6 +1744,12 @@ class State final : public ScanState {
       }
     }
     claims_.push_back(parts_.size());
+    // Joined parts are read as a whole, also the columns that otherwise wait for a row to pass. With texts that can take longer than it
+    // saves.
+    bool waits = false;
+    for (size_t i = 0; i < outputs_.size(); ++i) waits = waits || (!outputs_[i].early && table_->schema.fields[wanted_outputs_[i]].type.has_byte_offsets());
+    if (parts_.size() < kManyBatches || waits || !first_columns_->keys.empty() || !later_columns_->keys.empty() ||
+        std::ranges::any_of(columns_, [&](size_t column) { return table_->schema.fields[column].type.is_nested(); })) joins_ = false;
     if (rows != table_->rows) throw EngineError(ErrorCode::Invalid, "an Arrow table has another number of rows than it said");
     for (auto& [col, key] : keys_) key->InitParts(parts_);
     ready_.store(true, std::memory_order_release);
@@ -1819,6 +1844,9 @@ class State final : public ScanState {
         }
       } else {
         output = wanted(column, coded_text_, true);
+        // Numbers are the shorter way for these, whatever the size of the dictionary, because the consumer writes out the texts of the rows
+        // that it keeps. But one that reads numbers itself, or hands them on to such a step, wants none of a dictionary that is too large.
+        if (!output.key && !contains(coded_text_, column)) output = wanted(column, gathered_text_, false);
         // Keep dictionary text/binary outputs coded in first/later and decode in byte-bounded slices charged to budget_
         // so 32-bit offsets cannot overflow and tight memory limits are enforced.
         if (!output.key && table_->schema.fields[column].type.has_byte_offsets()) {
@@ -1883,10 +1911,56 @@ class State final : public ScanState {
         columns[spec.slot] = spec.key->of_batch[part.batch] == KeyColumn::kTexts
                                  ? Columns(read(spec.key->texts)).front()
                                  : spec.key->Read(batches_, part.batch, part.begin, part.rows, budget_, allow_pin,
-                                                  out_dicts[spec.slot]);
+                                                  out_dicts[spec.slot], table_->validated);
       }
     }
     out = std::move(columns);
+  }
+  // Reads the part that the context has taken together with the next ones of its claim, and copies them into one, if they are small. See
+  // SmallBytes(). Otherwise it has read nothing and returns false.
+  bool ReadJoined(Context& c) {
+    const auto& budget = *budget_->state();
+    if (c.part == c.last || c.apart || (!kept_tables_ && budget.Used() > budget.limit / 4)) return false;
+    const auto most = JoinedBytes(budget);
+    const std::array<const ColumnSet*, 2> sets{&*first_columns_, &*later_columns_};  // The columns that are read at once, and the others.
+    std::array<std::vector<Column>, 2> columns;
+    uint64_t rows = 0, bytes = 0;
+    size_t count = 0;
+    try {
+      std::array<std::vector<Batch>, 2> read;
+      for (; c.part - 1 + count != c.last; ++count) {
+        const auto& next = parts_[c.part - 1 + count];
+        uint64_t more = 0;
+        for (size_t s = 0; s < sets.size(); ++s) {
+          if (!sets[s]->size) continue;
+          const auto& batch = read[s].emplace_back(ReadRows(batches_, sets[s]->others, next.batch, next.begin, next.rows));
+          for (size_t i = 0; i < Columns(batch).size(); ++i) more += ColumnRangeBytes(batch.schema().fields[i].type, Columns(batch)[i], 0, next.rows);
+        }
+        if (count && bytes + more + (rows + next.rows) * made_row_bytes_ > most) break;
+        rows += next.rows;
+        bytes += more;
+      }
+      // As if all rows were as long as these.
+      c.apart = count == 1 || bytes > SmallBytes(kept_tables_ && !filtering_) * count || (kept_tables_ && !CopiesFit(budget, kept_tables_, table_->rows, static_cast<double>(bytes) / static_cast<double>(rows)));
+      for (size_t s = 0; s < sets.size() && !c.apart; ++s) {
+        if (!sets[s]->size) continue;
+        const auto joined = JoinBatches(budget_, std::span(read[s]).first(count));
+        columns[s].assign(Columns(joined).begin(), Columns(joined).end());
+      }
+    } catch (const EngineError& error) {
+      // The query can do without the copies if there is no memory for them. And a value that is damaged only counts if a row of its part
+      // passes the filter. The parts tell that, one by one.
+      if (error.code() == ErrorCode::Cancelled) throw;
+      c.apart = true;
+    }
+    if (c.apart) return false;
+    c.first = std::move(columns[0]);
+    c.later = std::move(columns[1]);
+    c.first_dicts.assign(c.first.size(), nullptr);
+    c.later_dicts.assign(c.later.size(), nullptr);
+    c.part += count - 1;
+    c.current.rows = rows;
+    return true;
   }
   static Column At(std::span<const Column> columns, size_t column, uint64_t row) {
     auto out = columns[column];
@@ -1926,7 +2000,10 @@ class State final : public ScanState {
   BudgetResource resource_;
   const bool filtering_;
   const uint64_t end_row_;
-  std::vector<size_t> wanted_filters_, wanted_outputs_, coded_text_, coded_filters_, byte_lengths_, char_lengths_,
+  bool joins_;  // Whether the contexts copy small batches into larger ones.
+  const uint32_t kept_tables_;     // See ScanProjection.
+  const uint64_t made_row_bytes_;
+  std::vector<size_t> wanted_filters_, wanted_outputs_, coded_text_, gathered_text_, coded_filters_, byte_lengths_, char_lengths_,
       validity_only_, validity_filters_;  // See ScanProjection.
   std::vector<std::shared_ptr<const BoundExpr>> predicates_;
   std::vector<EntryFilter> entry_filters_;
@@ -1954,6 +2031,20 @@ class State final : public ScanState {
   std::vector<std::unique_ptr<Context>> contexts_;
 };
 
+// Lists the texts that the consumer only hands on, and that this step does not read itself, in `gathered_text`.
+void ProjectGatheredText(const BoundPlan& plan, ScanProjection& projection) {
+  if (projection.gathers_text.empty() || plan.aggregate || !plan.order.empty() || plan.ExtendsRows() || plan.single_row ||
+      plan.distinct != BoundPlan::Distinct::None) return;
+  std::vector<bool> reads(projection.outputs.size()), gathers(projection.outputs.size());
+  for (size_t out = 0; out < plan.values.size(); ++out) {
+    const auto& value = *plan.values[out];
+    if (projection.gathers_text[out] && value.op == Op::Column) gathers[value.column] = true;
+    else VisitColumnRefs(value, [&](size_t slot) { reads[slot] = true; });
+  }
+  for (size_t slot = 0; slot < gathers.size(); ++slot)
+    if (gathers[slot] && !reads[slot]) projection.gathered_text.push_back(projection.outputs[slot]);
+}
+
 class Plan final : public ScanPlan {
  public:
   explicit Plan(std::shared_ptr<const TableInMemory> table) : table_(std::move(table)) {}
@@ -1961,11 +2052,22 @@ class Plan final : public ScanPlan {
   const char* ProfileName() const override { return "ArrowScan"; }
   std::optional<uint64_t> EstimatedRows() const override { return table_->rows; }
   bool IsInMemory() const override { return true; }
+  bool ComesAsNumbers(size_t column) const override { return column < table_->dictionary_columns.size() && table_->dictionary_columns[column] == 2; }
+  NoValues HasNoValues(size_t column) const override {
+    const auto batches = table_->open(std::span(&column, 1));
+    CheckBatches(*batches, table_->schema, std::span(&column, 1));
+    const auto only_nulls = [&](const auto& batch) {
+      const auto& values = *batch.children[batches->places[0]];
+      return values.null_count == values.length;  // PyArrow and Polars always count them.
+    };
+    return std::ranges::all_of(batches->arrays, only_nulls) ? NoValues::InRows : NoValues::Unknown;
+  }
   void ProjectByteLengths(BoundPlan& plan, ScanProjection& projection) const override {
     detail::ProjectByteLengths(plan, projection, true, table_->dictionary_columns);
   }
   void ProjectCodedText(const BoundPlan& plan, ScanProjection& projection) const override {
     detail::ProjectCodedText(plan, projection, true);
+    ProjectGatheredText(plan, projection);
     auto only_column = [&](const BoundExpr& expr) -> std::optional<size_t> {
       std::optional<size_t> only;
       bool one = true;
@@ -1975,16 +2077,13 @@ class Plan final : public ScanPlan {
       return only;
     };
     std::vector<bool> needs_text(projection.filters.size());
-    std::vector<bool> has_single_text(projection.filters.size());
+    std::vector<bool> takes_numbers(projection.filters.size());
     for (const auto& predicate : plan.predicates) {
-      if (const auto col = only_column(*predicate)) {
-        has_single_text[*col] = true;
-      } else {
-        VisitColumnRefs(*predicate, [&](size_t slot) { if (slot < needs_text.size()) needs_text[slot] = true; });
-      }
+      auto& slots = only_column(*predicate) || WorksOnDictionary(*predicate) ? takes_numbers : needs_text;
+      VisitColumnRefs(*predicate, [&](size_t slot) { if (slot < slots.size()) slots[slot] = true; });
     }
     for (size_t slot = 0; slot < needs_text.size(); ++slot) {
-      if (needs_text[slot] || !has_single_text[slot]) continue;
+      if (needs_text[slot] || !takes_numbers[slot]) continue;
       const auto column = projection.filters[slot];
       if (std::ranges::find(projection.coded_filters, column) == projection.coded_filters.end())
         projection.coded_filters.push_back(column);
@@ -2016,7 +2115,8 @@ class Plan final : public ScanPlan {
       }
       FindPieces(batches->arrays.size(), places_of_pieces, length, [&](size_t i) { return static_cast<uint64_t>(batches->arrays[i].length); },
                  [&](size_t piece, size_t i, uint64_t row, uint64_t count) {
-        const auto batch = ReadRows(batches, selected, i, row, count);
+        // Texts of a dictionary are written out here. If they are long, that takes longer than a look is worth.
+        const auto batch = ReadRows(batches, selected, i, row, count, std::max<uint64_t>(1 << 20, count * 4096));
         std::vector<Column> all(table_->schema.fields.size());
         for (size_t c = 0; c < columns.size(); ++c) all[columns[c]] = Columns(batch)[c];
         out.push_back({piece, MakeUncheckedBatch(budget, table_->schema, count, all)});
@@ -2056,12 +2156,14 @@ std::shared_ptr<const RegisteredScan> CaptureRegisteredScan(std::shared_ptr<cons
   uint64_t total_rows = 0;
   for (const auto& array : batches->arrays) {
     if (array.null_count < -1 || array.null_count > array.length || array.n_buffers != 1 || !array.buffers ||
-        array.offset + array.length > (INT64_MAX - 7))
+        array.offset < 0 || array.length < 0 || array.length > (INT64_MAX - 7) - array.offset)
       throw EngineError(ErrorCode::Invalid, "invalid or released Arrow array");
     if (array.dictionary) throw EngineError(ErrorCode::NotImplemented, "dictionary arrays are unsupported");
     if (array.null_count > 0 && !array.buffers[0])
       throw EngineError(ErrorCode::Invalid, "nulls require a validity buffer");
     if (array.buffers[0]) {
+      const uint64_t uend = static_cast<uint64_t>(array.offset) + static_cast<uint64_t>(array.length);
+      (void)CheckedSize(uend / 8 + (uend % 8 != 0));
       const auto* bits = static_cast<const uint8_t*>(array.buffers[0]);
       for (int64_t i = 0; i < array.length; ++i) {
         if (!bits::GetBit(bits, array.offset + i))
@@ -2145,7 +2247,7 @@ std::shared_ptr<const RegisteredScan> CaptureRegisteredScan(std::shared_ptr<cons
   table->dictionary_columns.resize(schema.fields.size(), 0);
   for (size_t c = 0; c < schema.fields.size(); ++c) {
     const auto* child = batches->schema.value.children[batches->places[c]];
-    if (child && child->dictionary) table->dictionary_columns[c] = 1;
+    if (child && child->dictionary) table->dictionary_columns[c] = HasTextEntries(*child) ? 2 : 1;
   }
   table->open = [batches = std::move(batches)](std::span<const size_t> columns) {
     auto view = std::make_shared<ForeignBatches>();

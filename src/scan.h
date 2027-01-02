@@ -141,6 +141,8 @@ class ScanState {
   // Whether Next has nothing for this context for now, until another one or the caller goes on. The query is woken then.
   // A stage asks before it gives the context a place for its rows, which others may wait for.
   virtual bool HasToRest(const QueryState&, std::size_t /*context*/) const { return false; }
+  // The same, and the only reason is that there is no room. Then the scan wakes the query as soon as there is.
+  virtual bool HasNoRoom(std::size_t /*context*/) const { return false; }
   // Whether `rows` rows that this context and others have read can wait for their turn, and one more batch, beside all that the
   // readers need. Only the context itself asks.
   virtual bool OneMoreCanWait(std::size_t /*context*/, uint64_t /*rows*/) const { return true; }
@@ -192,9 +194,6 @@ class ScanState {
   virtual void EnableAdaptiveIO() {}
 #endif
 };
-struct SinkProducerBound {
-  uint64_t working_bytes = 0, rows = 0, variable_bytes = 0;
-};
 struct ScanColumnStats {
   bool has_int_bounds = false;
   int64_t min_int = 0;
@@ -234,6 +233,7 @@ struct UnreadColumn {
   std::string name, type, why;  // The type as the file or the data call it, and a sentence for an error.
   bool is_struct;
   ErrorCode code = ErrorCode::NotImplemented;
+  bool no_values = false;  // Its type has none, as that of a column of only None in PyArrow.
   bool operator==(const UnreadColumn&) const = default;
 };
 using UnreadColumns = std::vector<UnreadColumn>;
@@ -266,6 +266,9 @@ struct Parts {
 };
 // The type of a value of which only these parts are read.
 Type Narrowed(const Type& type, const Parts& parts);
+
+// Whether it is known before the first row that a column has no value: not known, or all rows are null, or its type has none.
+enum class NoValues : uint8_t { Unknown, InRows, OfType };
 
 class ScanPlan {
  public:
@@ -301,12 +304,6 @@ class ScanPlan {
   // The bounds of an integer column without nulls, if a caller may start to
   // filter it through ScanWork::runtime_filters between two calls of Next.
   virtual std::optional<std::pair<int64_t, int64_t>> LateFilterBounds(size_t) const { return {}; }
-  // Bound all producer contexts, ordered output slots and pages leased by a
-  // contiguous sink window. Logical output sizes also cover later groups.
-  virtual std::optional<SinkProducerBound> SinkBound(const ScanProjection&, size_t, uint64_t retained_rows,
-                                                    uint64_t cap) const {
-    return {};
-  }
   // Complete charged scan storage, including Open. cap means no certificate.
   virtual uint64_t ReductionWorkingBytes(const ScanProjection&, std::size_t contexts,
                                          uint64_t cap) const { return cap; }
@@ -328,6 +325,12 @@ class ScanPlan {
   virtual TextSize TextBytes(size_t /*column*/, std::span<const std::shared_ptr<const BoundExpr>> /*predicates*/) const { return {}; }
   // Whether metadata tell that each part of the file has at most one different value of a column for 256 rows.
   virtual bool HasFewValues(size_t /*column*/) const { return false; }
+  // About how many different values a column has at most, if it has few: then each one has many rows. It can be several times the real number,
+  // but is rarely less. As many as there are rows if it has many: a writer uses dictionaries for a column with few. Nothing if nobody knows.
+  virtual std::optional<double> MostValues(size_t /*column*/) const { return {}; }
+  // Whether the texts of a column come as the numbers of dictionary entries to a step that takes these. Then a row with such a text costs
+  // little to hand on.
+  virtual bool ComesAsNumbers(size_t /*column*/) const { return false; }
   // Nothing if metadata does not tell.
   virtual std::optional<ScanCosts> CostsOf(std::span<const size_t> /*columns*/) const { return {}; }
   // Whether the scan can test rows against a top-K whose first sort key is this column.
@@ -341,6 +344,7 @@ class ScanPlan {
   virtual bool IsPositionFetch() const { return false; }
   // Whether the metadata say that no row has a null in this column. False if they do not tell.
   virtual bool HasNoNulls(size_t /*column*/) const { return false; }
+  virtual NoValues HasNoValues(size_t /*column*/) const { return NoValues::Unknown; }
   // Whether Next leaves out rows of the source even if the query has no condition.
   virtual bool HidesRows() const { return false; }
   // How many row groups of files that the application reads can have a row for `predicates`, but at most `most`.
