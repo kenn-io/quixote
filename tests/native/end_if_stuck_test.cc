@@ -118,11 +118,13 @@ void LeavesAloneWhatGoesOn() {
 #endif
 
 #if defined(_WIN32)
+}  // namespace
+// A name that other files could know, see WindowsStacks().
 __declspec(noinline) void WaitsInThisFunction(std::binary_semaphore& go_on) {
   go_on.acquire();
   std::atomic_signal_fence(std::memory_order_seq_cst);  // Otherwise this could be a jump, which leaves no frame.
 }
-
+namespace {
 void SaysWhereAThreadWaits() {
   std::binary_semaphore go_on(0);
   std::thread waits([&] { WaitsInThisFunction(go_on); });

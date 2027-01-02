@@ -61,7 +61,9 @@ inline std::optional<std::vector<WindowsThread>> WindowsThreads() {
   }
 }
 
-// The stacks of all other threads, with the names of the functions if the program was linked with -debug.
+// The stacks of all other threads, with the names of the functions if the program was linked with -debug. Without debug information in the
+// objects, a function that only one file knows has no name there. Then this prints the one before it, and how far behind its start the
+// address is: several thousand bytes can be another function.
 inline std::string WindowsStacks() {
   const auto process = GetCurrentProcess();
   SymSetOptions(SYMOPT_LOAD_LINES | SYMOPT_UNDNAME);
@@ -104,7 +106,7 @@ inline std::string WindowsStacks() {
       DWORD column = 0;
       IMAGEHLP_LINE64 line{};
       line.SizeOfStruct = sizeof(line);
-      out += "  " + (SymFromAddr(process, address, &offset, symbol) ? std::string(symbol->Name) : std::to_string(address));
+      out += "  " + (SymFromAddr(process, address, &offset, symbol) ? symbol->Name + (" + " + std::to_string(offset)) : std::to_string(address));
       if (SymGetLineFromAddr64(process, address, &column, &line)) out += std::string(" at ") + line.FileName + ":" + std::to_string(line.LineNumber);
       out += "\n";
     }
