@@ -107,9 +107,11 @@ class StringPool {
   size_t GrowthBytes(size_t count) const;
   // What the blocks of its strings take, with the ends that stay empty. Another pool that gets the same strings takes about as much.
   size_t BlockBytes() const { return block_bytes_; }
-  // What so many more bytes of strings take, if as much stays empty as so far.
+  // What so many more bytes of strings take, if as much stays empty at the ends of blocks as so far. The last one can still fill.
   uint64_t TextGrowthBytes(uint64_t text_bytes) const {
-    return bytes_ ? static_cast<uint64_t>(static_cast<double>(text_bytes) * static_cast<double>(block_bytes_) / static_cast<double>(bytes_)) : text_bytes;
+    if (!bytes_) return text_bytes;
+    const auto taken = block_bytes_ - (blocks_.back().size() - block_used_);
+    return static_cast<uint64_t>(static_cast<double>(text_bytes) * static_cast<double>(taken) / static_cast<double>(bytes_));
   }
   static constexpr size_t kFirstBlock = 1024, kLastBlock = size_t{1} << 16;  // A string of more than half of that has a block of its own.
 

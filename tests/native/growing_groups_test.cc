@@ -390,8 +390,9 @@ void ColumnsOfTextsSayWhatTheyTakeNext() {
   for (const bool divided : {false, true}) {
     DistinctState::OwnTextBytes() = divided ? 0 : 1 << 30;
     for (const size_t columns : {2, 5})
-      for (const auto& [text, rows] : {std::pair<std::string, size_t>{"repeat('x', 90)", 900}, {"repeat('x', 900)", 290}, {"repeat('x', 900)", 580}, {"repeat('x', 21900)", 150},
-                                       {"repeat('x', CASE WHEN i % 2 = 0 THEN 33000 ELSE 1 END)", 60}}) {
+      for (const auto& [text, rows, few] : {std::tuple<std::string, size_t, size_t>{"repeat('x', 90)", 900, 4}, {"repeat('x', 900)", 290, 4}, {"repeat('x', 900)", 580, 4},
+                                            {"repeat('x', 21900)", 150, 20}, {"repeat('x', CASE WHEN i % 2 = 0 THEN 33000 ELSE 1 END)", 60, 20},
+                                            {"repeat('x', CASE WHEN i < 4 THEN 0 ELSE 900 END)", 580, 4}}) {
         Schema schema;
         std::vector<Expr> counts;
         std::string select;
@@ -416,7 +417,7 @@ void ColumnsOfTextsSayWhatTheyTakeNext() {
         bool begun = false;
         for (size_t from = 0; from < 50 * rows && memory.live() < columns * (6 << 20);) {
           // First a few rows: later the room to move them to partitions would be as much as the others take.
-          const auto to = from + (from ? rows : 4);
+          const auto to = from + (from ? rows : few);
           const auto table = session.Sql("SELECT " + select + " FROM range(" + std::to_string(std::exchange(from, to)) + ", " + std::to_string(to) + ") t(i)").Collect();
           for (const auto& batch : table.batches()) {
             uint64_t bytes = 0;
@@ -428,8 +429,10 @@ void ColumnsOfTextsSayWhatTheyTakeNext() {
             state.IngestBatch(0, scratch, Columns(batch), 0, batch.num_rows(), {});
             if (!std::exchange(begun, true) || partitions != state.NumPartitions(0)) continue;  // As above.
             CHECK(divided == (partitions > 0));
-            ++steps;
-            if (const auto took = memory.most() - before; took > asked + (64 << 10))  // One batch can begin some chunks of rows more than its share.
+            const auto took = memory.most() - before;
+            // One batch can begin some chunks of rows more than its share. With some MiB of text, the last block of each column can be larger than it
+            // says. And after the first few rows it does not ask for far too much.
+            if (took > asked + (64 << 10) + (bytes > 2 << 20 ? bytes / 6 : 0) || (!steps++ && asked > 4 * bytes + columns * (1 << 20)))
               throw std::runtime_error(std::to_string(columns) + " columns of " + text + (divided ? " with" : " without") + " partitions: asked for " + std::to_string(asked) + " bytes and took " + std::to_string(took));
           }
         }
