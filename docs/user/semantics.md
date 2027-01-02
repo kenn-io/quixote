@@ -110,8 +110,9 @@ A value that fails is an error only if a row needs it. You can rely on this:
   with it, and it must not read a list or a struct. If it reads values that the subquery computes, it
   must be short: with these written out, at most 100 columns, constants and operators. It does not
   reach through a `LIMIT`, `EXCEPT` or `INTERSECT`, into a recursive query, to the values that a
-  window function or a function of your application reads, or into the side of an outer join that
-  gives NULLs to a row without a partner.
+  function of your application reads, or into the side of an outer join that gives NULLs to a row
+  without a partner. It reaches the values that a window function reads only if it says something
+  about columns in `PARTITION BY` alone.
 - The conditions in `WHERE` on the same table can stand in any order.
 - A column of a subquery that nobody reads is not computed.
 - A `CASE` computes nothing for a branch that it does not take, except for an aggregate, a
@@ -119,7 +120,8 @@ A value that fails is an error only if a row needs it. You can rely on this:
 
 Do not rely on it for anything else, even where it works:
 
-- a condition beside one that reads another table or has a subquery
+- a condition beside one that reads another table or has a subquery. The order of the joins and the
+  parts of an `OR` that read one table decide which rows it sees
 - what a subquery computes, if only a join, `IN` or `EXISTS` outside of it drops the row
 - a row or a group that only `HAVING` or `LIMIT` leaves out
 - a date or time plus an interval that leaves its type, such as one past the year 294,247 in microseconds

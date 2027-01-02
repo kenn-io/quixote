@@ -554,9 +554,6 @@ struct GroupSpill {
   size_t distinct_flush_op = 0;
   size_t distinct_replay_op = 0;
   std::optional<DistinctTable> distinct_table;
-  // The frame of a set that the last read returned. The replay of groups reads several frames
-  // a task into `frames`; a set is read one frame at a time.
-  std::optional<Batch> distinct_frame;
   // A replayed set's reductions by group, and the groups of it that are being written out
   // as partials. A group's partial has a slot for every aggregate of the plan, so the
   // groups are taken `distinct_summary_step` at a time: that many fit the budget.
@@ -6426,16 +6423,14 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       }
       spill.phase = Phase::DistinctConsume;
       ProfileScope read(output_->op, "GroupBy.Spill");
-      query.StartIO(0, [&spill, d, bytes = spill.splitting ? SplitReadBytes() : 0, budget = budget_] {
+      NumericPartitionHooks().set_reads.fetch_add(1, std::memory_order_relaxed);
+      // As many bytes as one frame had before it was divided. Each way to an I/O thread and back wakes two threads, and the pieces can be small.
+      query.StartIO(0, [&spill, d, bytes = spill.splitting ? SplitReadBytes() : SerialFlushFrameBytes(), budget = budget_] {
         // Keep the file through reduction. A set can fit even when the
         // running totals of its groups need another split.
         const auto& file = spill.distinct_runs[d].back().file;
-        if (bytes) {
-          spill.reader.Next(*file, spill.frame_schema, budget, bytes, spill.frames);
-          std::ranges::reverse(spill.frames);
-        } else {
-          spill.distinct_frame = spill.reader.Next(*file, spill.frame_schema, budget);
-        }
+        spill.reader.Next(*file, spill.frame_schema, budget, bytes, spill.frames);
+        std::ranges::reverse(spill.frames);
       });
       return InvokeResult::Ready;
     }
@@ -6444,7 +6439,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       const size_t d = spill.distinct_replay_op;
       auto& runs = spill.distinct_runs[d];
       const unsigned level = runs.back().level;
-      auto frame = std::exchange(spill.distinct_frame, std::nullopt);
+      std::optional<Batch> frame;  // None at the end of the file.
       if (spill.splitting && spill.frames.size() > 1) {
         ProfileScope split_frames(output_->op, "GroupBy.Spill");
         if (spill.WriteTogether(query, budget_, spill.distinct_files[d], spill.frames, level, resource_.get())) {
@@ -6498,10 +6493,12 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
         split = true;
       }
 
-      spill.phase = Phase::DistinctRead;
+      spill.phase = spill.frames.empty() ? Phase::DistinctRead : Phase::DistinctConsume;
       if (split) {
         if (level >= 16)
           throw EngineError(ErrorCode::ResourceLimit, "distinct partition exceeds working memory");
+        spill.frames.clear();
+        spill.phase = Phase::DistinctRead;
         spill.distinct_table.reset();
         reducer.summary.reset();
         reducer.next = 0;

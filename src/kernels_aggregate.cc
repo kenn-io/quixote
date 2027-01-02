@@ -73,6 +73,20 @@ bool ExtractIntegerTotal(const BoundExpr& expr, uint64_t rows, std::size_t& col_
   return false;
 }
 
+// Calls `fn` with each of `count` rows that is NULL, and returns how many there are. A sum of all rows is exact, or wraps in a way
+// that the opposite undoes. So it is faster to take off what stands in the place of the NULLs than to leave them out.
+template <class Fn>
+uint64_t VisitNulls(const uint8_t* valid, uint64_t first, uint64_t count, Fn fn) {
+  uint64_t nulls = 0;
+  if (!valid) return nulls;
+  for (uint64_t at = 0; at < count; at += 64) {
+    const auto rows = std::min<uint64_t>(64, count - at);
+    for (auto bits = ~ValidityMask(valid, first + at, static_cast<unsigned>(rows)) & UINT64_MAX >> (64 - rows); bits; bits &= bits - 1, ++nulls)
+      fn(at + std::countr_zero(bits));
+  }
+  return nulls;
+}
+
 template <class T>
 void SumTypedColumn(const Column& col, uint64_t begin, uint64_t count, Selection selection,
                     uint64_t& sum_out, uint64_t& count_out) noexcept {
@@ -89,19 +103,11 @@ void SumTypedColumn(const Column& col, uint64_t begin, uint64_t count, Selection
     else return static_cast<uint64_t>(val);
   };
   if (!selection) {
-    if (!valid) {
-      if (std::is_same_v<T, int16_t> && count <= UINT32_MAX)
-        sum = SumInt16(raw, count);
-      else
-        for (uint64_t i = 0; i < count; ++i) sum += load(i);
-      valid_count = count;
-    } else {
-      for (uint64_t i = 0; i < count; ++i) {
-        const bool ok = bits::GetBit(valid, valid_base + i);
-        valid_count += ok;
-        sum += ok ? load(i) : 0;
-      }
-    }
+    if (std::is_same_v<T, int16_t> && count <= UINT32_MAX)
+      sum = SumInt16(raw, count);
+    else
+      for (uint64_t i = 0; i < count; ++i) sum += load(i);
+    valid_count = count - VisitNulls(valid, valid_base, count, [&](uint64_t i) { sum -= load(i); });
   } else {
     const auto sel = *selection;
     if (!valid) {
@@ -524,14 +530,21 @@ void Accumulate(KernelScratch& scratch, const BoundPlan& plan, std::span<const C
         continue;
       }
       if ((expr.op == Op::Avg || (expr.op == Op::Sum && expr.exact_sum)) && type.integer_bits() == 64 && rows <= UINT32_MAX) {
-        if (!selection && !col.validity.size()) {
-          const auto total = SumInt64(col.values.data() + (col.offset + begin) * 8, count, type.is_unsigned_integer());
+        if (!selection) {
+          const auto* const data = col.values.data() + (col.offset + begin) * 8;
+          auto total = SumInt64(data, count, type.is_unsigned_integer());
+          const auto* valid = col.validity.size() ? reinterpret_cast<const uint8_t*>(col.validity.data()) : nullptr;
+          const auto present = count - VisitNulls(valid, col.offset + begin, count, [&](uint64_t i) {
+            int64_t lane;
+            std::memcpy(&lane, data + i * 8, 8);
+            total -= type.is_unsigned_integer() ? Int128(static_cast<uint64_t>(lane)) : Int128(lane);
+          });
           if (expr.op == Op::Sum) {
-            AddExact(state[c], total, count != 0);
+            AddExact(state[c], total, present != 0);
             continue;
           }
           decimals[c].Add(total);
-          state[c].count += count;
+          state[c].count += present;
         } else if (expr.op == Op::Sum) {
           // The low and the high halves add up on their own, and none of the two can overflow within a batch.
           const auto values = ColumnVector(type, col, begin);
