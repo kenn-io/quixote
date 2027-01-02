@@ -206,7 +206,8 @@ void FewLookAtSmallBlocksOfAJoin(const std::filesystem::path& dir) {
   const auto left = joins.Make("SELECT range AS i, range * 7919 % 3001 AS k, 'text ' || range AS s FROM range(6000)");
   const auto right = joins.Make("SELECT range AS n, range * 104729 % 4001 AS k, 'other ' || range AS u FROM range(4000)");
   const std::string joined = "SELECT a.i, a.s, b.n, b.u FROM a JOIN b ON a.k = b.k";
-  for (const std::string& sql : {"SELECT s, count(*) AS c, sum(n) AS t FROM (" + joined + ") AS j GROUP BY s", joined + " ORDER BY b.u, a.i"}) {
+  for (const std::string& sql : {"SELECT s, count(*) AS c, sum(n) AS t FROM (" + joined + ") AS j GROUP BY s", joined + " ORDER BY b.u, a.i", std::string("SELECT s, count(n) AS c FROM (SELECT a.s, b.n FROM a LEFT JOIN b ON a.k = b.k AND b.n > 3000) AS j GROUP BY s"),
+                                 "SELECT count(*) AS c FROM (" + joined + ") AS j JOIN b ON j.i = b.n"}) {
     size_t steps[2]{};
     for (const bool many : {false, true}) {
       const auto [runtime, order] = ChosenOrder::Make({many ? size_t{16} : size_t{4}, 1, 64 << 20, dir / "spill"});
