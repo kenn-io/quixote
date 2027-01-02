@@ -1113,21 +1113,32 @@ void DistinctState::IngestPlain(size_t worker, size_t d, KernelScratch& scratch,
     };
     size_t taken = 0;
     w.without_key.clear();
+    // One tile of 64, beginning with the first, tells how many rows have a value.
+    const auto count_values = [&](const auto& valid) {
+      auto& own = w.ops[d];
+      if (own.tiles++ % 64) return;
+      own.counted_rows += rows;
+      for (size_t r = 0; r < rows; ++r) own.counted_values += bool(valid(chosen ? (*chosen)[r] : r));
+    };
     if (*op.layout.kind == DistinctParts::Kind::Text) {
       w.texts.resize(kTileRows);
       w.tile_h64.resize(std::max(w.tile_h64.size(), kTileRows));
       const auto* entries = value.op == Op::Column ? Dictionary(input[value.column]) : nullptr;
       // Each context remembers which entries it has seen. That of an application can have far more of them than there are rows.
+      if (value.op == Op::Column) count_values([&, &column = input[value.column]](uint64_t row) { return !column.validity.size() || bits::GetBit(reinterpret_cast<const uint8_t*>(column.validity.data()), column.offset + from + row); });
       if (entries && input[value.column].children->length <= budget_->state()->limit / contexts_ / 64) {
         taken = TakeEntries(w, w.ops[d], input[value.column], *entries, from, rows, chosen);
       } else if (value.op == Op::Column) {
         taken = TakeTexts(w, rows, chosen, [&, texts = StringColumnView(input[value.column])](uint64_t row) { return texts.Get(from + row); });
       } else {
-        taken = TakeTexts(w, rows, chosen, [&, texts = evaluate(value)](uint64_t row) { return IsValid(texts, row) ? ReadString(texts, row) : StringValue(); });
+        const auto texts = evaluate(value);
+        count_values([&](uint64_t row) { return IsValid(texts, row); });
+        taken = TakeTexts(w, rows, chosen, [&](uint64_t row) { return IsValid(texts, row) ? ReadString(texts, row) : StringValue(); });
       }
     } else {
       w.values.resize(kTileRows);
       const auto values = evaluate(value);
+      count_values([&](uint64_t row) { return IsValid(values, row); });
       ReadLanes(value.type, values, rows, chosen, w.values.data());
       const auto row_at = [&](size_t r) { return chosen ? (*chosen)[r] : r; };
       if (*op.layout.kind == DistinctParts::Kind::Number) {
@@ -2208,51 +2219,49 @@ class DifferentHashes {
 };
 }  // namespace
 
-double DistinctState::DifferentShare(const std::function<bool()>& stop) const {
+std::optional<DistinctState::Seen> DistinctState::SeenBy(size_t d, const std::function<bool()>& stop) const {
   using Kind = DistinctParts::Kind;
-  double sum = 0;
-  for (size_t d = 0; d < operands_.size(); ++d) {
-    const auto& op = operands_[d];
-    if (!op.layout.kind) {
-      sum += 1;
-      continue;
-    }
-    std::optional<DifferentHashes> hashes;
-    try {
-      hashes.emplace(table_resource_);
-    } catch (const EngineError& error) {
-      if (error.code() != ErrorCode::ResourceLimit) throw;
-      return 1;
-    }
-    const auto pair = [](bool has_key, int64_t key, int64_t value) {
-      return has_key ? MixDistinctHash64(static_cast<uint64_t>(key)) * 3 + static_cast<uint64_t>(value) : MixDistinctHash64(static_cast<uint64_t>(value)) * 5;
-    };
-    // The first partitions are enough once they have so many rows. Until then most are in the sets of the contexts.
-    constexpr uint64_t kEnough = 1 << 16, kFew = 4096;
-    uint64_t rows_there = 0;
-    size_t partitions = 0;
-    while (op.parts && partitions < op.parts->partitions_with_key() && rows_there < kEnough) rows_there += op.parts->KeptRows(partitions) + op.parts->WaitingRows(partitions), ++partitions;
-    if (op.parts && rows_there < kEnough) partitions = op.parts->partitions();
-    if (rows_there < kFew)
-      for (const auto& w : workers_)
-        if (const auto& local = w.ops[d].local) {
-          const auto tuples = local->From(0);
-          for (size_t i = 0; i < local->size(); ++i) {
-            if (i % kEnough == kEnough - 1 && stop()) return 1;
-            hashes->Add(*op.layout.kind == Kind::Text ? local->strings().HashOf(i) : *op.layout.kind == Kind::Pair ? pair(tuples.ValidAt(i, 0), local->KeyAt(2 * i), local->KeyAt(2 * i + 1)) : static_cast<uint64_t>(local->KeyAt(i)));
-          }
-        }
-    bool stopped = false;
-    if (op.parts)
-      op.parts->EachRow(partitions, [&](const DistinctParts::Rows& rows) {
-        if (stopped || (stopped = stop())) return;
-        for (size_t i = 0; i < rows.count; ++i)
-          hashes->Add(*op.layout.kind == Kind::Text ? rows.texts()[i].hash : *op.layout.kind == Kind::Pair ? pair(!rows.without_key, rows.words[2 * i], rows.words[2 * i + 1]) : static_cast<uint64_t>(rows.words[i]));
-      });
-    if (stopped) return 1;
-    sum += hashes->Share();
+  const auto& op = operands_[d];
+  if (!op.layout.kind) return {};
+  std::optional<DifferentHashes> hashes;
+  try {
+    hashes.emplace(table_resource_);
+  } catch (const EngineError& error) {
+    if (error.code() != ErrorCode::ResourceLimit) throw;
+    return {};
   }
-  return sum / static_cast<double>(operands_.size());
+  const auto pair = [](bool has_key, int64_t key, int64_t value) {
+    return has_key ? MixDistinctHash64(static_cast<uint64_t>(key)) * 3 + static_cast<uint64_t>(value) : MixDistinctHash64(static_cast<uint64_t>(value)) * 5;
+  };
+  // The first partitions are enough once they have so many rows. Until then most are in the sets of the contexts.
+  constexpr uint64_t kEnough = 1 << 16, kFew = 4096;
+  uint64_t rows_there = 0, tuples = op.parts ? op.parts->RowCount() : 0, rows = 0, values = 0;
+  size_t partitions = 0;
+  while (op.parts && partitions < op.parts->partitions_with_key() && rows_there < kEnough) rows_there += op.parts->KeptRows(partitions) + op.parts->WaitingRows(partitions), ++partitions;
+  if (op.parts && rows_there < kEnough) partitions = op.parts->partitions();
+  for (const auto& w : workers_) {
+    const auto& own = w.ops[d];
+    rows += own.counted_rows;
+    values += own.counted_values;
+    if (!own.local) continue;
+    const auto& local = *own.local;
+    tuples += local.size();
+    if (rows_there >= kFew) continue;
+    const auto all = local.From(0);
+    for (size_t i = 0; i < local.size(); ++i) {
+      if (i % kEnough == kEnough - 1 && stop()) return {};
+      hashes->Add(*op.layout.kind == Kind::Text ? local.strings().HashOf(i) : *op.layout.kind == Kind::Pair ? pair(all.ValidAt(i, 0), local.KeyAt(2 * i), local.KeyAt(2 * i + 1)) : static_cast<uint64_t>(local.KeyAt(i)));
+    }
+  }
+  bool stopped = false;
+  if (op.parts)
+    op.parts->EachRow(partitions, [&](const DistinctParts::Rows& some) {
+      if (stopped || (stopped = stop())) return;
+      for (size_t i = 0; i < some.count; ++i)
+        hashes->Add(*op.layout.kind == Kind::Text ? some.texts()[i].hash : *op.layout.kind == Kind::Pair ? pair(!some.without_key, some.words[2 * i], some.words[2 * i + 1]) : static_cast<uint64_t>(some.words[i]));
+    });
+  if (stopped) return {};
+  return Seen{hashes->Share() * static_cast<double>(tuples), rows && values ? static_cast<double>(values) / static_cast<double>(rows) : 1};
 }
 
 std::optional<Batch> DistinctState::PopSpillKeyFrame(size_t d, const Schema& frame_schema,

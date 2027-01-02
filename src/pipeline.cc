@@ -1271,16 +1271,24 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     const auto tuples = static_cast<double>(distinct_->WorkToFinish().tuples);
     const auto read = static_cast<double>(std::accumulate(spill.grouped_rows.begin(), spill.grouped_rows.end(), uint64_t{0}));
     if (tuples < 1 || read < 1 || !input_rows_known_) return;
-    const auto expected = ExpectedDifferent(distinct_->DifferentShare([&] { return query.IsTerminal(); }) * tuples / static_cast<double>(distinct_->num_operands()), read, static_cast<double>(input_rows_));
+    const auto all = std::max(read, static_cast<double>(input_rows_));
     // A number has 24 bytes there with its slots, and a pair about as much, or twice that in a table that has just doubled. With texts
     // it is what they take now.
     const auto bytes = has_variable_groups_ ? static_cast<double>(spill.memory.size()) / tuples : 48.0;
     const auto room = static_cast<double>(budget_->state()->limit) / (has_variable_groups_ ? 4 : 3);  // See DistinctMemoryPressure.
-    const auto files = std::min<uint64_t>(static_cast<uint64_t>(std::min(1.05 * expected * bytes / room, 1e9)) + 1,
-                                          std::min<uint64_t>(GroupSpill::most_files, SerialFlushFrameBytes() / 1024));
     try {
-      for (auto& set : spill.distinct_files) if (files > set.size()) set.resize(files);
-      if (!spill.distinct_files.empty()) NumericPartitionHooks().set_files.store(spill.distinct_files.front().size(), std::memory_order_relaxed);
+      for (size_t d = 0; d < spill.distinct_files.size(); ++d) {
+        const auto seen = distinct_->SeenBy(d, [&] { return query.IsTerminal(); });
+        const auto expected = seen ? ExpectedDifferent(seen->different, read * seen->with_value, all * seen->with_value)
+                                   : tuples / static_cast<double>(distinct_->num_operands()) * all / read;
+        const auto files = std::min<uint64_t>(static_cast<uint64_t>(std::min(1.05 * expected * bytes / room, 1e9)) + 1,
+                                              std::min<uint64_t>(GroupSpill::most_files, SerialFlushFrameBytes() / 1024));
+        if (files > spill.distinct_files[d].size()) spill.distinct_files[d].resize(files);
+      }
+      if (!spill.distinct_files.empty()) {
+        NumericPartitionHooks().first_set_files.store(spill.distinct_files.front().size(), std::memory_order_relaxed);
+        NumericPartitionHooks().last_set_files.store(spill.distinct_files.back().size(), std::memory_order_relaxed);
+      }
     } catch (const EngineError& error) {
       if (error.code() != ErrorCode::ResourceLimit) throw;  // As below.
     }
