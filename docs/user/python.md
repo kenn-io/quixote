@@ -126,6 +126,10 @@ See [Profile a query](profiling.md) for operator timings, memory use and executi
   or `stream()` to read results, or `collect().rows()` for
   [Python values](#read-rows-as-python-values). Use `sink_parquet(path)` or
   `write_parquet(path)` to write them to a file.
+- Print a collected `Result` to look at it. `print(result)` shows its first ten rows under
+  the names and types of the columns, and how many rows there are. Long values are cut, and so
+  are the columns that do not fit on a line of 120 characters. `repr(result)` is the same text,
+  so a log that has the result in it has data of these rows, too.
 - Convert a collected `Result` with `result.to_arrow()` or `result.to_polars()`
   (or pass it directly to `pa.table(result)` or `polars.DataFrame(result)`).
   Neither PyArrow nor Polars is required unless you call those helpers.
@@ -175,7 +179,9 @@ or `qe.Session()` creates one shared default `Runtime` sized to your machine
   much of it is free at the moment does not matter. In a container below 480 MiB it is less,
   because Python and Arrow need room too: 96 MiB stay free, or half of the container
 - default `Session` `query_memory_limit`: `runtime.memory_limit // 4`. Most queries reserve
-  all of it while they run, also while a stream waits. A query that is alone can get up to half
+  all of it while they run. A stream that you do not read at the moment
+  [lends what it does not use](adbc.md#several-open-cursors) to other queries. A query that is
+  alone can get up to half
 
 **A query that is alone gets more.** When a quarter is not enough, a `collect()` or a query
 that writes a file or a table asks for more before it goes to disk or fails. It gets up to half of

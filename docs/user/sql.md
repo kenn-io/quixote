@@ -113,6 +113,9 @@ Only `read_parquet` also takes:
 - `binary_as_string => true` after the path, for files that
   [do not say which columns are text](parquet.md#read-query-and-write). DuckDB's
   `binary_as_string = true` means the same.
+- `filename => true` after the path, for a last column `filename` with the path of the file that
+  each row comes from. A filter on it skips the other files. `filename => 'source'` gives the
+  column another name, which it needs if the files have a column `filename`.
 - `union_by_name => true` after the path, for
   [files whose columns differ](parquet.md#files-whose-columns-differ). A column is `NULL`
   where a file does not have it, and gets a common type.
@@ -120,6 +123,26 @@ Only `read_parquet` also takes:
 `DESCRIBE 'sales/*.parquet'` inspects the schema of a Parquet file, directory or
 glob. Glob matches are read in sorted path order. Without `union_by_name`, a query fails if it
 reads a column that the files do not all have with one type.
+
+## Take a first look at a table
+
+`SUMMARIZE 'sales/*.parquet'` has one row for each column, with the smallest and largest value,
+the number of different values, the average, the standard deviation, the number of rows and the
+percentage of `NULL`. It also takes the name of a table or a query:
+
+```sql
+SUMMARIZE SELECT price, region FROM 'sales/*.parquet' WHERE year = 2026;
+SELECT column_name, null_percentage FROM (SUMMARIZE sales) WHERE null_percentage > 0;
+```
+
+- The columns have the names that DuckDB gives them: `column_name`, `column_type`, `min`, `max`,
+  `approx_unique`, `avg`, `std`, `count` and `null_percentage`. The values are texts, except for
+  the two counts and the percentage. Lists, structs and maps have no smallest and largest value here.
+- `approx_unique` is the exact number of different values, where DuckDB estimates it. That takes
+  memory for each of them, as `count(DISTINCT x)` does. For a large table with many columns of
+  different values, name the columns that you want to see, as in the first example.
+- There is no `q25`, `q50` and `q75`. An exact quantile has to keep all values of a column in
+  memory. Write `SELECT median(price) FROM sales` for the columns where you need it.
 
 ## Query Vortex files
 
@@ -222,8 +245,13 @@ each statement takes effect when it finishes; a later failure does not undo it.
   `BLOOM_FILTER_FALSE_POSITIVE_RATIO` and `BLOOM_FILTER_MAX_BYTES`
 - `ALTER TABLE name ADD PRIMARY KEY (column, ...) NOT ENFORCED`
   (see [Declare a primary key](#declare-a-primary-key))
+- `SUMMARIZE name`, `SUMMARIZE query` and `SUMMARIZE 'file.parquet'`
+  (see [Take a first look at a table](#take-a-first-look-at-a-table))
 - `SHOW TABLES`, `DESCRIBE name`, `DESCRIBE query`, `DESCRIBE 'file.parquet'`,
   `EXPLAIN query` and `EXPLAIN ANALYZE query`
+- `information_schema` views over the session's local catalog: `schemata`, `tables`,
+  `columns`, `views`, `table_constraints` and `key_column_usage` (declared keys report
+  `enforced = 'NO'`)
 
 `TEMPORARY` and `DESC` are other spellings of `TEMP` and `DESCRIBE`. `OR REPLACE` puts the
 new table or view in place of an old one, and `IF NOT EXISTS` keeps the old one as it is.
@@ -252,9 +280,12 @@ from a `NOT NULL` column.
 If the values of a text column repeat, a new table also keeps the numbers that the texts have in the
 dictionary of their source: a Parquet file, an Arrow table with dictionaries, such as categories of
 pandas, or another table that has them. `GROUP BY`, `max` and joins on such a column are faster for it.
-The numbers take 1 to 3 bytes for each row of the column, and about a tenth of the table at most. Rows
-from `INSERT … VALUES`, from `ORDER BY` and with texts that the query computes have none, and neither have
-those of small `INSERT`s, which the table puts together.
+The numbers take 1 to 3 bytes for each row of the column. The table keeps them if all of them together are
+about a tenth of it at most. Beyond that, a text column keeps its numbers if they take at most two sevenths of
+its texts. A text takes 4 bytes besides its letters, so codes of three letters, such as those of airports, are
+just within that. Most tables get larger by less than a tenth, and one that has little else than short texts by
+a tenth to a third. Rows from `INSERT … VALUES`, from `ORDER BY` and with texts that the query computes have
+none, and neither have those of small `INSERT`s, which the table puts together.
 
 An option of `COPY` that is unknown, repeated or has a wrong value counts as a syntax
 error: nothing in the script runs, and a file that is there already stays as it is.
@@ -340,7 +371,11 @@ column in `CREATE TABLE`, and work in casts:
   common, the cast is an error, also with `TRY_CAST`.
 - `TRY_CAST` makes only the element or field null that it cannot convert. A map
   becomes null if one of its keys cannot be converted.
-- There is no cast between nested types and text, and no array of a fixed size.
+- `CAST(tags AS VARCHAR)` writes a list, a struct or a map as text, such as `[cafe, bar]`,
+  `{'x': 1, 'y': 2}` and `{key=value}`, for a program that has no nested values. As in DuckDB,
+  a value has quotes only where it could be taken for something else, as in `['a,b', '']`. There
+  is no way back from such a text, and no JSON yet.
+- There is no array of a fixed size.
   `x::INTEGER[2]` is an error; `(x::INTEGER[])[2]` reads the second element.
 
 `unnest(list)` gives a row for each element of a list, and the rest of the row repeats:
@@ -497,7 +532,7 @@ is special about some of them.
 | --- | --- |
 | Text | `length` (`len`, `char_length`, `character_length`), `octet_length` (`byte_length`, `strlen`), `bit_length`, `lower` (`lcase`), `upper` (`ucase`), `initcap`, `concat`, `concat_ws`, `trim` (`btrim`), `ltrim`, `rtrim`, `substr` (`substring`), `left`, `right`, `lpad`, `rpad`, `repeat`, `replace`, `translate`, `reverse`, `strpos` (`instr`), `position(x IN s)`, `contains`, `starts_with` (`prefix`), `ends_with` (`suffix`), `split_part`, `string_split` (`str_split`, `split`, `string_to_array`), `regexp_matches` (`regexp_like`), `regexp_extract`, `regexp_replace`, `ascii`, `chr`, `hex` (`to_hex`), `from_hex`, `md5`, `encode`, `decode` |
 | Numbers | `abs`, `ceil` (`ceiling`), `floor`, `round`, `round_even` (`roundbankers`), `trunc`, `sign`, `mod`, `power` (`pow`), `sqrt`, `cbrt`, `exp`, `ln`, `log`, `log10`, `log2`, `pi`, `degrees`, `radians`, `sin`, `cos`, `tan`, `cot`, `asin`, `acos`, `atan`, `atan2`, `sinh`, `cosh`, `tanh`, `asinh`, `acosh`, `atanh`, `gcd` (`greatest_common_divisor`), `lcm` (`least_common_multiple`), `xor`, `isnan`, `isinf`, `isfinite` |
-| Dates and times | `current_date` (`today`), `current_timestamp` (`now`), `extract(part FROM d)`, `date_part` (`datepart`), `year`, `quarter`, `month`, `week` (`weekofyear`), `day`, `dayofweek` (`weekday`, `dow`), `isodow`, `dayofyear` (`doy`), `hour`, `minute`, `second`, `millisecond`, `microsecond`, `epoch`, `epoch_ms`, `dayname`, `monthname`, `last_day`, `date_trunc`, `time_bucket`, `date_diff(unit, start, end)` (`datediff`), `date_diff_days(end, start)`, `date_add`, `date_add_days`, `make_date`, `make_time`, `make_timestamp`, `to_timestamp`, `strftime`, `strptime`, `try_strptime`, `ts AT TIME ZONE z` (`timezone(z, ts)`) |
+| Dates and times | `current_date` (`today`), `current_timestamp` (`now`, `get_current_timestamp`, `transaction_timestamp`), `localtimestamp` (`current_localtimestamp`), `extract(part FROM d)`, `date_part` (`datepart`), `year`, `quarter`, `month`, `week` (`weekofyear`), `isoyear`, `yearweek`, `day`, `dayofweek` (`weekday`, `dow`), `isodow`, `dayofyear` (`doy`), `hour`, `minute`, `second`, `millisecond`, `microsecond`, `epoch`, `epoch_ms`, `epoch_us`, `epoch_ns`, `dayname`, `monthname`, `last_day`, `date_trunc`, `time_bucket`, `date_diff(unit, start, end)` (`datediff`), `date_diff_days(end, start)`, `date_add`, `date_add_days`, `make_date`, `make_time`, `make_timestamp`, `make_timestamp_ms`, `make_timestamp_ns`, `to_timestamp`, `strftime`, `strptime`, `try_strptime`, `ts AT TIME ZONE z` (`timezone(z, ts)`) |
 | Lists | `list_value` (`list_pack`), `list_transform` (`list_apply`, `array_transform`, `array_apply`, `apply`), `list_filter` (`array_filter`, `filter`), `len` (`list_length`, `array_length`, `cardinality`), `list_element` (`list_extract`, `array_extract`), `list_slice` (`array_slice`), `list_contains` (`list_has`, `array_contains`, `array_has`), `list_position` (`list_indexof`, `array_position`, `array_indexof`), `list_max`, `list_min`, `list_sum`, `list_avg`, `list_count`, `list_first`, `list_last`, `list_any_value`, `list_bool_and`, `list_bool_or`, `list_string_agg`, `list_aggregate` (`list_aggr`, `array_aggregate`, `array_aggr`, `aggregate`), `array_to_string`, `list_concat` (`list_cat`, `array_concat`, `array_cat`), `list_append` (`array_append`, `array_push_back`), `list_prepend(x, l)` (`array_prepend`), `array_push_front(l, x)`, `list_sort` (`array_sort`), `list_reverse_sort` (`array_reverse_sort`), `list_reverse` (`array_reverse`), `list_distinct` (`array_distinct`), `list_unique` (`array_unique`), `list_has_any` (`array_has_any`, `&&`), `list_has_all` (`array_has_all`, `@>`, `<@`), `list_intersect` (`array_intersect`), `list_zip` (`array_zip`), `flatten`, `range`, `generate_series`, `unnest` (`unlist`) |
 | Structs and maps | `struct_pack`, `struct_extract` (`struct_field`), `map`, `map_extract` (`element_at`), `map_contains`, `map_keys`, `map_values`, `map_entries`, `map_from_entries`, `cardinality` |
 | Any type | `coalesce`, `ifnull` (`nvl`), `nullif`, `if` (`iff`), `greatest`, `least`, `typeof`, `version` |
@@ -624,11 +659,15 @@ is special about some of them.
   The instant is captured once when a statement is planned, so every call in
   one statement returns the same value and collecting the same `Query` object
   again repeats it (querying a `VIEW` or calling `sql()` again captures a fresh
-  instant). Unquoted `current_date` and `current_timestamp` resolve to a column
+  instant). `localtimestamp` (`current_localtimestamp()`) is the same time as a `TIMESTAMP`
+  without a zone. The time zone of a session is always UTC, also if the computer has
+  another one; write `now() AT TIME ZONE 'Europe/Berlin'` for the time of a place.
+  Unquoted `current_date`, `current_timestamp` and `localtimestamp` resolve to a column
   or alias of that name when one is in scope, matching DuckDB.
 - `extract(...)`, `date_part(...)`, and the scalar functions `dayofweek`
   (`weekday`), `isodow`, `dayofyear`, `week` (`weekofyear`, ISO 8601),
-  `quarter`, and `epoch` work on dates and timestamps. `hour`, `minute`, `second`
+  `quarter`, and `epoch` work on dates and timestamps. So do `isoyear`, the year that the
+  week belongs to, and `yearweek`, which has both: 1 January 2021 is in week 202053. `hour`, `minute`, `second`
   and `epoch` also work on `TIME`. `date_trunc` supports `'week'` (Monday) and
   `'quarter'` in addition to `'year'`, `'month'`, `'day'`, `'hour'`, `'minute'`,
   and `'second'`; SQL `extract`, `date_part`, and `date_trunc` accept plural unit
@@ -660,7 +699,11 @@ is special about some of them.
 - `to_timestamp(seconds)` returns a UTC `TIMESTAMPTZ`. `epoch_ms(n)` turns
   milliseconds into a `TIMESTAMP`, and `epoch_ms(ts)` turns a timestamp into
   milliseconds. It rounds down, as other conversions do; DuckDB rounds a
-  timestamp to the nearest millisecond.
+  timestamp to the nearest millisecond. `epoch_us(ts)` and `epoch_ns(ts)` give
+  microseconds and nanoseconds, and all three also take a `TIME` or an `INTERVAL`.
+  `make_timestamp_ms(n)` is another name for `epoch_ms(n)`, and `make_timestamp_ns(n)`
+  gives a `TIMESTAMP_NS`.
+- A `DATE` plus a `TIME`, in either order, is a `TIMESTAMP`.
 - `time_bucket(INTERVAL '15 minutes', ts)` returns the start of the bucket. As in
   DuckDB, buckets of months count from January 2000 and all others from Monday,
   3 January 2000. `time_bucket(INTERVAL 1 DAY, ts, 'Europe/Berlin')` counts them in the
@@ -716,10 +759,9 @@ is special about some of them.
   cast to `INTERVAL`, and a text constant can. Beside a length, such a constant is one, too, as
   in `x > '1.5 seconds'`, with all digits up to nanoseconds. `INTERVAL '...'` has microseconds.
 
-Not supported yet: unquoted columns named `current_date` or
-`current_timestamp` in ambiguous joins, compound `ORDER BY` expressions, or
-post-aggregation scopes (quote them as `"current_date"` / `"current_timestamp"`
-so they never fall back to the clock); dates outside the microsecond timestamp
+Not supported yet: unquoted columns named `current_date`, `current_timestamp` or
+`localtimestamp` in compound `ORDER BY` expressions or post-aggregation scopes (quote
+them, as in `"current_date"`, so they never fall back to the clock); dates outside the microsecond timestamp
 range in string-literal `date_diff` or sub-day `INTERVAL` folding.
 
 ### Strings and patterns

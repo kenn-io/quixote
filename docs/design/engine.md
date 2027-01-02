@@ -688,7 +688,10 @@ batch that a query reads.
 
 The numbers must earn their memory. `TextEntries::WorthKeeping` has the limits for a
 dictionary, and all numbers and dictionaries of a table together take at most a tenth of
-it, the longest texts first. That is decided when the rows of a statement are all there.
+it, the longest texts first. Beyond that, a column keeps numbers that take at most 2/7
+of its own texts and offsets: 2 bytes beside 3 characters. Without this, a table of
+one or two narrow columns had no numbers, and a grouping was four times faster once it had
+one more column. That is decided when the rows of a statement are all there.
 Until then the numbers are memory that the query gives up before anything fails
 (`BudgetState::AddSpare`). A sort writes texts only, because its rows mix dictionaries.
 
@@ -743,13 +746,35 @@ and escaping projection output need their own complete bounds.
 
 On a successful stream pull, atomically transfer the delivered allocation's
 charge from that query's working bytes to H. Its active reservation, Q or a
-certified prepared bound, stays in A for continued work. Transfer only
+certified prepared bound, stays in A for continued work, unless it is idle. Transfer only
 independently owned, export-ready storage. Count full retained allocations once
 across aliases and slices, and materialize if output shares mutable working
 storage. The query can reuse its freed working capacity immediately, without
 waiting for the caller to release earlier batches. Consumer backpressure is
 waiting for the next pull from a bounded queue, never for exported-buffer
 release.
+
+**Who does nothing keeps only what it uses.** A stream is idle when no context has anything to do
+and nobody reads: its output is full, and its reader may never come back. If a request does not fit,
+idle streams return their unused reservation, no more of them than it takes, and none if that is not
+enough. So a stream alone keeps its reservation.
+
+- A stream takes the whole back before a context of it runs again. Finished batches are delivered without
+  that. It waits for active queries and comes before queued ones.
+- A new stream must leave room for the largest amount that one idle stream has to take back, unless the two
+  can never fit together. So a stream can go on, whatever was started after it, unless several of them begin
+  with little and keep much later. To count what they may keep later would admit no more of them than
+  without this. Queries that end by themselves need not leave that room.
+- If all other reservations belong to idle streams and the whole is still not free, the stream goes on with what
+  is there. An allocation beyond that takes more as soon as it is free, or fails with `ResourceLimit`.
+- The thread that waits cannot read at the same time. So streams that it has read last are idle at once, and
+  those of other threads after 30 seconds without a read. Their readers can come back before, and a stream can
+  then need its whole reservation, for example for the later part of a `UNION ALL`. If more of them had begun than fit, one could
+  fail that would only have waited otherwise. So threads with a stream each are admitted as if nothing was returned.
+- Of several streams that want to go on, each that fits does. Only if none of the others runs or will be read does the oldest
+  go on with what is there.
+- If only readers can free memory and none has read for 30 seconds, a queued request fails with `ResourceLimit` and
+  names the open results. It never waits for ever. The thread that waits looks at both times, so there is no timer.
 
 **H + A may exceed R after streaming handoffs, and H itself may exceed R.**
 `Runtime.memory_limit` governs admission and active working reservations, not a

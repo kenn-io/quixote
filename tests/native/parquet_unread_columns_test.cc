@@ -5,12 +5,18 @@
 #include <string>
 #include <utility>
 #include <vector>
+#if !defined(_WIN32)
+#include <fcntl.h>
+#include <sys/resource.h>
+#include <unistd.h>
+#endif
 
 #include "parquet_field_ids.h"
 #include "parquet_pages.h"
 #include "quixote/sql.h"
 #include "run_test.h"
 #include "runtime_factory.h"
+#include "sql/catalog.h"
 
 using namespace quixote;
 using namespace quixote::test;
@@ -21,8 +27,8 @@ using Lines = std::vector<std::string>;
 using Repetition = format::FieldRepetitionType;
 const std::string kUnread = "cannot read the Parquet column 'x'", kAmbiguous = "ambiguous column reference";
 
-PageColumn Wide(const std::string& name = "x") {
-  auto type = PageType(name, format::Type::FIXED_LEN_BYTE_ARRAY, true);
+PageColumn Wide(const std::string& name = "x", bool nullable = true) {
+  auto type = PageType(name, format::Type::FIXED_LEN_BYTE_ARRAY, nullable);
   type.__set_type_length(32);
   type.__set_converted_type(format::ConvertedType::DECIMAL);
   type.__set_precision(70);
@@ -146,8 +152,22 @@ void NoStarLeavesItOut() {
     tables.Unread(query);
   const auto described = Rows(*tables.session.Execute("DESCRIBE t").table);
   CHECK(described.size() == 3);
-  const std::string columns[] = {"i|int64", "x|FIXED_LEN_BYTE_ARRAY(32) with the annotation DECIMAL (cannot be read)", "s|utf8"};
-  for (size_t i = 0; i < 3; ++i) CHECK(described[i].starts_with(columns[i]));
+  const std::string columns[] = {"i|int64|YES|", "x|FIXED_LEN_BYTE_ARRAY(32) with the annotation DECIMAL (cannot be read)|YES|", "s|utf8|YES|"};
+  for (size_t i = 0; i < 3; ++i) CHECK(described[i] == columns[i]);
+  tables.Is("SELECT column_name, CAST(ordinal_position AS BIGINT), data_type, is_nullable "
+            "FROM information_schema.columns WHERE table_name = 't' ORDER BY ordinal_position",
+            {"i|1|int64|YES",
+             "x|2|FIXED_LEN_BYTE_ARRAY(32) with the annotation DECIMAL (cannot be read)|YES",
+             "s|3|utf8|YES"});
+  // A required (non-nullable) unread Parquet column reports is_nullable = 'NO' in both DESCRIBE and information_schema.
+  {
+    Tables required(Made(Wide("x", false)));
+    CHECK(Rows(*required.session.Execute("DESCRIBE t").table)[1] ==
+          "x|FIXED_LEN_BYTE_ARRAY(32) with the annotation DECIMAL (cannot be read)|NO|");
+    required.Is("SELECT column_name, CAST(ordinal_position AS BIGINT), is_nullable "
+                "FROM information_schema.columns WHERE table_name = 't' ORDER BY ordinal_position",
+                {"i|1|YES", "x|2|NO", "s|3|YES"});
+  }
   tables.Is("SELECT u.* FROM t JOIN u USING (i)", {"1|7"});
   tables.Is("SELECT * EXCLUDE (t.x, s) FROM t JOIN u USING (i)", {"1|7"});
   tables.Is("SELECT * EXCLUDE (a.x, b.x, s) FROM t AS a, t AS b WHERE a.i + b.i = 6", {"3|3"});
@@ -235,12 +255,282 @@ void AllFilesHaveTheSameColumns() {
 
 void ARegisteredFileThatChanges() {
   Tables tables;
+  const std::string info_sql =
+      "SELECT column_name, data_type, is_nullable FROM information_schema.columns "
+      "WHERE table_name = 't' ORDER BY ordinal_position";
+  const Lines before = {
+      "i|int64|YES",
+      "x|FIXED_LEN_BYTE_ARRAY(32) with the annotation DECIMAL (cannot be read)|YES",
+      "s|utf8|YES",
+  };
   for (int i = 0; i < 2; ++i) {
     tables.Is("SELECT sum(i) AS n FROM t", {"6"});
     tables.Unread("SELECT * FROM t");
+    tables.Is(info_sql, before);
   }
   Save(tables.dir / "t", *Made(Numbers("x", {4, 5, 6})));
   tables.Is("SELECT * FROM t WHERE i = 2", {"2|5|b"});
+  const Lines after = {
+      "i|int64|YES",
+      "x|int64|YES",
+      "s|utf8|YES",
+  };
+  CHECK(Rows(*tables.session.Execute("DESCRIBE t").table) ==
+        Lines({"i|int64|YES|", "x|int64|YES|", "s|utf8|YES|"}));
+  tables.Is(info_sql, after);
+  // If the file disappears after registration, information_schema falls back to registration metadata.
+  std::filesystem::remove(tables.dir / "t");
+  tables.Is(info_sql, before);
+}
+
+void MultiFileUnreadNullability() {
+  Tables tables;
+  tables.Put("req", Made(Wide("x", false)));
+  tables.Put("opt", Made(Wide("x", true)));
+  RegisterParquet(tables.session, "req_opt", {tables.Path("req"), tables.Path("opt")});
+  RegisterParquet(tables.session, "opt_req", {tables.Path("opt"), tables.Path("req")});
+  RegisterParquet(tables.session, "req_req", {tables.Path("req"), tables.Path("req")});
+  for (const std::string name : {"req_opt", "opt_req"}) {
+    CHECK(Rows(*tables.session.Execute("DESCRIBE " + name).table) ==
+          Lines({"i|int64|YES|", "x|FIXED_LEN_BYTE_ARRAY(32) with the annotation DECIMAL (cannot be read)|YES|", "s|utf8|YES|"}));
+    tables.Is("SELECT column_name, data_type, is_nullable FROM information_schema.columns "
+              "WHERE table_name = '" + name + "' ORDER BY ordinal_position",
+              {"i|int64|YES", "x|FIXED_LEN_BYTE_ARRAY(32) with the annotation DECIMAL (cannot be read)|YES", "s|utf8|YES"});
+  }
+  CHECK(Rows(*tables.session.Execute("DESCRIBE req_req").table) ==
+        Lines({"i|int64|YES|", "x|FIXED_LEN_BYTE_ARRAY(32) with the annotation DECIMAL (cannot be read)|NO|", "s|utf8|YES|"}));
+  tables.Is("SELECT column_name, data_type, is_nullable FROM information_schema.columns "
+            "WHERE table_name = 'req_req' ORDER BY ordinal_position",
+            {"i|int64|YES", "x|FIXED_LEN_BYTE_ARRAY(32) with the annotation DECIMAL (cannot be read)|NO", "s|utf8|YES"});
+}
+
+void ViewAndTableShareInformationSchemaMetadata() {
+  const auto int_file = Made(Numbers("x", {1, 2, 3}));
+  const auto text_file = Made(Texts("x", {"p", "q", "r"}, Coding::Plain, true));
+  Tables tables(int_file);
+  tables.session.Execute("CREATE VIEW a_view AS SELECT * FROM t");
+  tables.session.Execute("CREATE VIEW z_view AS SELECT * FROM t");
+  // Now replace `t` so `x` changes type from int64 to utf8; both views (before and after `t`
+  // in catalog order) must agree with `t` in the same information_schema.columns query.
+  Save(tables.dir / "t", *text_file);
+  const Lines expected = {
+      "a_view|i|int64", "a_view|x|utf8", "a_view|s|utf8",
+      "t|i|int64", "t|x|utf8", "t|s|utf8",
+      "z_view|i|int64", "z_view|x|utf8", "z_view|s|utf8",
+  };
+  tables.Is("SELECT table_name, column_name, data_type FROM information_schema.columns "
+            "WHERE table_name IN ('a_view', 't', 'z_view') "
+            "ORDER BY table_name, ordinal_position",
+            expected);
+  // Also verify agreement when the same statement reads `t` directly alongside information_schema.columns.
+  tables.Is("SELECT c.table_name, c.column_name, c.data_type "
+            "FROM information_schema.columns c "
+            "WHERE c.table_name IN ('a_view', 't', 'z_view') "
+            "  AND EXISTS (SELECT 1 FROM t WHERE t.x = 'p') "
+            "ORDER BY c.table_name, c.ordinal_position",
+            expected);
+
+  // Now wrap the real Parquet scan hook so `t` is replaced on disk immediately after the first
+  // metadata inspection. Within one statement, a_view, t, and z_view must all keep the first
+  // inspected int64 schema from the shared statement metadata cache.
+  const auto original_hooks = detail::CatalogAccess::Get(tables.session)->GetFormatHooks("parquet");
+  struct HookGuard {
+    Session& session;
+    detail::FileFormatSqlHooks hooks;
+    ~HookGuard() { detail::CatalogAccess::SetFormatHooks(session, "parquet", std::move(hooks)); }
+  } hook_guard{tables.session, original_hooks};
+
+  int scan_calls = 0;
+  bool swap_after_first = false;
+  detail::FileFormatSqlHooks wrapped = original_hooks;
+  wrapped.scan = [&](const Session& s, const std::vector<std::string>& paths,
+                     const detail::FileScanOptions& opts) -> Query {
+    Query q = original_hooks.scan(s, paths, opts);
+    if (paths.size() == 1 && paths[0] == tables.Path("t")) {
+      ++scan_calls;
+      if (swap_after_first && scan_calls == 1) Save(tables.dir / "t", *text_file);
+    }
+    return q;
+  };
+  detail::CatalogAccess::SetFormatHooks(tables.session, "parquet", std::move(wrapped));
+
+  Save(tables.dir / "t", *int_file);
+  scan_calls = 0;
+  swap_after_first = true;
+  const Lines int_expected = {
+      "a_view|i|int64", "a_view|x|int64", "a_view|s|utf8",
+      "t|i|int64", "t|x|int64", "t|s|utf8",
+      "z_view|i|int64", "z_view|x|int64", "z_view|s|utf8",
+  };
+  tables.Is("SELECT table_name, column_name, data_type FROM information_schema.columns "
+            "WHERE table_name IN ('a_view', 't', 'z_view') "
+            "ORDER BY table_name, ordinal_position",
+            int_expected);
+  CHECK(scan_calls == 1);
+
+  // If `t` is replaced between metadata inspection and planning a real scan of `t` in the same
+  // statement, planning must reject the schema mismatch instead of mixing old metadata with new rows.
+  Save(tables.dir / "t", *int_file);
+  scan_calls = 0;
+  swap_after_first = true;
+  tables.Refuses("SELECT c.table_name, c.column_name, c.data_type "
+                 "FROM information_schema.columns c "
+                 "WHERE c.table_name = 't' AND EXISTS (SELECT 1 FROM t WHERE t.i > 0)",
+                 "schema changed during statement planning", ErrorCode::IO);
+  CHECK(scan_calls == 2);
+
+  // If `t` is unavailable on the first inspection and reappears with a different schema later in
+  // the same statement, repeated metadata lookups stay consistent on fallback metadata (without
+  // re-probing the file) and a real scan rejects the schema mismatch.
+  bool restore_text_after_failure = false;
+  detail::FileFormatSqlHooks fail_hooks = original_hooks;
+  fail_hooks.scan = [&](const Session& s, const std::vector<std::string>& paths,
+                        const detail::FileScanOptions& opts) -> Query {
+    if (paths.size() == 1 && paths[0] == tables.Path("t")) {
+      ++scan_calls;
+      if (restore_text_after_failure && scan_calls == 1) {
+        Save(tables.dir / "t", *text_file);
+        throw EngineError(ErrorCode::IO, "transiently unavailable");
+      }
+    }
+    return original_hooks.scan(s, paths, opts);
+  };
+  detail::CatalogAccess::SetFormatHooks(tables.session, "parquet", std::move(fail_hooks));
+
+  Save(tables.dir / "t", *int_file);
+  scan_calls = 0;
+  restore_text_after_failure = true;
+  tables.Is("SELECT c1.table_name, c1.column_name, c1.data_type "
+            "FROM information_schema.columns c1 "
+            "JOIN information_schema.columns c2 "
+            "  ON c1.table_name = c2.table_name AND c1.column_name = c2.column_name "
+            "  AND c1.data_type = c2.data_type "
+            "WHERE c1.table_name IN ('a_view', 't', 'z_view') "
+            "ORDER BY c1.table_name, c1.ordinal_position",
+            int_expected);
+  CHECK(scan_calls == 1);
+
+  Save(tables.dir / "t", *int_file);
+  scan_calls = 0;
+  restore_text_after_failure = true;
+  tables.Refuses("SELECT c.table_name, c.column_name, c.data_type "
+                 "FROM information_schema.columns c "
+                 "WHERE c.table_name = 't' AND EXISTS (SELECT 1 FROM t WHERE t.i > 0)",
+                 "schema changed during statement planning", ErrorCode::IO);
+  CHECK(scan_calls == 2);
+
+  // Also cover direct table inspection failing first (no view preceding the table in catalog order).
+  tables.session.Execute("DROP VIEW a_view");
+  tables.session.Execute("DROP VIEW z_view");
+  Save(tables.dir / "t", *int_file);
+  scan_calls = 0;
+  restore_text_after_failure = true;
+  tables.Is("SELECT c1.table_name, c1.column_name, c1.data_type "
+            "FROM information_schema.columns c1 "
+            "JOIN information_schema.columns c2 "
+            "  ON c1.table_name = c2.table_name AND c1.column_name = c2.column_name "
+            "  AND c1.data_type = c2.data_type "
+            "WHERE c1.table_name = 't' "
+            "ORDER BY c1.ordinal_position",
+            {"t|i|int64", "t|x|int64", "t|s|utf8"});
+  CHECK(scan_calls == 1);
+
+  Save(tables.dir / "t", *int_file);
+  scan_calls = 0;
+  restore_text_after_failure = true;
+  tables.Refuses("SELECT c.table_name, c.column_name, c.data_type "
+                 "FROM information_schema.columns c "
+                 "WHERE c.table_name = 't' AND EXISTS (SELECT 1 FROM t WHERE t.i > 0)",
+                 "schema changed during statement planning", ErrorCode::IO);
+  CHECK(scan_calls == 2);
+}
+
+void PrimaryKeySpellingFollowsInspectedParquetSchema() {
+  Tables tables;
+  const auto initial = MakeFile({Numbers("OrderId", {1, 2, 3}), Numbers("SubKey", {10, 20, 30}),
+                                 Texts("v", {"a", "b", "c"}, Coding::Plain, true)});
+  const auto recased = MakeFile({Numbers("ORDERID", {1, 2, 3}), Numbers("subkey", {10, 20, 30}),
+                                 Texts("v", {"a", "b", "c"}, Coding::Plain, true)});
+  tables.Put("orders", initial);
+  tables.session.DeclarePrimaryKey("orders", {"OrderId", "SubKey"});
+
+  // Rewrite the file with different letter case; key_column_usage must follow the inspected spelling
+  // and join cleanly against information_schema.columns.
+  Save(tables.dir / "orders", *recased);
+  tables.Is("SELECT column_name, CAST(ordinal_position AS BIGINT) FROM information_schema.key_column_usage "
+            "WHERE table_name = 'orders' ORDER BY ordinal_position",
+            {"ORDERID|1", "subkey|2"});
+  tables.Is("SELECT k.column_name, c.data_type, CAST(k.ordinal_position AS BIGINT) "
+            "FROM information_schema.key_column_usage k "
+            "JOIN information_schema.columns c "
+            "  ON k.table_name = c.table_name AND k.column_name = c.column_name "
+            "WHERE k.table_name = 'orders' ORDER BY k.ordinal_position",
+            {"ORDERID|int64|1", "subkey|int64|2"});
+
+  // When a rewritten file contains case-ambiguous duplicates (both ORDERID and orderid),
+  // key_column_usage must deterministically preserve the declared key name regardless of column order.
+  const auto ambig_upper_first = MakeFile({Numbers("ORDERID", {1, 2, 3}), Numbers("orderid", {4, 5, 6}),
+                                           Numbers("subkey", {10, 20, 30})});
+  const auto ambig_lower_first = MakeFile({Numbers("orderid", {4, 5, 6}), Numbers("ORDERID", {1, 2, 3}),
+                                           Numbers("subkey", {10, 20, 30})});
+  Save(tables.dir / "orders", *ambig_upper_first);
+  tables.Is("SELECT column_name, CAST(ordinal_position AS BIGINT) FROM information_schema.key_column_usage "
+            "WHERE table_name = 'orders' ORDER BY ordinal_position",
+            {"OrderId|1", "subkey|2"});
+  Save(tables.dir / "orders", *ambig_lower_first);
+  tables.Is("SELECT column_name, CAST(ordinal_position AS BIGINT) FROM information_schema.key_column_usage "
+            "WHERE table_name = 'orders' ORDER BY ordinal_position",
+            {"OrderId|1", "subkey|2"});
+
+  // When inspection fails (file removed), key_column_usage falls back to the registered spelling.
+  std::filesystem::remove(tables.dir / "orders");
+  tables.Is("SELECT column_name, CAST(ordinal_position AS BIGINT) FROM information_schema.key_column_usage "
+            "WHERE table_name = 'orders' ORDER BY ordinal_position",
+            {"OrderId|1", "SubKey|2"});
+}
+
+void ManyRegisteredParquetFilesBoundOpenHandles() {
+  Tables tables;
+  const auto initial_file = Made(Numbers("x", {1, 2, 3}));
+  const auto updated_file = Made(Texts("x", {"u", "v", "w"}, Coding::Plain, true));
+  constexpr int kFiles = 40;
+  for (int i = 0; i < kFiles; ++i) {
+    const std::string name = "many_" + std::string(i < 10 ? "0" : "") + std::to_string(i);
+    Save(tables.dir / name, *initial_file);
+    RegisterParquet(tables.session, name, {(tables.dir / name).string()});
+  }
+  for (int i = 0; i < kFiles; ++i) {
+    const std::string name = "many_" + std::string(i < 10 ? "0" : "") + std::to_string(i);
+    Save(tables.dir / name, *updated_file);
+  }
+#if !defined(_WIN32)
+  struct NofileGuard {
+    bool active = false;
+    rlimit saved{};
+    ~NofileGuard() {
+      if (active) ::setrlimit(RLIMIT_NOFILE, &saved);
+    }
+  } guard;
+  rlimit cur{};
+  if (::getrlimit(RLIMIT_NOFILE, &cur) == 0) {
+    int probe = ::open("/dev/null", O_RDONLY | O_CLOEXEC);
+    int max_fd = probe >= 0 ? probe : 16;
+    if (probe >= 0) ::close(probe);
+    const rlim_t tight = static_cast<rlim_t>(max_fd + 16);
+    if (tight < cur.rlim_cur && tight <= cur.rlim_max) {
+      rlimit next = cur;
+      next.rlim_cur = tight;
+      if (::setrlimit(RLIMIT_NOFILE, &next) == 0) {
+        guard.saved = cur;
+        guard.active = true;
+      }
+    }
+  }
+#endif
+  // All 40 replaced files must be inspected as utf8 without exhausting file handles.
+  tables.Is("SELECT count(*) FROM information_schema.columns "
+            "WHERE table_name LIKE 'many_%' AND column_name = 'x' AND data_type = 'utf8'",
+            {std::to_string(kFiles)});
 }
 }  // namespace
 
@@ -256,4 +546,8 @@ int main() {
   RUN(NobodyReadsItForNothing());
   RUN(AllFilesHaveTheSameColumns());
   RUN(ARegisteredFileThatChanges());
+  RUN(MultiFileUnreadNullability());
+  RUN(ViewAndTableShareInformationSchemaMetadata());
+  RUN(PrimaryKeySpellingFollowsInspectedParquetSchema());
+  RUN(ManyRegisteredParquetFilesBoundOpenHandles());
 }

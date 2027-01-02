@@ -1,10 +1,12 @@
-"""Link the Python module so that the functions that a start runs lie side by side.
+"""Link the Python module, or the program quixote, so that the functions that a start runs lie side by side.
 
     link_start_first.py OBJCOPY OBJDUMP PACKAGE LINK-COMMAND...
 
-CMake calls this in place of the linker if QUIXOTE_START_TOGETHER is on, as in the Linux wheels. The first import and query after a
-machine has started read the library from the disk. Linux reads 128 KB around each place that is touched, and the functions of a start
-are all over the file.
+PACKAGE is the folder with the Python files of the package, or - for the program.
+
+CMake calls this in place of the linker if QUIXOTE_START_TOGETHER is on, as for the Linux wheels and the program of a release. The
+first import and query after a machine has started read the library from the disk. Linux reads 128 KB around each place that is
+touched, and the functions of a start are all over the file.
 
 So this links once and runs a few typical queries, with a breakpoint on each function. Then it gives the sections of the
 functions that ran a name that linkers keep together, in copies of the object files, and links those. The code is the same, only
@@ -28,8 +30,9 @@ import sys
 import tempfile
 import time
 
-# What the package does in most programs. Code that runs here lies together, and all other code is where it was. With one thread, so that
-# the same functions run each time and two builds of one source are the same. Some 100 that only several threads need are left out.
+# What people do with the package and the program. Code that runs here lies together, and all other code is where it was. With one
+# thread, so that the same functions run each time and two builds of one source are the same. Some 100 that only several threads need
+# are left out.
 QUERIES = """
 SELECT 1 AS one
 SELECT count(*) FROM trips
@@ -42,23 +45,27 @@ SELECT z.borough, sum(t.fare) AS s FROM trips AS t JOIN zones AS z ON t.zone = z
 SELECT zone, at, row_number() OVER (PARTITION BY zone ORDER BY at) AS n FROM trips ORDER BY zone, n LIMIT 10
 WITH best AS (SELECT zone, max(fare) AS fare FROM trips GROUP BY zone) SELECT t.* FROM trips AS t JOIN best USING (zone, fare)
 """
-PROGRAM = f"""
-import os, sys
+PROGRAM = """
+import sys
 import quixote as qe
-os.chdir(sys.argv[1])
-with qe.Runtime(cpu_threads=1, spill_directory=".") as runtime, qe.Session(runtime) as session:
-    if sys.argv[2] == "write":
-        for part in range(3):
-            session.sql(f"SELECT range % 11 AS zone, 'name ' || range % 97 AS name, range * 0.25e0 AS fare, range % 31 * 0.5e0 AS distance, "
-                        f"TIMESTAMP '2024-01-01' + INTERVAL '1 minute' * range AS at, DATE '2024-01-01' + (range // 1440)::INTEGER AS day "
-                        f"FROM range({{part}} * 3000, ({{part}} + 1) * 3000)").write_parquet(f"trips_{{part}}.parquet")
-    else:
-        session.execute("CREATE VIEW trips AS SELECT * FROM read_parquet('trips_*.parquet')")
-        session.execute("CREATE TABLE zones AS SELECT range AS zone, 'borough ' || range % 3 AS borough FROM range(11)")
-        for query in {QUERIES.strip().splitlines()!r}:
-            result = session.sql(query).collect()
+with qe.Runtime(cpu_threads=1, spill_directory=sys.argv[1]) as runtime, qe.Session(runtime) as session:
+    for statement in sys.argv[3:]:
+        if statement.startswith(("COPY", "CREATE")):
+            session.execute(statement)
+        else:
+            result = session.sql(statement).collect()
             print(result.schema.names, len(list(result.rows())))
 """
+
+
+def statements(folder):
+    """The statements that write the files for the queries, and the queries with what they need."""
+    write = [f"COPY (SELECT range % 11 AS zone, 'name ' || range % 97 AS name, range * 0.25e0 AS fare, range % 31 * 0.5e0 AS distance, "
+             f"TIMESTAMP '2024-01-01' + INTERVAL '1 minute' * range AS at, DATE '2024-01-01' + (range // 1440)::INTEGER AS day "
+             f"FROM range({part} * 3000, ({part} + 1) * 3000)) TO '{folder}/trips_{part}.parquet'" for part in range(3)]
+    read = [f"CREATE VIEW trips AS SELECT * FROM read_parquet('{folder}/trips_*.parquet')",
+            "CREATE TABLE zones AS SELECT range AS zone, 'borough ' || range % 3 AS borough FROM range(11)", *QUERIES.strip().splitlines()]
+    return write, read
 
 
 class Unable(Exception):
@@ -91,14 +98,15 @@ class Tracer:
         part = (ctypes.c_uint64 * 2)(ctypes.addressof(values), ctypes.sizeof(values))
         self.call(request, thread, 1, ctypes.addressof(part))  # 1 are the general registers.
 
-    def run(self, command, environment, library, places):
-        """The entries of `places`, by offset in the file `library`, at which the command has been."""
+    def run(self, command, environment, image, places, library):
+        """The entries of `places`, by offset in the file `library`, at which the command has been. It uses `image`, a copy of that."""
         original = library.read_bytes()
         changed = bytearray(original)
         for place in places:
             changed[place:place + len(self.breakpoint)] = self.breakpoint
-        library.unlink()  # It can be a link to the library itself.
-        library.write_bytes(changed)
+        image.unlink()  # It can be a link to the library itself.
+        image.write_bytes(changed)
+        image.chmod(0o755)
         process = os.fork()
         if not process:
             try:
@@ -132,7 +140,7 @@ class Tracer:
                     mapped = mapped or [
                         (int(start, 16), int(end, 16), int(words[2], 16))
                         for words in (line.split(maxsplit=5) for line in Path(f"/proc/{process}/maps").read_text().splitlines())
-                        if words[-1] == str(library) for start, end in [words[0].split("-")]]
+                        if words[-1] == str(image) for start, end in [words[0].split("-")]]
                     place = next((at - start + offset for start, end, offset in mapped if start <= at < end), None)
                     if place not in places:
                         raise Unable(f"a breakpoint at {at:#x} is none of ours")
@@ -172,19 +180,27 @@ def record(library, package):
     """The names of the functions that run in a start."""
     with tempfile.TemporaryDirectory(prefix="quixote-start-") as folder:
         folder = Path(folder).resolve()
-        copy = folder / "quixote"
-        copy.mkdir()
-        for source in package.glob("*.py"):
-            (copy / source.name).symlink_to(source.resolve())
-        module = copy / library.name
-        module.symlink_to(library.resolve())
-        environment = {"PYTHONPATH": str(folder), "PYTHONDONTWRITEBYTECODE": "1", "PATH": os.environ.get("PATH", "")}
-        command = [sys.executable, "-S", "-P", "-c", PROGRAM, str(folder)]
-        written = subprocess.run([*command, "write"], env=environment, capture_output=True, text=True)
+        write, read = statements(folder)
+        environment = {"PATH": os.environ.get("PATH", "")}
+        if package:
+            copy = folder / "quixote"
+            copy.mkdir()
+            for source in package.glob("*.py"):
+                (copy / source.name).symlink_to(source.resolve())
+            image = copy / library.name
+            environment |= {"PYTHONPATH": str(folder), "PYTHONDONTWRITEBYTECODE": "1"}
+            command = [sys.executable, "-S", "-P", "-c", PROGRAM, str(folder)]
+            write, calls = [*command, "write", *write], [[*command, "read", *read]]
+        else:
+            image = folder / library.name
+            command = [str(image), "--threads", "1", "--temp-directory", str(folder)]
+            write, calls = [*command, *write], [[*command, *read], *([*command, "--format", name, read[2]] for name in ("csv", "jsonl"))]
+        image.symlink_to(library.resolve())
+        written = subprocess.run(write, env=environment, capture_output=True, text=True)
         if written.returncode:
-            raise Unable("the package does not work here: " + written.stderr.strip()[-500:])
+            raise Unable(f"the {'package' if package else 'program'} does not work here: " + written.stderr.strip()[-500:])
         places = functions(library)
-        reached = Tracer().run([*command, "read"], environment, module, places)
+        reached = set().union(*(Tracer().run(call, environment, image, places, library) for call in calls))
         if not reached:
             raise Unable("no function of the library has run")
         return sorted(set().union(*(places[place] for place in reached)))
@@ -212,6 +228,7 @@ def sections_of(objdump, inputs, names):
 
 def main():
     objcopy, objdump, package, *command = sys.argv[1:]
+    package = None if package == "-" else Path(package)
     # A release has no names of functions. The first link keeps them, to find the functions.
     subprocess.run([word for word in command if word not in ("-s", "-Wl,-s", "-Wl,--strip-all")], check=True)
     began = time.monotonic()
@@ -223,10 +240,12 @@ def main():
         if word.endswith(".a") and "nanobind" not in word:
             for member in members(Path(word)):
                 key.update(member)
-    known = library.parent / "start_functions.txt"
+        elif not package:
+            key.update(Path(word).read_bytes())
+    known = library.parent / ("start_functions.txt" if package else "start_functions_program.txt")
     first, *names = (known.read_text().splitlines() if known.is_file() else None) or [""]
     if first != key.hexdigest():
-        names = record(library, Path(package))
+        names = record(library, package)
         known.write_text("\n".join([key.hexdigest(), *names]) + "\n")
     with tempfile.TemporaryDirectory(prefix="start-", dir=library.parent) as folder:
         folder = Path(folder)
