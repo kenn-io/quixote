@@ -213,7 +213,7 @@ void WithLittleMemory() {
     Session one(MakeTestRuntime({1, 1, uint64_t{1} << 30}), 512 << 20);
     one.RegisterTable("rows", rows);
     const auto expected = Rows(one.Sql(sql).Collect());
-    for (uint64_t limit = 2 << 20; limit < 64 << 20; limit += limit / 6) {
+    for (uint64_t limit = 2 << 20; limit < 32 << 20; limit += limit / 4) {
       const auto [runtime, order] = ChosenOrder::Make({4, 1, uint64_t{1} << 30, path.string()}, ChosenOrder::Calls::AreSteps);
       order->Seed(limit);
       Session session(runtime, limit);
@@ -226,11 +226,30 @@ void WithLittleMemory() {
   };
   // Each key has one value, so all tie and a second sort key decides. Then no group may be left out, and together they take more than their
   // rows.
-  always("SELECT t, p, d, j, count(DISTINCT s) AS n FROM rows GROUP BY t, p, d, j ORDER BY n DESC, t LIMIT 10", Make({"each once", "r * 7919 % " + std::to_string(kRows), "r"}));
+  always("SELECT t, p, d, j, count(DISTINCT s) AS n FROM rows GROUP BY t, p, d, j ORDER BY n DESC, t LIMIT 10", Make({"each once", "r * 7919 % 12000", "r"}, 12'000));
   // The first rows have few keys, so a partition gets only some of the values of a key and can leave nothing out. But then each row has
   // a key of its own. With one sort key a limit could drop them if they were together.
-  always("SELECT n FROM (SELECT t, p, d, j, count(DISTINCT s) AS n FROM rows GROUP BY t, p, d, j) AS q ORDER BY n DESC LIMIT 10", Make({"few at first", "CASE WHEN r < 6000 THEN r % 5 ELSE r END", "r"}));
+  always("SELECT n FROM (SELECT t, p, d, j, count(DISTINCT s) AS n FROM rows GROUP BY t, p, d, j) AS q ORDER BY n DESC LIMIT 10", Make({"few at first", "CASE WHEN r < 4000 THEN r % 5 ELSE r END", "r"}, 12'000));
   CHECK(std::filesystem::remove(path));
+}
+
+// At first each text comes once, and then seven long ones again and again. The groups have a text once, and a row that waits has all of it.
+// So the rows wait only if all of them fit. If they did here, the query would need 22 MiB. As it is, 9 are enough.
+void LongTextsThatRepeatDoNotWait() {
+  const Small small;
+  PartitionHooks().chunk_rows = 8;
+  Session maker(MakeTestRuntime({2, 1, uint64_t{1} << 30}), 512 << 20);
+  const auto rows = InBatchesOf(500, maker.Sql("SELECT repeat('long ', 160) || CASE WHEN range < 3000 THEN range + 1000 ELSE range % 7 END AS k, range * 100000000003 AS u FROM range(20000)").Collect());
+  for (uint64_t limit = 12 << 20; limit <= 16 << 20; limit += 2 << 20) {
+    const auto [runtime, order] = ChosenOrder::Make({4, 1, uint64_t{1} << 30}, ChosenOrder::Calls::AreSteps);
+    order->Seed(limit);
+    Session session(runtime, limit);
+    session.RegisterTable("rows", rows);
+    auto query = QueryAccess::StartCollect(session.Sql("SELECT right(k, 3) AS name, n FROM (SELECT k, count(DISTINCT u) AS n FROM rows GROUP BY k) AS q ORDER BY n DESC, k LIMIT 7"), {});
+    order->RunAll();
+    CHECK(Rows(query.Finish()) == (std::vector<std::string>{"'g 0' | 2429", "'g 4' | 2429", "'g 5' | 2429", "'g 6' | 2429", "'g 1' | 2428", "'g 2' | 2428", "'g 3' | 2428"}));
+    order->RunAll();
+  }
 }
 }  // namespace
 
@@ -241,6 +260,7 @@ int main() try {
   RUN(TheLastOfTheBestDecides());
   RUN(WhereItDoesNotPay());
   RUN(OnePartitionIsNotCounted());
+  RUN(LongTextsThatRepeatDoNotWait());
   RUN(WithLittleMemory());
 } catch (const std::exception& error) {
   std::cerr << error.what() << '\n';

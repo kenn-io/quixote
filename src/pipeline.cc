@@ -2191,11 +2191,12 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
           // which they go to disk. If any groups will do, only a few are made. And some aggregates, such as a median, keep values
           // beside the groups. These can take far more than the rows do, and after the input no partition goes to disk any more.
           // Tuples of a prefix come to one partition, and are grouped as they come. If only the prefixes with the most are wanted, they
-          // wait as well, because most of them need no group then.
+          // wait if they fit, because most of them need no group then. Else they do not: each row has the whole text of its prefix, and
+          // the groups have it once.
           const bool may_wait = cfg && (!divides || PrefixLimit()) && !Page() &&
               std::ranges::none_of(plan_->values, [](const auto& e) { return StoresBytes(e->op); });
           const bool all_fit = may_wait && RowsCanWait(cfg->first, g, GroupsStay(divides));
-          const bool rows_wait = all_fit || (may_wait && mostly_new && !spillable);
+          const bool rows_wait = all_fit || (may_wait && mostly_new && !spillable && !divides);
           if (spillable && !rows_wait && spill_->parallel_flush && headroom / groups_.size() >= numeric_headroom &&
               mostly_new && NumericPartitions::Supports(*plan_)) {
             // With one reusable table per context, smaller partitions bound
