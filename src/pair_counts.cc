@@ -235,7 +235,7 @@ std::optional<bool> PairCounts::Flush(std::span<GroupContext> groups) {
     end_ = std::max(end_, table.state->size() * kTables);
   }
   if (end_ > kOwnCounts) std::pmr::vector<std::atomic<int64_t>>(end_, resource_).swap(shared_);
-  flushed_.store(true, std::memory_order_release);
+  stage_.store(Stage::Count, std::memory_order_release);
   if (const auto& hook = AfterLastPairs()) hook();
   return true;
 }
@@ -262,32 +262,41 @@ std::optional<bool> PairCounts::Count(size_t context, size_t max_rows) {
     done += seen;
     if (!over) return false;
     c.part = SIZE_MAX;
-    if (counted_.fetch_add(1, std::memory_order_acq_rel) + 1 == parts_.partitions()) return true;
+    if (counted_.fetch_add(1, std::memory_order_acq_rel) + 1 == parts_.partitions()) {
+      stage_.store(Stage::AddUp, std::memory_order_release);
+      return true;
+    }
   }
   return false;
 }
 
-void PairCounts::Finish(std::pmr::vector<GroupContext>& to) {
-  const auto count = [&](size_t number) {
+std::optional<bool> PairCounts::AddUp() {
+  const auto place = next_table_.fetch_add(1, std::memory_order_relaxed);
+  if (place >= kTables) return {};
+  const auto counts = tables_[place].state->accumulators();
+  for (size_t key = 0; key < counts.size(); ++key) {
+    const auto number = key * kTables + place;
     uint64_t all = shared_.empty() ? 0 : static_cast<uint64_t>(shared_[number].load(std::memory_order_relaxed));
     bool missing = false;
     for (const auto& c : contexts_) {
       if (number < c.counts.size()) all += static_cast<uint64_t>(c.counts[number]);
       missing |= number < c.missing.size() && c.missing[number];
     }
-    return all + (missing && counts_missing_);
-  };
-  for (size_t t = 0; t < kTables; ++t) {
-    const auto counts = tables_[t].state->accumulators();
-    for (size_t key = 0; key < counts.size(); ++key) counts[key].count = count(key * kTables + t);
+    counts[key].count = all + (missing && counts_missing_);
   }
-  // A few keys go on in one batch.
-  if (keys_found_ <= kMostKeys)
+  // A few keys go on in one batch, and for these one context puts the tables together.
+  if (keys_found_ > kMostKeys) tables_[place].state->DropLookup();
+  return added_up_.fetch_add(1, std::memory_order_acq_rel) + 1 == kTables;
+}
+
+std::pmr::vector<GroupContext>& PairCounts::Finish() {
+  if (keys_found_ <= kMostKeys) {
     for (auto& table : std::span(tables_).subspan(1)) {
       tables_.front().state->Merge(*table.state, 0, table.state->size());
       table.Reset();
     }
-  for (auto& table : tables_) if (table.state) table.state->DropLookup();
-  to.swap(tables_);
+    tables_.front().state->DropLookup();
+  }
+  return tables_;
 }
 }  // namespace quixote::detail

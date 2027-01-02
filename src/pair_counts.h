@@ -70,13 +70,16 @@ class PairCounts {
   }
   std::optional<bool> Return(GroupContext& to, const BoundPlan& pairs);
 
-  // After the input, any context that comes does a part of the work. Each part of `Flush` is for one context, which may not come any
-  // more. Nothing if none is left. They return whether that was the last one.
+  // After the input, any context that comes does a part of the work of each stage. A part of `Flush` is for one context, which may not come
+  // any more. `Count` counts a partition, and `AddUp` adds up what all contexts have counted for some of the keys. They return whether that
+  // was the last part of their stage, or nothing if none is left. Who has done the last one of all takes the groups.
+  enum class Stage : uint8_t { Flush, Count, AddUp };
+  Stage stage() const { return stage_.load(std::memory_order_acquire); }
   std::optional<bool> Flush(std::span<GroupContext> groups);
   std::optional<bool> Count(size_t context, size_t max_rows);
-  bool Flushed() const { return flushed_.load(std::memory_order_acquire); }
-  // After all of that: groups for all keys with their counts, in one context or in several.
-  void Finish(std::pmr::vector<GroupContext>& to);
+  std::optional<bool> AddUp();
+  // Groups for all keys with their counts, in one context or in several.
+  std::pmr::vector<GroupContext>& Finish();
 
  private:
   struct alignas(64) Context {
@@ -115,7 +118,7 @@ class PairCounts {
   std::pmr::vector<std::atomic<int64_t>> shared_;
   alignas(64) std::atomic<uint64_t> keys_numbered_{0}, rows_added_{0};
   alignas(64) std::atomic<size_t> next_flush_{0};
-  std::atomic<size_t> flushes_{0}, next_part_{0}, counted_{0};
-  std::atomic<bool> flushed_{false};
+  std::atomic<size_t> flushes_{0}, next_part_{0}, counted_{0}, next_table_{0}, added_up_{0};
+  std::atomic<Stage> stage_{Stage::Flush};
 };
 }  // namespace quixote::detail

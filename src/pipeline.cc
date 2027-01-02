@@ -5415,18 +5415,20 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
   InvokeResult CountPairsStep(QueryState& query, size_t index, std::unique_lock<std::mutex>& lock) {
     const auto pairs = pair_counts_;
     ProfileScope phase(output_->op, "GroupBy.CountPairs", ProfilePhase::Build);
-    // Once all have handed over, the others can count everything while this context still looks for a part. Then these are not the groups of
-    // this stage any more. And only who counts the last partition may pass the counts on, not who hands over last.
-    const bool counts = pairs->Flushed();
+    // The others can do all that follows while this context still looks for a part. Then these are not the groups of this step any more. And
+    // only who adds up the last counts may pass them on, not who has done the last part of a stage before.
+    const auto stage = pairs->stage();
     const std::span<GroupContext> groups = groups_;
     lock.unlock();
-    const auto last = counts ? pairs->Count(index, StepAfterInput()) : pairs->Flush(groups);
+    const auto last = stage == PairCounts::Stage::Flush ? pairs->Flush(groups)
+                      : stage == PairCounts::Stage::Count ? pairs->Count(index, StepAfterInput()) : pairs->AddUp();
     if (!last) return InvokeResult::Waiting;
     if (!*last) return InvokeResult::Ready;
-    if (counts) {
+    if (stage == PairCounts::Stage::AddUp) {
       // All others wait, or look and find nothing.
+      auto& counted = pairs->Finish();
       lock.lock();
-      pairs->Finish(groups_);
+      groups_.swap(counted);
       for (size_t i = groups_.size(); i-- > 0;)
         if (groups_[i].state && groups_[i].state->size()) group_slices_.push_back({i, 0, groups_[i].state->size()});
       CountUnpublished();

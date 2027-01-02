@@ -387,6 +387,7 @@ void NobodyIsForgotten() {
 // Somebody cancels, a value fails, or the memory runs out at any point. Nothing is left then, and with enough memory the rows are right.
 void AnEndInTheMiddle() {
   const Small small;
+  size_t cancelled = 0;
   const std::string fails = "SELECT text, count(DISTINCT CASE WHEN r = 9000 THEN 9223372036854775807 ELSE r END + 1) AS n FROM rows GROUP BY text";
   for (const auto from : kAll)
     for (uint64_t steps = 0; steps < 120; steps += 3) {
@@ -397,9 +398,16 @@ void AnEndInTheMiddle() {
         Register(session, from);
         auto stream = session.Sql(steps % 2 ? kQueries[0] : fails).Stream();
         order->RunSteps(steps);
+        const bool pending = !stream.WaitFor(std::chrono::milliseconds(0));
         if (steps % 4) QueryAccess::CancelHandle(stream)();
         order->RunAll();
         CHECK(stream.WaitFor(std::chrono::milliseconds(0)));
+        if (steps % 2 && pending) {
+          bool ended = false;
+          try { while (stream.Next()) {} } catch (const EngineError& error) { ended = error.code() == ErrorCode::Cancelled; }
+          CHECK(ended);
+          ++cancelled;
+        }
         if (!(steps % 2) && !(steps % 4)) {
           bool failed = false;
           try { while (stream.Next()) {} } catch (const EngineError& error) { failed = error.code() == ErrorCode::Invalid; }
@@ -409,6 +417,7 @@ void AnEndInTheMiddle() {
       order->RunAll();
       CHECK(!runtime->stats().working_live_bytes);
     }
+  CHECK(cancelled > 10);
   Session one(MakeTestRuntime({1, 1, uint64_t{1} << 30}), 512 << 20);
   one.RegisterTable("rows", Rows());
   const auto expected = Lines(one.Sql(kQueries[0]).Collect());
