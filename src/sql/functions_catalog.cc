@@ -212,6 +212,9 @@ W|lag,lead|value:a,offset:i?,default:a?|a
 W|first_value,last_value|value:a|a
 W|nth_value|value:a,n:i|a
 T|quixote_functions||
+T|quixote_memory||
+T|quixote_settings||
+T|quixote_spill||
 T|range,generate_series|stop:i|
 T|range,generate_series|start:i,stop:i,step:i?|
 T|range,generate_series|start:d,stop:d,step:v|

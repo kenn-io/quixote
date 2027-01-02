@@ -208,6 +208,11 @@ class QUIXOTE_EXPORT Session {
   // Safe to call from any thread, including while queries run or after Close().
   std::vector<ExecutionInfo> Executions() const;
   uint64_t query_memory_limit() const noexcept;
+  // EXPERIMENTAL: this can still change. Controls whether SQL diagnostic table functions on
+  // this session may read runtime-wide counters and settings (quixote_memory(), quixote_spill(),
+  // and runtime rows of quixote_settings()). Defaults to false; SQL cannot change this setting.
+  void SetRuntimeDiagnostics(bool allow);
+  bool runtime_diagnostics() const noexcept;
   Query FromTable(Table table) const;
   Query FromSource(std::shared_ptr<BatchSource> source) const;
   // A table that can be read again and again. Each execution calls `open` at most
