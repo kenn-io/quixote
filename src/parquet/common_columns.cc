@@ -137,7 +137,10 @@ CommonColumns CompareFiles(std::span<const FileMetadata> files, std::span<const 
     const auto leave_out = [&](std::string type, const std::string& why, ErrorCode code) {
       const auto* field = parts.front().field;
       const bool is_struct = field ? field->type.id() == TypeId::kStruct : parts.front().unread->is_struct;
-      common.left_out.push_back({place, std::string(name), std::move(type), why, is_struct, code});
+      const bool nullable = parts.size() < files.size() ||
+          std::ranges::any_of(parts, [](const Part& part) { return part.field ? part.field->nullable : part.unread->nullable; });
+      common.left_out.push_back({.place = place, .name = std::string(name), .type = std::move(type), .why = why,
+                                 .is_struct = is_struct, .code = code, .nullable = nullable});
     };
     if (const auto bad = std::ranges::find_if(parts, [](const Part& part) { return !part.field; }); bad != parts.end()) {
       leave_out(bad->unread->type, bad->unread->why + " (Parquet file " + Quoted(names[bad->file]) + ")", bad->unread->code);

@@ -74,7 +74,7 @@ inline constexpr uint64_t kRowsPerWake = 30;
 // have at most, but no more than there are pieces of work. Batches with long texts count as well, in joins and unions.
 // All of them where that is not certain. A query that only hands on columns gets one, or two if `collect` is false,
 // because its rows then go to a caller or a file that takes them one batch after the other.
-std::size_t InputContexts(const QueryData& query, ExecutionOptions options, bool collect = true);
+std::size_t InputContexts(const QueryData& query, const ExecutionOptions& options, bool collect = true);
 // The same number for joins and unions. The runtime of the native tests sets less, to have several contexts for few rows.
 std::atomic<uint64_t>& RowsPerContext();
 

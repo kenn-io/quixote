@@ -25,6 +25,9 @@ std::shared_ptr<const RegexProgram> CompileRegex(std::string_view pattern,
 struct PlainPattern { std::string text; bool begin = false, end = false; };
 std::optional<PlainPattern> AsPlainText(const RegexProgram& program);
 
+// A LIKE pattern as a regular expression for the whole text. `escape` takes the meaning from the character behind it, or is '\0'.
+std::string LikeToRegex(std::string_view pattern, char escape, bool ignore_case);
+
 // What every text with a match begins with, such as "ab" for ^abc*. It can be empty. `whole`: a match is this text and nothing else.
 struct MatchBeginning { std::string text; bool whole = false; };
 const MatchBeginning& BeginningOf(const RegexProgram& program);

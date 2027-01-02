@@ -26,6 +26,7 @@ class TemporaryPath {
   int dir_fd_ = -1, file_fd_ = -1;
   dev_t stage_dev_ = 0;
   ino_t stage_ino_ = 0;
+  mode_t usual_mode_ = 0;
   bool overwrite_;
 };
 }  // namespace quixote::detail::vortex
