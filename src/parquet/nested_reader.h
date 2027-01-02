@@ -10,8 +10,8 @@ double LeafBytes(const NestedLeaf& leaf, const ColumnRange& column);
 // Puts a nested column together, piece by piece. For a ColumnReader, a piece is what a page is for other columns.
 class NestedReader {
  public:
-  // A piece has about so many bytes, the first one fewer, and so many rows at most. But it has at least one row, whatever that takes.
-  static constexpr uint64_t kFirstPiece = 256 << 10, kLargestPiece = 1 << 20;
+  // A piece has about so many bytes at most, and so many rows. But it has at least one row, whatever that takes.
+  static constexpr double kMostBytes = 1 << 20;
   static constexpr int64_t kMostRows = 32768;
   static constexpr int64_t kFewRows = 2048;  // With fewer, it goes on behind the page.
   // Reads a field of a file as `type`, which can have other offsets, names and rules for nulls inside (TypeForBoth).

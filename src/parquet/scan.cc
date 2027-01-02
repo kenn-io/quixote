@@ -1489,7 +1489,7 @@ class Plan final : public ScanPlan {
     for (size_t i = 0; i < ranges.size(); ++i) bytes += LeafBytes(Layout(group).leaves[c][i], ranges[i]);
     const auto each = bytes / static_cast<double>(std::max<int64_t>(group.rows, 1));
     const auto most = static_cast<double>(std::min(group.rows, NestedReader::kMostRows));
-    const auto rows = std::max(std::min(each > 0 ? static_cast<double>(NestedReader::kLargestPiece) / each : most, most), 1.0);
+    const auto rows = std::max(std::min(each > 0 ? NestedReader::kMostBytes / each : most, most), 1.0);
     return {rows, rows * each};
   }
   // About what a reader holds while it goes through a part of a row group with so many rows: of each column a page and

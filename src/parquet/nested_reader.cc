@@ -399,7 +399,6 @@ struct NestedReader::Assembly {
   int64_t at_least = 0;    // The values of the rows before this one have been read already.
   size_t at = 0;           // In `order`.
   bool open = false, passes = false;
-  uint64_t piece_bytes = kFirstPiece;
 
   void Open(size_t index) {
     auto& leaf = leaves[index];
@@ -435,7 +434,7 @@ struct NestedReader::Assembly {
     const auto most = std::min(whole, begin + kMostRows);
     if (most <= begin || whole < at_least) return;
     const auto first = levels.ValueOf(begin);
-    const auto fits = [&](int64_t row) { return static_cast<double>(levels.ValueOf(row) - first) * value_bytes <= static_cast<double>(piece_bytes); };
+    const auto fits = [&](int64_t row) { return static_cast<double>(levels.ValueOf(row) - first) * value_bytes <= kMostBytes; };
     auto last = most;
     if (!fits(most)) {
       // The last row with which it fits, or the first one.
@@ -604,7 +603,6 @@ bool NestedReader::Prepare(PageInput& input, size_t& quantum, uint64_t skip_rows
   if (!a.passes) {
     result_ = a.root.Finish(a.budget, rows_);
     Assembly::Forget(a.root);
-    a.piece_bytes = std::min(a.piece_bytes * 2, kLargestPiece);
   }
   for (auto& leaf : a.leaves) if (leaf.levels) leaf.levels->Begin();
   a.begin = a.end;
