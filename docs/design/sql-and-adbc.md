@@ -364,6 +364,12 @@ Parquet helpers in `include/quixote/parquet.h`:
     inner join, whose tables join the inner region around it. `OutcomesWithNulls`
     decides this from a list of operators that are null for a null operand.
     Anything else, such as `coalesce` or `CASE`, counts as possibly true.
+  - A `LEFT` or `RIGHT JOIN` becomes an anti join if `WHERE` leaves only the rows without
+    a match, as in `A LEFT JOIN B ON A.k = B.k WHERE B.k IS NULL`. The columns of the
+    other side are then typed `NULL`s above it. In a row with a match, a column is not
+    `NULL` if its input has no `NULL` there, or if `ON` is not true for one. The join
+    stays as it is if that could hide an error: of `ON`, of the other side, or of the
+    condition that decides and those before it. This does not apply to `FULL` and `ASOF`.
   - A conjunct that can fail only goes below the join when it would have seen each
     row of that side above it: the join keeps them all, and no earlier conjunct
     stays above. In the same way, the `ON` of a join that `WHERE` changed to another
@@ -607,10 +613,12 @@ correlated subquery is not checked for the rows they remove.
     `AdbcDriverInit` and `QuixoteAdbcDriverInit` (all internal dispatch
     functions stay hidden so loading beside a driver manager or a second ADBC
     driver cannot interpose `Adbc*` symbols!). Installed under the `Development`
-    CMake component, and on Windows under `Python` too. On Linux and macOS the
-    Python module `_native` is the driver as well: it exports the same two entry
-    points and refers to Python only weakly, so a program without Python can
-    load it, and the package holds the engine once.
+    CMake component. The Python module `_native` is the driver as well: it
+    exports the same two entry points, and a program without Python can load it,
+    so the package holds the engine once. For that its references to Python are
+    weak on Linux and macOS. Windows has no weak references, so there they are
+    pointers of our own, which the module fills when it is loaded into a process
+    that has Python (`python/bindings/python_names.cc`).
 
 ### 4.2 ABI version negotiation, error handling, and cancellation
 
@@ -694,8 +702,7 @@ correlated subquery is not checked for the rows they remove.
 - Keep `pyproject.toml` `dependencies = []`; add `adbc-driver-manager` to the
   `interop` dependency group (and lock in `uv.lock`).
 - `python/quixote/adbc.py`:
-  - `driver_path() -> pathlib.Path` returning the compiled `_native` extension, or on Windows
-    `quixote_adbc.dll` beside it (also for editable installs).
+  - `driver_path() -> pathlib.Path` returning the compiled `_native` extension.
   - `connect(*, db_kwargs=None, conn_kwargs=None)` wrapping
     `adbc_driver_manager.dbapi.connect(..., autocommit=True)`; autocommit is the
     only mode. Low-level access uses `adbc_driver_manager.AdbcDatabase` with

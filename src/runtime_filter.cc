@@ -1,14 +1,46 @@
 // SPDX-License-Identifier: MIT
 #include "runtime_filter.h"
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <bit>
 #include <cstring>
 #if defined(__aarch64__)
 #include <arm_neon.h>
 #endif
+#include "quixote/batch.h"
 
 namespace quixote::detail {
+namespace {
+// Calls f with a value of the C++ type of these lanes.
+template <class F>
+auto WithLane(KeyLanes lanes, const F& f) {
+  switch (lanes.width) {
+    case 1: return lanes.has_sign ? f(int8_t{}) : f(uint8_t{});
+    case 2: return lanes.has_sign ? f(int16_t{}) : f(uint16_t{});
+    case 4: return lanes.has_sign ? f(int32_t{}) : f(uint32_t{});
+    default: return f(int64_t{});
+  }
+}
+}  // namespace
+
+std::optional<KeyLanes> KeyLanes::Of(const Type& type) {
+  if (const int bits = type.integer_bits()) {
+    if (type == Type::UInt64) return {};
+    return KeyLanes{static_cast<uint8_t>(bits / 8), !type.is_unsigned_integer()};
+  }
+  if (type == Type::Date32 || type.id() == TypeId::kTime32) return KeyLanes{4, true};
+  if (type == Type::Date64() || type.has_unit()) return KeyLanes{8, true};
+  return {};
+}
+
+int64_t KeyLanes::Load(const std::byte* value) const {
+  return WithLane(*this, [&]<class T>(T lane) -> int64_t {
+    std::memcpy(&lane, value, sizeof(lane));
+    return lane;
+  });
+}
+
 RuntimeFilter::RuntimeFilter(int64_t lo, int64_t hi, size_t rows, size_t max_bytes,
     std::pmr::memory_resource* resource, bool prefer_exact, bool defer_zero)
     : RuntimeFilter(lo, hi, rows, max_bytes, resource, prefer_exact, defer_zero, {}) {}
@@ -56,13 +88,13 @@ struct Location { size_t word; uint64_t bits; };
 Location Locate(const RuntimeFilter& f, int64_t key) {
   uint64_t x = uint64_t(key) - uint64_t(f.low);
   if (f.bitmap()) {
-    const auto word = size_t(x >> 6) & f.index_mask();
+    const auto word = static_cast<size_t>((x >> 6) & f.index_mask());
     if (f.fold_shift()) x ^= (x >> f.fold_shift()) * RuntimeFilter::kFoldStride;
     return {word, UINT64_C(1) << (x & 63)};
   }
   x = uint32_t(x ^ (x >> 32)) * UINT64_C(0x9e3779b1);
   x ^= x >> 31;
-  return {size_t(x >> 12) & f.index_mask(),
+  return {static_cast<size_t>((x >> 12) & f.index_mask()),
           (UINT64_C(1) << (x & 63)) | (UINT64_C(1) << ((x >> 6) & 63))};
 }
 }
@@ -152,6 +184,18 @@ uint64_t RuntimeMaskScalar(const RuntimeFilter& f, const std::byte* p, unsigned 
     result |= uint64_t(f.Contains(value)) << i;
   }
   return result;
+}
+
+uint64_t RuntimeFilter::Mask(const std::byte* p, KeyLanes lanes, unsigned count) const {
+  if (lanes.width == 8 || (lanes.width == 4 && lanes.has_sign)) return Mask(p, unsigned{lanes.width}, count);
+  std::array<int64_t, 64> keys;
+  WithLane(lanes, [&]<class T>(T lane) {
+    for (unsigned i = 0; i < count; ++i) {
+      std::memcpy(&lane, p + i * sizeof(lane), sizeof(lane));
+      keys[i] = lane;
+    }
+  });
+  return Mask(reinterpret_cast<const std::byte*>(keys.data()), sizeof(int64_t), count);
 }
 
 uint64_t RuntimeFilter::Mask(const std::byte* p, unsigned width, unsigned count) const {

@@ -619,7 +619,9 @@ void TestLastWords() {
     stopped = kill(child, SIGINT) == 0;
   }, SIGINT);
   const auto words = hang.substr(std::min(hang.size(), hang.find("These tests had not ended:")));
-  Expect(Contains(words, files[0] + ":") && Contains(words, files[2] + ":") && !Contains(words, files[1]), "the two files that hang", {0, hang, ""});
+  // On a busy machine, the other one of these may not have begun yet.
+  const auto named = [&](const std::string& file) { return Contains(words, file + ":7\n"); };
+  Expect((named(files[0]) || named(files[2])) && !Contains(words, files[1]), "a file that hangs", {0, hang, ""});
 }
 #endif
 

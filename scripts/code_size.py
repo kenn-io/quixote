@@ -24,7 +24,7 @@ PARTS = [
     ("Arrow and ADBC", r"^src/(interchange|adbc|arrow)/"),
     ("joins", r"^src/(join|pair_filter|runtime_filter|swiss_table|timeseries/)"),
     ("plans of queries", r"^src/(query|expression|composed_reductions|column_pruning|filter_pushdown|struct_fields|late_overflow|semi_joins|distinct_(steps|join)|shared_subplan|known_totals|needed_parts|set_ops|series|one_row|table_source|profile)"),
-    ("groupings", r"^src/(grouping|group_|radix_group|distinct_group|small_keys|key_runs|stored_rows|kernels_group)"),
+    ("groupings", r"^src/(grouping|group_|radix_group|distinct_|small_keys|key_runs|stored_rows|kernels_group)"),
     ("sorts and windows", r"^src/(sort|merge_parts|run_writer|restored_order|window|quantile|collected)"),
     ("other", r"^src/(pipeline|runtime|memory|batch|page_heap|spill|thread_pool|waiting_threads|error|value|stack_guard|host_defaults|iterate|cancel_token|active_statement)"),
     ("kernels", r"^src/"),

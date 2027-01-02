@@ -70,6 +70,9 @@ uv pip install --no-build-isolation --no-deps -e .
 QUIXOTE_TEST_PARQUET=1 uv run --no-sync pytest -n 4 --dist loadfile --max-worker-restart 0
 ```
 
+The build also has the program `quixote`, which runs SQL from a shell: see `build/dev/quixote --help`. It
+reads Parquet files only if the build has Parquet, as with the preset `parquet`.
+
 `-n 4` runs the tests in four processes, and `--dist loadfile` keeps those of a file in one
 of them. Without `--max-worker-restart 0`, a file that crashes is started again up to 16
 times. Leave all three out to stop in a debugger.
@@ -179,6 +182,13 @@ and Python producer tests; it is not installed in the wheel. The wheel tag
 describes the local OS/CPython ABI. These builds do not establish manylinux,
 abi3, universal macOS binaries or support for older macOS releases.
 
+The Linux wheels of a release have their functions in another order than this
+build. `scripts/build_wheels.py` sets `QUIXOTE_START_TOGETHER=ON`. Then
+`scripts/link_start_first.py` links `_native` twice and runs a few queries in
+between, with a breakpoint on each function. The second link puts the functions
+that ran side by side. So the first start after a boot, or in a new container,
+reads less of the library from the disk.
+
 Install native artifacts into a local prefix and use `find_package(Quixote
 CONFIG REQUIRED)` with `Quixote::core` or `Quixote::interchange`. The package
 exports public headers and static archives; its exceptions carry visible type information so catches
@@ -283,6 +293,11 @@ On macOS, install Xcode and select it with `xcode-select`. The runner takes a
 separate whole-process Time Profiler recording, including Python startup, and
 writes `xctrace_top.txt`. Use a counter-only run for wall-time comparisons.
 
+To measure how fast files are read, keep them on a disk, with their pages in
+memory. A file system in memory (tmpfs) is no replacement: Linux cannot say there
+which pages are in memory, so the scan reads in another way, and that took up to
+twice as long.
+
 ## See what makes the library large
 
 On Linux, `scripts/code_size.py` adds up the machine code of a build by part of the engine, by source file and by
@@ -308,6 +323,14 @@ ctest --preset arrow --output-on-failure
 uv run --no-sync python scripts/qualify_install.py --arrow-prefix "$QUIXOTE_ARROW_PREFIX"
 ```
 
+Without an SDK, the adapter and the tests that compare with Arrow's own Parquet library can take the
+libraries inside of PyArrow. CI does it like this for each pull request:
+
+```sh
+cmake --preset parquet -DQUIXOTE_TEST_ARROW_REFERENCE=ON -DQUIXOTE_BUILD_ARROW_ADAPTER=ON \
+  -DArrow_DIR="$PWD/tests/qualification/pyarrow" -DParquet_DIR="$PWD/tests/qualification/pyarrow"
+```
+
 The qualification command creates a fresh `build/qualify-install-*` directory and
 preserves all logs. `--work-dir` selects a directory inside
 `--workspace-build-directory`, which defaults to `build`. The latter sets the
@@ -323,8 +346,8 @@ inside the budgeted build directory. Qualification uses explicit
 `-O2 -g0 -DNDEBUG` native SDK flags and strips debug sections from consumer/module
 links. This keeps fresh CMake configurations from restoring large template debug
 data; profiling builds retain their separately selected symbols and flags.
-Optional components reset between configurations. The harness verifies an archive of native
-test executables before the next configuration replaces them. After freezing
+Optional components reset between configurations. Before the next configuration replaces the native
+tests, the harness records each of them with the SHA-256 and size of its program. After freezing
 completed artifacts, a reused work directory may contain only `sdk-build` and
 `wheel-build` caches. `--native-only` reruns native packages and consumers without
 rebuilding wheels. It installs and relocates native
@@ -603,6 +626,12 @@ one if it reads bytes Quixote did not write. The full recipe runs in three jobs
 side by side, each with every third line of the file (`--part 1/3`), and the
 check `sanitizers` says whether all jobs passed. The label does nothing on a pull
 request that changes no engine code. Start the workflow by hand there.
+
+The [Vortex workflow](../.github/workflows/vortex.yml) builds the optional Vortex
+scan and writer once a night, by hand, and for pull requests that change their own
+files. It runs the native and Python tests of Vortex and the example of the guide. A
+change of the engine alone does not start it, so start it by hand if you expect an
+effect on that scan. It takes the pins from `cmake/Vortex.cmake`.
 
 The [wheel candidate workflow](../.github/workflows/wheels.yml) builds one
 sdist, then one repaired and tested wheel for each supported version of Python

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #pragma once
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <memory>
@@ -19,6 +20,8 @@ struct BoundExpr;
 }  // namespace quixote::detail
 namespace quixote::sql {
 
+using ValueRange = std::pair<double, double>;  // The least and the greatest value.
+
 struct QueryStats {
   double rows = 0.0;
   double base_rows = 0.0;
@@ -30,6 +33,8 @@ struct QueryStats {
   // The least and the greatest value of an output column, if it comes from a file and holds whole numbers or dates.
   // Filters are left out here too. Only known if the plan filters and selects columns, and does nothing else.
   std::vector<std::optional<std::pair<double, double>>> col_range;
+  // Of a table in memory: how many rows that stand together have the same value on average, such as the lines of an order. Known like the range.
+  std::vector<std::optional<double>> col_run;
   // About how many different values an output column has at most, as far as somebody has counted or knows its bounds: as many as there are
   // rows if it has many. Nobody knows it of computed values. See NdvOfKeys for what it says about a join.
   std::vector<std::optional<double>> col_most;
@@ -74,6 +79,22 @@ inline constexpr double kPairsWorthALook = 1e7;
 // larger one of the two counts. So a join gets more rows than without bounds if both columns have few values, and never fewer. If one of
 // them may be the key of a table, each row has one partner, however few values the other one has.
 std::pair<std::optional<double>, std::optional<double>> NdvOfKeys(const QueryStats& left, size_t left_column, const QueryStats& right, size_t right_column);
+
+// What is known of a key on one side of a join.
+struct SideKey {
+  std::optional<double> ndv;
+  std::optional<ValueRange> range;
+  // Only the values in the other range are left, at least one. Returns which part of all it is.
+  double Narrow(const std::optional<ValueRange>& other) {
+    if (!range || !other) return 1.0;
+    const double low = std::max(range->first, other->first), high = std::max(low, std::min(range->second, other->second));
+    const double part = (high - low + 1.0) / (range->second - range->first + 1.0);
+    if (part >= 1.0) return 1.0;
+    if (ndv) ndv = std::max(1.0, *ndv * part);
+    range = {low, high};
+    return part;
+  }
+};
 
 // Estimate output (rows, base_rows) for an equi-join on pairs of (left_ndv, right_ndv).
 JoinCardEstimate EstimateEquiJoinCardinality(

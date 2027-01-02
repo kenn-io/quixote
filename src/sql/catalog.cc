@@ -86,9 +86,11 @@ DatabaseCatalog::Version DatabaseCatalog::Replace(std::string schema, std::strin
 }
 
 DatabaseCatalog::Version DatabaseCatalog::DeclarePrimaryKey(std::string_view schema, std::string_view name,
-                                                            const std::vector<std::string>& columns) {
+                                                            const std::vector<std::string>& columns,
+                                                            const std::function<bool()>& cancelled) {
   const auto key = MakeKey(schema, name);
   std::lock_guard lock(mutex_);
+  if (cancelled && cancelled()) ThrowCancelled();
   auto it = entries_->find(key);
   if (it == entries_->end()) return nullptr;
   if (it->second.kind() == CatalogObjectKind::View)
@@ -100,9 +102,11 @@ DatabaseCatalog::Version DatabaseCatalog::DeclarePrimaryKey(std::string_view sch
 }
 
 DatabaseCatalog::Version DatabaseCatalog::Remove(std::string_view schema, std::string_view name,
-                                                 std::optional<CatalogObjectKind> expected_kind) {
+                                                 std::optional<CatalogObjectKind> expected_kind,
+                                                 const std::function<bool()>& cancelled) {
   const auto key = MakeKey(schema, name);
   std::lock_guard lock(mutex_);
+  if (cancelled && cancelled()) ThrowCancelled();
   auto it = entries_->find(key);
   if (it == entries_->end()) return nullptr;
   if (expected_kind && it->second.kind() != *expected_kind) {
@@ -309,10 +313,12 @@ SessionCatalog::SessionCatalog(std::shared_ptr<DatabaseCatalog> shared_database,
       temp(std::make_shared<DatabaseCatalog>("quixote", "temp")),
       owns_database_(!database), ledger_(std::move(ledger)) {
   if (owns_database_) database = std::make_shared<DatabaseCatalog>("quixote", "main");
+  if (ledger_ && ledger_->memory_limit) most_kept_bytes = std::min(most_kept_bytes, ledger_->memory_limit / 8);
 }
 
 CatalogSnapshot SessionCatalog::Snapshot() const {
   std::lock_guard lock(admission_);
+  if (closed_) return {temp, database, EmptyVersion(), EmptyVersion(), {}, {}, {}, {}};
   return {temp, database, temp->Current(), database->Current(), hosts_, functions_, table_functions_, aggregates_};
 }
 
@@ -442,8 +448,8 @@ bool SessionCatalog::DropVisible(std::string_view schema, std::string_view name,
   if (cancelled && cancelled()) ThrowCancelled();
   const auto folded = FoldAscii(schema);
   const bool use_temp = folded == "temp" || (folded.empty() && temp->Lookup(temp->default_schema(), name));
-  previous = use_temp ? temp->Remove(temp->default_schema(), name, kind)
-                      : database->Remove(database->default_schema(), name, kind);
+  previous = use_temp ? temp->Remove(temp->default_schema(), name, kind, cancelled)
+                      : database->Remove(database->default_schema(), name, kind, cancelled);
   return previous != nullptr;
 }
 
@@ -463,8 +469,10 @@ bool SessionCatalog::DeclarePrimaryKey(std::string_view schema, std::string_view
   if (closed_) throw EngineError(ErrorCode::Invalid, "session is closed");
   if (cancelled && cancelled()) ThrowCancelled();
   const auto folded = FoldAscii(schema);
-  if (folded.empty() || folded == "temp") previous = temp->DeclarePrimaryKey(temp->default_schema(), name, columns);
-  if (!previous && folded != "temp") previous = database->DeclarePrimaryKey(database->default_schema(), name, columns);
+  if (folded.empty() || folded == "temp")
+    previous = temp->DeclarePrimaryKey(temp->default_schema(), name, columns, cancelled);
+  if (!previous && folded != "temp")
+    previous = database->DeclarePrimaryKey(database->default_schema(), name, columns, cancelled);
   return previous != nullptr;
 }
 
@@ -542,13 +550,16 @@ bool SessionCatalog::UnregisterTableFunction(std::string_view name) { return Rem
 void SessionCatalog::Close() noexcept {
   DatabaseCatalog::Version temp_entries, main_entries;
   std::shared_ptr<const HostCatalogs> hosts;
-  std::unique_ptr<OpenedFilesMap> opened;
+  std::unique_ptr<KeptFiles> kept;
   std::shared_ptr<const HostFunctions> functions;
   std::shared_ptr<const HostTableFunctions> table_functions;
   std::shared_ptr<const HostAggregates> aggregates;
   std::lock_guard lock(admission_);
   closed_ = true;
-  opened = TakeOpened();
+  {
+    std::lock_guard kept_lock(kept_mutex_);
+    kept = std::move(kept_);
+  }
   hosts.swap(hosts_);
   functions.swap(functions_);
   table_functions.swap(table_functions_);
@@ -568,28 +579,60 @@ void SessionCatalog::SetFormatHooks(std::string format, FileFormatSqlHooks hooks
   format_hooks_[std::move(format)] = std::move(hooks);
 }
 
-void SessionCatalog::LeaveOpened(std::string format, std::vector<std::string> paths,
-                                 std::shared_ptr<const OpenedFiles> files) {
-  std::pair key(std::move(format), std::move(paths));
-  std::shared_ptr<const OpenedFiles> replaced;  // Released after the lock.
-  std::scoped_lock lock(admission_, opened_mutex_);
-  if (closed_) return;
-  if (!opened_) opened_ = std::make_unique<OpenedFilesMap>();
-  if (const auto it = opened_->find(key); it != opened_->end()) {
-    replaced = std::move(it->second);
-    opened_bytes_ -= replaced->bytes();
-    opened_->erase(it);
+std::shared_ptr<const OpenedFiles> SessionCatalog::FindOpened(const std::string& format, const std::vector<std::string>& paths,
+                                                              const FileScanOptions& options) {
+  std::list<KeptFiles::Entry> dropped;
+  std::lock_guard lock(kept_mutex_);
+  if (!kept_) return {};
+  std::shared_ptr<const OpenedFiles> files;
+  if (const auto found = kept_->places.find(std::tie(format, paths, options)); found != kept_->places.end()) {
+    kept_->entries.splice(kept_->entries.begin(), kept_->entries, found->second);
+    files = found->second->files;
   }
-  if (!files || files->bytes() > kMostOpenedBytes - opened_bytes_) return;
-  const auto bytes = files->bytes();
-  opened_->emplace(std::move(key), std::move(files));
-  opened_bytes_ += bytes;
+  DropOldest(dropped);  // Statements can have made any of them grow since the last time.
+  return files;
 }
 
-std::unique_ptr<OpenedFilesMap> SessionCatalog::TakeOpened() noexcept {
-  std::lock_guard lock(opened_mutex_);
-  opened_bytes_ = 0;
-  return std::move(opened_);
+void SessionCatalog::KeepOpened(std::string format, std::vector<std::string> paths, const FileScanOptions& options,
+                                std::shared_ptr<const OpenedFiles> files) {
+  KeptFiles::Key key{std::move(format), std::move(paths), options};
+  std::list<KeptFiles::Entry> dropped;
+  std::scoped_lock lock(admission_, kept_mutex_);
+  if (closed_) return;
+  if (!kept_) kept_ = std::make_unique<KeptFiles>();
+  auto& [entries, places, bytes] = *kept_;
+  if (const auto old = places.find(key); old != places.end()) Drop(old->second, dropped);
+  if (files && files->held->bytes() <= most_kept_bytes) {
+    entries.push_front({std::move(files), {}});
+    try {
+      entries.front().place = places.emplace(std::move(key), entries.begin()).first;
+    } catch (...) {
+      entries.pop_front();
+      throw;
+    }
+    entries.front().files->held->Join(bytes);
+  }
+  DropOldest(dropped);
+}
+
+void SessionCatalog::DropOpened(const std::string& format, const std::vector<std::string>& paths, const FileScanOptions& options,
+                                const OpenedFiles& files) noexcept {
+  std::list<KeptFiles::Entry> dropped;
+  std::lock_guard lock(kept_mutex_);
+  if (!kept_) return;
+  const auto found = kept_->places.find(std::tie(format, paths, options));
+  if (found != kept_->places.end() && found->second->files.get() == &files) Drop(found->second, dropped);
+}
+
+void SessionCatalog::Drop(std::list<KeptFiles::Entry>::iterator entry, std::list<KeptFiles::Entry>& dropped) noexcept {
+  entry->files->held->Leave();
+  kept_->places.erase(entry->place);
+  dropped.splice(dropped.end(), kept_->entries, entry);
+}
+
+void SessionCatalog::DropOldest(std::list<KeptFiles::Entry>& dropped) noexcept {
+  while (!kept_->entries.empty() && kept_->bytes->load(std::memory_order_relaxed) > static_cast<int64_t>(most_kept_bytes))
+    Drop(std::prev(kept_->entries.end()), dropped);
 }
 
 bool KnownFileFormat(std::string_view format) { return format == "parquet" || format == "vortex"; }

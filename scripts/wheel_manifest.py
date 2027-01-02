@@ -5,7 +5,6 @@ import hashlib
 import json
 from pathlib import Path
 import shutil
-import struct
 import sys
 import tarfile
 import tomllib
@@ -45,9 +44,10 @@ def artifact_directory(root, wheel):
 
 
 def engine_digest(build):
-    """The hash of all object files of the engine. They are the same for each Python: the binding to it is not among them."""
-    objects = sorted(path for directory in (build / "CMakeFiles").glob("quixote_*.dir") for path in directory.rglob("*.o*")
-                     if path.suffix in {".o", ".obj"})
+    """The hash of all object files of the engine. They are the same for each Python: the binding to it is not among them, and
+    neither is the program quixote, which is built for one Python only."""
+    objects = sorted(path for directory in (build / "CMakeFiles").glob("quixote_*.dir") if directory.name != "quixote_command.dir"
+                     for path in directory.rglob("*.o*") if path.suffix in {".o", ".obj"})
     lines = [f"{path.relative_to(build).as_posix()} {digest(path)}\n" for path in objects]
     return hashlib.sha256("".join(lines).encode()).hexdigest() if lines else None
 
@@ -131,8 +131,10 @@ WINDOWS_SKIPS = MACOS_SKIPS | {
     ("test_ergonomics", "test_fork_after_default_session_runs_cleanly_in_child",
      "requires POSIX fork"),
     ("test_cancellation", "test_sigint_while_python_producer_needs_gil", "sends SIGINT, which is POSIX-only"),
+    ("test_command", "test_ctrl_c_and_a_closed_pipe_end_it_as_a_program_and_not_as_python", "Windows has no such signals"),
+    ("test_command", "test_the_examples_of_the_guide", "the examples are lines for a shell"),
     ("test_optional_python", "test_this_python_has_every_name_that_the_module_uses",
-     "Windows does not import a module with an unknown function"),
+     "On Windows the start of the module looks for them"),
 }
 
 EXPECTED_SKIPS = {
@@ -186,6 +188,7 @@ BINDING_TESTS = (
     "test_profiling",
     "test_quantiles",
     "test_query",
+    "test_query_shortcuts",
     "test_radix_swiss_regex_perf",
     "test_regex",
     "test_retention",
@@ -258,15 +261,6 @@ def validate_artifacts(wheel, module_name, module_hash):
     counts = validate_checks(directory / "checks.xml", platform=wheel_platform_os(wheel.name),
                              abi=wheel.name.split("-")[-3])
     return directory, record, counts
-
-
-def driver_digest(archive):
-    """The hash of the ADBC driver of Windows, which is a file of its own with the whole engine and nothing of Python."""
-    data = bytearray(archive.read("quixote/quixote_adbc.dll"))
-    if data[:2] == b"MZ":
-        stamp = struct.unpack_from("<I", data, 0x3C)[0] + 8  # The time of the build in the PE header.
-        data[stamp:stamp + 4] = bytes(4)
-    return hashlib.sha256(data).hexdigest()
 
 
 def retire_images(output):
@@ -377,8 +371,7 @@ def write_manifest(source, artifacts, output):
             wheel_info = BytesParser().parsebytes(archive.read((Path(info).parent / "WHEEL").as_posix()))
             require(set(wheel_info.get_all("Tag", [])) == {str(tag) for tag in tags},
                     "filename and WHEEL tags disagree")
-            windows = platform.startswith("win_")
-            required = {"quixote/__init__.pyi", "quixote/py.typed"} | ({"quixote/quixote_adbc.dll"} if windows else set())
+            required = {"quixote/__init__.pyi", "quixote/py.typed"}
             required.update("quixote/licenses/" + name for name in [
                 "adbc-LICENSE.txt", "adbc-NOTICE.txt", "arrow-LICENSE.txt",
                 "arrow-NOTICE.txt", "nanoarrow-LICENSE.txt", "nanoarrow-NOTICE.txt", "nanobind.txt",
@@ -386,7 +379,7 @@ def write_manifest(source, artifacts, output):
                 "brotli-LICENSE.txt"])
             required.update((Path(info).parent / "licenses" / name).as_posix() for name in ["LICENSE", "NOTICE"])
             require(required <= set(names), "wheel is missing stubs/notices")
-            engine = driver_digest(archive) if windows else record["engine"]
+            engine = record["engine"]
             require(engine and engines.setdefault(platform, engine) == engine,
                     f"{wheel.name} holds another engine than the wheel that ran all tests")
         cells.append(dict(abi=abi, platform=platform, wheel=wheel.name,

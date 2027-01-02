@@ -102,6 +102,7 @@ class MetadataCharge {
   ~MetadataCharge();
   void Resize(uint64_t bytes);
   void Release() noexcept;
+  uint64_t bytes() const noexcept { return bytes_; }
   MetadataCharge(const MetadataCharge&) = delete;
   MetadataCharge& operator=(const MetadataCharge&) = delete;
  private:

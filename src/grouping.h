@@ -154,6 +154,8 @@ struct PrepareMergeTestHooks {
   std::atomic<size_t> parallel_headroom_spills{0};
 };
 PrepareMergeTestHooks& PrepareMergeHooks();
+// Counts the frames of groups that other contexts than the first one have written to disk.
+std::atomic<size_t>& ParallelSpillFrames();
 // Lets a test hold a context that has collected the values of a batch and has not yet looked at what the next one can add.
 std::function<void()>& AfterCollecting();
 // The decoded text a scan can hold of a column with 32-bit offsets. A test

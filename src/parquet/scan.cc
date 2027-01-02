@@ -39,6 +39,7 @@
 #include <cstring>
 #include <chrono>
 #include <deque>
+#include <unordered_set>
 #if defined(__APPLE__)
 #include <numeric>
 #endif
@@ -47,6 +48,10 @@
 #else
 #include <fcntl.h>
 #include <sys/stat.h>
+#if defined(__APPLE__)
+#include <sys/mman.h>
+#include <sys/mount.h>
+#endif
 #if defined(__linux__)
 #include <charconv>
 #include <cstdio>
@@ -201,7 +206,12 @@ class LocalFile final : public VectoredFile {
     const auto current = Describe(stat);
     return current.size == version_.size && current.written == version_.written;
   }
-  ~LocalFile() override { ::close(fd_); }
+  ~LocalFile() override {
+#if defined(__APPLE__)
+    if (auto* map = map_.load(std::memory_order_relaxed); map && map != MAP_FAILED) ::munmap(map, size_);
+#endif
+    ::close(fd_);
+  }
   int64_t size() const override { return size_; }
   std::string_view path() const override { return path_; }
   // Asks the kernel to read these bytes, and does not wait for them. It may ignore that.
@@ -242,7 +252,7 @@ class LocalFile final : public VectoredFile {
   }
 #endif
   bool CanReadAvailable() const noexcept override {
-#if defined(__linux__)
+#if defined(__linux__) || defined(__APPLE__)
     return true;
 #else
     return false;
@@ -259,6 +269,21 @@ class LocalFile final : public VectoredFile {
     }
     // 0 can also mean that nothing is in memory: Linux 5.9 and 5.10 have this bug, see preadv2(2). At the real end, the
     // read that follows finds out.
+    io.bytes = got;
+    return static_cast<std::size_t>(got);
+#elif defined(__APPLE__)
+    // Only the smallest reads, which are those of page headers and of the ends of files. To hand one of these to another thread takes longer
+    // than to read it. All others are for the I/O threads, which copy while the rest decodes. With all reads here, a query with 4 threads
+    // took up to a third longer, and with the first look at each column here, an I/O thread does not widen that to the whole column.
+    if (bytes.size() > kSmallRead) return 0;
+    bytes = bytes.first(InMemory(offset, bytes.size()));
+    if (bytes.empty()) return 0;
+    ProfileScope io(ProfileScope::Current(), "ParquetScan.IO", ProfilePhase::Read);
+    const auto got = ::pread(fd_, bytes.data(), bytes.size(), offset);
+    if (got < 0) {
+      if (errno == EINTR) return 0;
+      IOError(path_);
+    }
     io.bytes = got;
     return static_cast<std::size_t>(got);
 #else
@@ -304,6 +329,38 @@ class LocalFile final : public VectoredFile {
 #endif
     return {stat.st_dev, stat.st_ino, stat.st_size, {written.tv_sec, written.tv_nsec}, {changed.tv_sec, changed.tv_nsec}};
   }
+#if defined(__APPLE__)
+  // For InMemory(). A file on a network drive has none, because even a read of what is in memory can ask the server first.
+  void* Map() const {
+    struct statfs drive;
+    if (!regular_ || size_ <= 0 || ::fstatfs(fd_, &drive) != 0 || !(drive.f_flags & MNT_LOCAL)) return MAP_FAILED;
+    return ::mmap(nullptr, size_, PROT_READ, MAP_SHARED, fd_, 0);
+  }
+  // How many of these bytes, from the first one on, are in memory now. macOS has no read that takes only these, but it tells it of the
+  // pages of a mapping. Nobody reads through this mapping, so it does no harm if the file gets shorter. A page can go before the read
+  // that follows, which then waits for the disk.
+  size_t InMemory(int64_t offset, size_t bytes) const {
+    void* map = map_.load(std::memory_order_acquire);
+    if (!map) {
+      void* mine = Map();
+      if (map_.compare_exchange_strong(map, mine, std::memory_order_acq_rel, std::memory_order_acquire)) map = mine;
+      else if (mine != MAP_FAILED) ::munmap(mine, size_);  // Another thread was first.
+    }
+    if (map == MAP_FAILED || offset < 0 || offset >= size_) return 0;
+    static const int64_t page = ::getpagesize();
+    const auto end = offset + static_cast<int64_t>(std::min<uint64_t>(bytes, size_ - offset));
+    for (auto at = offset / page * page; at < end;) {
+      std::array<char, 64> pages;
+      const auto count = std::min<int64_t>((end - at + page - 1) / page, pages.size());
+      if (::mincore(static_cast<char*>(map) + at, count * page, pages.data()) != 0) return 0;
+      const auto missing = std::ranges::find_if(pages.begin(), pages.begin() + count, [](char c) { return !(c & MINCORE_INCORE); });
+      at += (missing - pages.begin()) * page;
+      if (missing != pages.begin() + count) return static_cast<size_t>(std::max<int64_t>(at - offset, 0));
+    }
+    return static_cast<size_t>(end - offset);
+  }
+  mutable std::atomic<void*> map_{nullptr};
+#endif
   Version version_;
   bool regular_;
   int fd_;
@@ -572,8 +629,9 @@ struct ColumnCursor {
   ColumnReader reader;
 };
 // About what a reader takes. `passing` is the part of `all` that the next stage takes for a batch, once it has that. A batch of
-// `rows` rows takes `batch` with its texts.
-struct ReaderNeeds { uint64_t all = 0, passing = 0, batch = 0, rows = 1; };
+// `rows` rows takes `batch` with its texts. `shared` of that is a part of a nested column, which the reader holds until the end of its
+// row group.
+struct ReaderNeeds { uint64_t all = 0, passing = 0, batch = 0, rows = 1, shared = 0; };
 struct Context {
   Context(const std::shared_ptr<QueryBudget>& budget, std::pmr::memory_resource* resource)
       : decoder(budget), columns(resource), chunks(resource), needed_all(resource), levels(resource), indices(resource), position_matches(resource), mask(resource), answers(resource), entry_pauses(resource), new_entries(resource), passing_entries(resource), unused_mask(resource), candidates(resource), filters(resource), output(resource), summary(resource), entries(resource), tellable(resource) {}
@@ -692,6 +750,20 @@ struct Context {
   uint64_t starting = 0;
   ReaderNeeds needs;
   std::optional<uint32_t> rests;
+  bool ended = false;
+  // Nothing more comes from here. A sort or a join further up can need the memory long before the query ends.
+  void LetGo(const std::shared_ptr<QueryBudget>& budget) {
+    const auto empty = [](auto&... lists) { (std::remove_reference_t<decltype(lists)>(lists.get_allocator()).swap(lists), ...); };
+    decoder = ZstdDecoder(budget);
+    empty(columns, chunks, needed_all, levels, indices, position_matches, mask, answers, entry_pauses, new_entries, passing_entries, unused_mask,
+          candidates, filters, output, entries, tellable, summary.extremes, summary.present);
+    key = key_values = {};
+    selection.reset();
+    located.reset();
+#if defined(__APPLE__)
+    group_buffer = {};
+#endif
+  }
 #if defined(__APPLE__)
   bool initial_prepare = true, range_read = false, has_body = false;
   MutableBuffer group_buffer;
@@ -721,6 +793,9 @@ class State final : public ScanState {
     return host_reads_ && host_reads_[index].load(std::memory_order_acquire);
   }
   bool HasToRest(const QueryState&, std::size_t) const override;
+  bool HasNoRoom(std::size_t index) const override {
+    return index < contexts_.size() && contexts_[index].rests && contexts_[index].rests == counts_->room.load(std::memory_order_seq_cst);
+  }
   bool OneMoreCanWait(std::size_t index, uint64_t rows) const override;
   void CallerMayStop() override { caller_may_stop_ = true; }
   size_t Readers(const QueryState&) const;
@@ -810,6 +885,7 @@ class State final : public ScanState {
   Column ReadColumn(Context&, size_t slot, uint32_t rows, std::optional<std::span<const uint32_t>> selection);
   Column LengthOutput(Context&, size_t slot, uint32_t rows, std::optional<std::span<const uint32_t>> selection);
   std::size_t eager_columns_;
+  std::pmr::vector<KeyLanes> key_lanes_{&resource_};  // Of each of these. The width is 0 if it cannot be the key of a join.
   bool late_search_ = false;
   size_t EarlyColumns() const { return eager_columns_ - late_search_; }
   // The key is the first filter column if a predicate reads it, otherwise the
@@ -900,6 +976,7 @@ class State final : public ScanState {
     return !counted_.empty() && column.null_count == 0 ? counted_[slot].get() : nullptr;
   }
   uint32_t settled_rows_ = 0;  // The largest batch.
+  std::atomic<size_t> ended_{0};  // How many contexts have let go.
   size_t SelectEntries(Context&, size_t filter, size_t active, ScanWork&);
   SelectedPrefix SelectWithEntries(Context&, uint32_t count, SelectedPrefix, ScanWork&);
   bool errors_wait_ = false;  // Whether a predicate that can fail has others behind it.
@@ -966,7 +1043,6 @@ class State final : public ScanState {
 
 // Opens the local files of a data set in order. From the first one on whose end is not in memory, the next
 // ones are open already, and the kernel reads their ends meanwhile. Otherwise each would wait for the disk.
-// macOS does not tell what is in memory, so it is asked for all files there. That takes no time.
 class FileQueue {
  public:
   explicit FileQueue(const std::vector<ScanFile>& files) {
@@ -1067,8 +1143,8 @@ struct BoundMetadata {
     for (size_t f = 0; f < files.size(); ++f)
       table_files.push_back(table ? TableFile{files[f].first, &inputs[f].values, inputs[f].field_ids.get(), f} : TableFile{files[f].first});
     const auto decode = [&](std::vector<Footer> some, std::optional<std::vector<std::string>> names, const TableColumns* as,
-                            std::span<const TableFile> of) {
-      return DecodeFooters(std::move(some), std::move(names), ledger, share, as, of, options.binary_as_string);
+                            bool each_whole = false) {
+      return DecodeFooters(std::move(some), std::move(names), ledger, share, as, table_files, options.binary_as_string, each_whole);
     };
     std::vector<FileMetadata> decoded;
     // The types and rules for NULL of all files. False if a column has none for all. `noted` has the same types, but lengths of time
@@ -1094,7 +1170,7 @@ struct BoundMetadata {
     std::exception_ptr differs;
     const bool compare = !table && files.size() > 1;  // Files with the same columns need no more than this first look.
     try {
-      decoded = decode(compare ? footers : std::move(footers), columns, table, table_files);
+      decoded = decode(compare ? footers : std::move(footers), columns, table);
     } catch (const EngineError& error) {
       if (!compare || (error.code() != ErrorCode::Invalid && error.code() != ErrorCode::NotImplemented)) throw;
       differs = std::current_exception();
@@ -1102,13 +1178,13 @@ struct BoundMetadata {
     if (differs || !join(table)) {
       if (!compare) throw EngineError(ErrorCode::Internal, "a Parquet file does not have the types of its table");
       decoded.clear();
-      auto common = Compare(footers, table_files, columns, options.union_by_name, differs, decode);
+      auto common = Compare(decode(footers, std::nullopt, nullptr, true), table_files, columns, options.union_by_name, differs);
       std::vector<std::string> names;
       for (const auto& column : common.columns) names.push_back(column.name);
       std::optional<TableColumns> all;
       if (options.union_by_name) all = TableColumns::OfFiles(std::move(common.columns), ledger);
       for (size_t f = 0; f < files.size(); ++f) table_files[f].names = &common.names[f];
-      decoded = decode(std::move(footers), std::move(names), all ? &*all : nullptr, table_files);
+      decoded = decode(std::move(footers), std::move(names), all ? &*all : nullptr);
       if (!join(all ? &*all : nullptr)) throw EngineError(ErrorCode::Internal, "Parquet files have other types than before");
       data.unread = columns || common.left_out.empty() ? nullptr : std::make_shared<const UnreadColumns>(std::move(common.left_out));
     }
@@ -1132,15 +1208,10 @@ struct BoundMetadata {
   }
 
   // What the files have in common, or those of `columns`. `differs` is why they are not all the same, if there is an error for that.
-  template <class Decode>
-  static CommonColumns Compare(const std::vector<Footer>& footers, std::span<const TableFile> files, const std::optional<std::vector<std::string>>& columns,
-                               bool union_by_name, const std::exception_ptr& differs, const Decode& decode) {
-    std::vector<FileMetadata> whole;
+  static CommonColumns Compare(const std::vector<FileMetadata>& whole, std::span<const TableFile> files,
+                               const std::optional<std::vector<std::string>>& columns, bool union_by_name, const std::exception_ptr& differs) {
     std::vector<std::string_view> names;
-    for (size_t f = 0; f < files.size(); ++f) {
-      whole.push_back(std::move(decode({footers[f]}, std::nullopt, nullptr, files.subspan(f, 1)).front()));
-      names.push_back(files[f].name);
-    }
+    for (const auto& file : files) names.push_back(file.name);
     auto common = CompareFiles(whole, names, union_by_name);
     if (!columns) return common;
     CommonColumns chosen;
@@ -1267,7 +1338,7 @@ class Plan final : public ScanPlan {
     int64_t low = 0, high = 0;
     for (size_t i = 0; i < metadata.groups.size(); ++i) {
       const auto& group = metadata.groups[i];
-      const auto bounds = IntegerBounds(group.Column(key), Layout(group).encodings[key]);
+      const auto bounds = IntegerBounds(group.Column(key), Layout(group).encodings[key], metadata.schema.fields[key].type);
       // Statistics nominate a short run of contiguous groups. Release requires
       // proof from the data and definition levels of every group.
       if (!bounds || group.rows <= 0 || group.rows > 131072 ||
@@ -1358,25 +1429,74 @@ class Plan final : public ScanPlan {
     if (column.data_pages) return column.data_pages;
     return group.indexed && column.offset_index.valid(Layout(group).footer_start) ? column.offset_index.length / 18 : 0;
   }
+  // About what the values of a leaf take for a whole row group once they are decoded.
+  static double LeafBytes(const NestedLeaf& leaf, const ColumnRange& column) {
+    const auto positive = [](int64_t n) { return static_cast<double>(std::max<int64_t>(n, 0)); };
+    const auto& type = leaf.path.type;
+    const auto values = positive(column.values);
+    if (!type.has_byte_offsets()) return values * ValueBitWidth(type) / 8;
+    // A text in a dictionary is in the file only once. If the file does not tell how long they are together, this is a guess.
+    constexpr double kUsualText = 32;
+    const auto texts = column.logical_string_bytes >= 0 ? positive(column.logical_string_bytes)
+        : leaf.encoding.fixed ? values * static_cast<double>(leaf.encoding.fixed_length())
+        : std::max(positive(column.uncompressed_bytes), values * kUsualText);
+    return values * type.offset_width() + texts;
+  }
+  // What it takes to put a leaf of a nested column into lists and structs: for each of these around it, whether a row is there, and
+  // where the items of a list begin. Each item of a page writes a place, and only the first of a row keeps it. And the levels of a
+  // page say where each item belongs. The first number is for all of that while the leaf is read, the second one for what stays and
+  // does not belong to the leaf before as well. Nobody knows how many lists there are inside of others: at most one for each item.
+  std::pair<double, double> PlacesOf(const RowGroup& group, size_t c, size_t leaf, double rows, double items, double pages) const {
+    const auto& leaves = Layout(group).leaves[c];
+    const auto& path = leaves[leaf].path.children;
+    const auto* type = &Layout(group).schema.fields[c].type;
+    const double page = items / pages;
+    double all = 2 * sizeof(int16_t) * page, own = 0;
+    bool shared = leaf > 0;
+    for (size_t depth = 0; depth < path.size(); ++depth) {
+      const bool list = type->has_list_offsets();
+      const auto bytes = (list ? sizeof(int64_t) + 1 : 1) * (rows + page);
+      all += bytes;
+      if (!shared) own += bytes;
+      if (list) rows = std::max(rows, items);
+      const auto& before = leaves[leaf ? leaf - 1 : 0].path.children;
+      shared = shared && depth < before.size() && before[depth] == path[depth];
+      type = &type->fields()[path[depth]].type;
+    }
+    return {all, own};
+  }
   // About what a reader holds while it goes through a part of a row group with so many rows: of each column a page and
   // the values of a batch, and the dictionary. A batch ends with the first page that does. That page is gone before the next
   // column needs one, and those of the columns with larger pages stay. The first `early` columns are read for the conditions,
   // and only their own pages limit such a batch. The others then get it in parts if their pages are smaller.
+  // A nested column is put together for the whole row group, one leaf after the other. A leaf comes in pieces, which are there
+  // until all of them have been copied to one place.
   ReaderNeeds ReaderBytes(const RowGroup& group, std::span<const size_t> columns, size_t early, uint64_t rows) const {
     const auto positive = [](int64_t n) { return static_cast<double>(std::max<int64_t>(n, 0)); };
     const auto all = static_cast<double>(std::max<int64_t>(group.rows, 1));
     // A page takes `growth` times as much once its values are converted. Each column is read from the footer once: to decode its entry
     // takes longer than all of this.
-    struct Seen { ColumnRange column; double pages, width; bool text; double growth; };
+    struct Seen { ColumnRange column; double pages, width; bool text; double growth, nested; };
+    double bytes = 0, largest = 0, passing = 0, texts = 0, pieces = 0, places = 0, shared = 0;
     std::vector<Seen> seen;
-    const auto visit = [&](const ColumnRange& column, double pages, size_t width, bool text, double growth) { seen.push_back({column, pages, static_cast<double>(width), text, growth}); };
+    const auto visit = [&](const ColumnRange& column, double pages, size_t width, bool text, double growth, double nested = 0) { seen.push_back({column, pages, static_cast<double>(width), text, growth, nested}); };
     const auto look = [&](std::span<const size_t> of) {
       seen.clear();
       for (const auto c : of) {
         if (SharesValue(group, c)) continue;
         const auto& type = metadata.schema.fields[c].type;
         if (type.is_nested()) {
-          for (const auto& leaf : group.Nested(c)) visit(leaf, std::max(positive(leaf.data_pages), 1.0), 2 * sizeof(int64_t), false, 1.0);
+          const auto& leaves = Layout(group).leaves[c];
+          const auto ranges = group.Nested(c);
+          double read = 0;
+          for (size_t i = 0; i < ranges.size(); ++i) {
+            const auto pages = std::max(positive(ranges[i].data_pages), 1.0);
+            visit(ranges[i], pages, 0, false, 1.0, LeafBytes(leaves[i], ranges[i]));
+            const auto [all_places, own] = PlacesOf(group, c, i, all, positive(ranges[i].values), pages);
+            places += own;
+            read = std::max(read, all_places);
+          }
+          places += read;
         } else {
           const auto& encoding = Layout(group).encodings[c];
           const auto growth = encoding.fixed ? (sizeof(uint32_t) + double(encoding.fixed_length())) / encoding.fixed : 1;
@@ -1386,14 +1506,13 @@ class Plan final : public ScanPlan {
         }
       }
     };
-    double bytes = 0, largest = 0, passing = 0, texts = 0;
     double zstd = 0, brotli = 0, gzip = 0;  // The working memory of these. All columns share the first one.
     auto batch = static_cast<double>(std::min<uint64_t>(rows, 32768));
     early = std::min(early, columns.size());
     for (const auto of : {columns.first(early), columns.subspan(early)}) {
       look(of);
-      for (const auto& [column, pages, width, text, growth] : seen) batch = std::min(batch, all / pages);
-      for (const auto& [column, pages, width, text, growth] : seen) {
+      for (const auto& [column, pages, width, text, growth, nested] : seen) batch = std::min(batch, all / pages);
+      for (const auto& [column, pages, width, text, growth, nested] : seen) {
         const auto stored = positive(column.length), size = growth * std::max(stored, positive(column.uncompressed_bytes));
         const auto dictionary = stored ? size * std::min(positive(column.dictionary_bytes) / stored, 1.0) : 0;
         const auto page = (size - dictionary) / pages + (column.codec == Codec::Uncompressed ? 0 : stored / pages);
@@ -1402,17 +1521,19 @@ class Plan final : public ScanPlan {
         if (column.codec == Codec::Brotli) brotli += sizeof(parquet_brotli::Decoder) + std::min(3 * size / pages, 24.0 * (1 << 20));
         if (all / pages > batch) bytes += page;
         else largest = std::max(largest, page);
-        // A list has several values in a row. Two batches exist while the stage after this one works on the first.
-        const auto values = batch * std::max(positive(column.values) / all, 1.0) * width;
-        bytes += dictionary + 2 * values;
+        // Two batches exist while the stage after this one works on the first. Those of a nested column are parts of it.
+        const auto values = nested ? nested / all * batch : batch * width;
+        bytes += dictionary + values + (nested ? nested : values);
+        if (nested && !early) shared += values;  // A condition copies the rows that it leaves.
+        if (pages > 1 || positive(column.values) > 32768) pieces = std::max(pieces, nested);  // More than one piece.
         passing += values;
         if (text) texts += (column.logical_string_bytes >= 0 ? positive(column.logical_string_bytes) : size) / all * batch;
       }
     }
     // A damaged footer can say anything.
-    bytes += texts + largest + zstd + gzip + brotli;
+    bytes += texts + largest + pieces + places + zstd + gzip + brotli;
     const auto whole = [](double n) { return static_cast<uint64_t>(std::min(n, 1e15)); };
-    return {whole(bytes), whole(passing), whole(passing + texts), std::max<uint64_t>(whole(batch), 1)};
+    return {whole(bytes), whole(passing), whole(passing + texts), std::max<uint64_t>(whole(batch), 1), whole(shared)};
   }
   // What decides how far some columns of a row group can be divided. Two parts decompress the page at the
   // boundary between them, and each part decodes the dictionaries again.
@@ -1484,61 +1605,6 @@ class Plan final : public ScanPlan {
     const bool by_bytes = !positions && !reads_host_files && limit / contexts >= ReadAheadSettings().query_bytes;
     return by_bytes ? ReadAheadSettings().part_bytes.load() : UINT64_MAX;
   }
-  std::optional<SinkProducerBound> SinkBound(const ScanProjection& projection, size_t contexts,
-                                            uint64_t retained_rows, uint64_t cap) const override {
-    if (positions || hidden || projection.filtering || !projection.byte_lengths.empty() || coverage || reuse || std::ranges::any_of(projection.outputs,
-        [&](auto c) { return schema().fields[c].type.is_nested(); })) return {};
-    uint64_t largest = 0, rows = 0, largest_pages = 0, smallest_group = UINT64_MAX, brotli = 0;
-    // The same choice as in State::PlanRanges.
-    const bool few = metadata.groups.size() <= contexts / 2;
-    const bool may_split = std::ranges::any_of(metadata.groups, [&](const auto& g) {
-      return g.rows && (few ? PartsShared(g, projection.outputs, SharedPartBytes(cap, contexts))
-                            : PartsAhead(g, projection.outputs, ReadAheadSettings().ahead_bytes, contexts)) > 1;
-    });
-    WorkingBound variable(cap);
-    for (const auto& group : metadata.groups) {
-      if (!group.rows) continue;
-      rows += group.rows;
-      smallest_group = std::min<uint64_t>(smallest_group, group.rows);
-      WorkingBound bytes(cap), pages(cap);
-      for (size_t i : projection.outputs) {
-        const auto& column = group.Column(i);
-        if (!AddReader(bytes, pages, brotli, group, i)) return {};
-        if (may_split && group.indexed) {
-          const auto& offsets = group.Indexes(i).offsets;
-          if (offsets.valid(Layout(group).footer_start)) pages.Add(offsets.length, 40);
-        }
-        if (metadata.schema.fields[i].type.has_byte_offsets()) {
-          if (column.logical_string_bytes < 0) return {};
-          variable.Add(column.logical_string_bytes);
-          bytes.Add(column.logical_string_bytes, 3);
-        }
-      }
-      bytes.Add(pages.bytes());
-      largest = std::max(largest, bytes.bytes());
-      largest_pages = std::max(largest_pages, pages.bytes());
-      if (largest == cap || variable.bytes() == cap) return {};
-    }
-    WorkingBound total(cap);
-    total.Add(contexts, ReaderScratchBytes());
-    // A context holds one Brotli window at a time and frees it with the page.
-    total.Add(contexts, brotli);
-    // A worker may have published an older group before opening its next one.
-    total.Add(contexts, largest);
-    total.Add(contexts + 1, largest);
-    // An ordered projection can straddle a partial group at either end.
-    // Count complete page backings even when the sink retains just one row.
-    if (may_split) {
-      // Adjacent ranges can lease separate copies of a shared boundary page.
-      total.Add(contexts, largest_pages);
-      total.Add(contexts + rows / range_rows, sizeof(RangeBoundary));
-    } else {
-      total.Add(std::min<uint64_t>(metadata.groups.size(), retained_rows / smallest_group + 2), largest_pages);
-    }
-    if (reads_host_files) total.Add(contexts, HostReadAhead().window);
-    if (total.bytes() == cap || variable.bytes() == cap) return {};
-    return SinkProducerBound{total.bytes(), rows, variable.bytes()};
-  }
   uint64_t ReductionWorkingBytes(const ScanProjection& projection, std::size_t contexts,
                                  uint64_t cap) const override {
     if (positions) return cap;
@@ -1562,7 +1628,7 @@ class Plan final : public ScanPlan {
     for (const auto& group : metadata.groups) {
       const auto& key = group.Column(column);
       if (!key.exact_bounds || key.null_count != 0) return false;
-      const auto bounds = IntegerBounds(key, Layout(group).encodings[column]);
+      const auto bounds = IntegerBounds(key, Layout(group).encodings[column], metadata.schema.fields[column].type);
       if (!bounds || (previous && bounds->first < *previous)) return false;
       previous = bounds->second;
     }
@@ -1574,7 +1640,7 @@ class Plan final : public ScanPlan {
     size_t n = 0;
     for (size_t i = 0; i < groups; ++i) {
       const auto& group = metadata.groups[i * (metadata.groups.size() - 1) / (groups - 1)];
-      const auto bounds = IntegerBounds(group.Column(column), Layout(group).encodings[column]);
+      const auto bounds = IntegerBounds(group.Column(column), Layout(group).encodings[column], metadata.schema.fields[column].type);
       // Overlapping group ranges repeatedly sample the same extremes.
       if (!bounds || bounds->first == bounds->second || (n && bounds->first < sample[n - 1])) return 0;
       sample[n++] = bounds->first;
@@ -1585,7 +1651,7 @@ class Plan final : public ScanPlan {
   bool NeedsRuntimeFilter(size_t column, const RuntimeFilter& filter) const override {
     if (positions) return false;
     for (const auto& group : metadata.groups) {
-      const auto bounds = IntegerBounds(group.Column(column), Layout(group).encodings[column]);
+      const auto bounds = IntegerBounds(group.Column(column), Layout(group).encodings[column], metadata.schema.fields[column].type);
       if (!bounds || !filter.covers(bounds->first, bounds->second)) return true;
     }
     return false;
@@ -1596,7 +1662,7 @@ class Plan final : public ScanPlan {
     for (const auto& group : metadata.groups) {
       if (!group.rows) continue;
       const auto& key = group.Column(column);
-      const auto bounds = IntegerBounds(key, Layout(group).encodings[column]);
+      const auto bounds = IntegerBounds(key, Layout(group).encodings[column], metadata.schema.fields[column].type);
       if (!bounds || key.null_count != 0) return {};
       result = result ? std::pair(std::min(result->first, bounds->first), std::max(result->second, bounds->second)) : *bounds;
     }
@@ -1758,7 +1824,7 @@ class Plan final : public ScanPlan {
       if (text) {
         if (!chunk.lower || !chunk.upper) alike = false;
         else texts = texts ? std::pair{std::max(texts->first, *chunk.lower), std::min(texts->second, *chunk.upper)} : std::pair{*chunk.lower, *chunk.upper};
-      } else if (const auto bounds = IntegerBounds(chunk, Layout(group).encodings[c])) {
+      } else if (const auto bounds = IntegerBounds(chunk, Layout(group).encodings[c], metadata.schema.fields[c].type)) {
         numbers = numbers ? std::pair{std::max(numbers->first, bounds->first), std::min(numbers->second, bounds->second)} : *bounds;
       } else {
         alike = false;
@@ -1801,7 +1867,7 @@ class Plan final : public ScanPlan {
     detail::ProjectByteLengths(plan, projection);
   }
   void ProjectCodedText(const BoundPlan& plan, ScanProjection& projection) const override {
-    detail::ProjectCodedText(plan, projection);
+    detail::ProjectCodedText(plan, projection, true);
   }
   bool CanUseCutoff(size_t) const override { return !positions && !coverage && !reuse; }
   bool IsPositionFetch() const override { return positions != nullptr; }
@@ -1959,7 +2025,7 @@ class Plan final : public ScanPlan {
         if (supports_int_bounds(layout.schema.fields[c].type, layout.encodings[c])) {
           const auto& column = group.Column(c);
           if (column.null_count == group.rows) continue;
-          bounds = IntegerBounds(column, layout.encodings[c]);
+          bounds = IntegerBounds(column, layout.encodings[c], metadata.schema.fields[c].type);
         }
         if (!bounds) {
           total = false;
@@ -2102,6 +2168,7 @@ State::State(const Plan& plan, std::shared_ptr<QueryBudget> budget,
       eager_columns_ = selected_.size();
     }
   }
+  for (size_t i = 0; i < eager_columns_; ++i) key_lanes_.push_back(KeyLanes::Of(plan.schema().fields[selected_[i]].type).value_or(KeyLanes{0, false}));
   (projection.cutoff && projection.cutoff->is_text() ? text_cutoff_ : cutoff_) = projection.cutoff;
   passes_places_ = projection.require_positions;
   batch_waits_ = projection.batch_waits;
@@ -2563,7 +2630,7 @@ bool MatchesKeys(const FileLayout& layout, const RowGroup& group, std::span<cons
   for (const auto& binding : keys) {
     const auto c = selected[binding.column];
     const auto& stats = group.Column(c);
-    const auto bounds = IntegerBounds(stats, layout.encodings[c]);
+    const auto bounds = IntegerBounds(stats, layout.encodings[c], layout.schema.fields[c].type);
     if (stats.null_count == group.rows ||
         (bounds && !binding.filter->MayMatchRange(bounds->first, bounds->second))) return false;
   }
@@ -2650,7 +2717,7 @@ void State::PlanRanges(size_t contexts, std::span<const ScanKeyFilter> keys, con
     for (const auto& key : keys) {
       const auto c = selected_[key.column];
       const auto range = group.Column(c);
-      const auto bounds = IntegerBounds(range, plan_.Layout(group).encodings[c]);
+      const auto bounds = IntegerBounds(range, plan_.Layout(group).encodings[c], plan_.schema().fields[c].type);
       const bool all_pass = range.null_count == 0 && bounds && key.filter->covers(bounds->first, bounds->second);
       if (!all_pass) look(key.column);
     }
@@ -2664,10 +2731,9 @@ void State::PlanRanges(size_t contexts, std::span<const ScanKeyFilter> keys, con
   const auto shared_bytes = plan_.SharedPartBytes(budget_->state()->limit, contexts);
   split_all(survives, [&](const RowGroup& group, bool located) {
     uint64_t most = contexts / survivors;
-    // Contexts that are done early take further parts. But two of them decompress each page at a boundary, as for PartsAhead. With pages of
-    // 1 MiB that is up to a third more CPU time for little. A boundary for eight pages would avoid half of these cases, but files with
-    // small pages lost about half of what they gain. With one or two contexts there is next to nothing to share out, and the parts took up
-    // to 13 % longer.
+    // Contexts that are done early take further parts. But two of them decompress each page at a boundary, as for PartsAhead. That is up to
+    // a fifth more CPU time. With a boundary for eight pages it was less, but one query lost more than half of what it gains. With one or
+    // two contexts there is next to nothing to share out, and the parts took up to 13 % longer.
     if (contexts > 2 && in_one_place(group)) most = std::clamp(1 + plan_.PagingOf(group, selected_).pages / 3, most, 3 * most);
     const auto count = std::min(plan_.PartsShared(group, selected_, shared_bytes, located), most);
     // A context that has read as far ahead as it may waits for those before it. So a part must not be longer than that.
@@ -2809,7 +2875,7 @@ ReaderNeeds State::Needs(const Range& range) const {
   const auto made = needs.rows * made_row_bytes_;
   needs.all += made;
   needs.batch += made;
-  if (batch_waits_) needs.all += needs.batch;
+  if (batch_waits_) needs.all += needs.batch - needs.shared;
   return needs;
 }
 
@@ -3724,7 +3790,7 @@ std::optional<uint64_t> State::BestRank(const RowGroup& group) const {
   }
   const auto encoding = plan_.Layout(group).encodings[cutoff_->column];
   if (!encoding.bytes || encoding.bytes > 8) return 0;
-  const auto bounds = IntegerBounds(stats, encoding);
+  const auto bounds = IntegerBounds(stats, encoding, cutoff_->type);
   if (!bounds) return 0;
   auto rank = [&](int64_t bound) {
     return cutoff_->Rank(cutoff_->type == Type::UInt64 ? Int128{static_cast<uint64_t>(bound)} :
@@ -3947,7 +4013,14 @@ ScanResult State::ReadNext(QueryState& query, std::size_t index, uint64_t max_ro
         if (part->range && caller_may_stop_) query.BeginsPart();
         if (part->range && !NextPart(false).range) query.Wake();  // Those that are too many can finish now.
       }
-      if (!part->range) return {ScanStatus::Finished, {}, 0};
+      if (!part->range) {
+        if (!std::exchange(context.ended, true)) {
+          context.LetGo(budget_);
+          // All contexts have the same of these. Whoever has ended does not look at them any more.
+          if (ended_.fetch_add(1, std::memory_order_acq_rel) + 1 == contexts_.size()) settled_.clear();
+        }
+        return {ScanStatus::Finished, {}, 0};
+      }
     } while (!context.end);
     if (context.located && (context.located != context.group || !context.split)) {
       context.located.reset();
@@ -4307,7 +4380,7 @@ ScanResult State::ReadNext(QueryState& query, std::size_t index, uint64_t max_ro
     auto status = Prepare(query, context, index, cursors.subspan(slot, 1), work);
     if (status != ScanStatus::Ready) return {status, {}, 0};
     context.observe_keys = false;
-    const auto low = IntegerBounds(group.Column(range.column), context.layout->encodings[range.column])->first;
+    const auto low = IntegerBounds(group.Column(range.column), context.layout->encodings[range.column], plan_.schema().fields[range.column].type)->first;
     if (cursors[slot].reader.ContainsConsecutiveKeys(low, group.rows) &&
         --plan_.coverage->remaining == 0) range.publish(query, range.low, range.high);
   }
@@ -4338,11 +4411,29 @@ ScanResult State::ReadNext(QueryState& query, std::size_t index, uint64_t max_ro
     };
     // Most batches fit even if all their texts are as long as they can be.
     auto bytes = texts(&ColumnReader::MostTextBytes);
-    if (!work.Fits(count, bytes)) bytes = texts(&ColumnReader::NextTextBytes);
-    while (count > 1 && !work.Fits(count, bytes)) {
-      count = (count + 1) / 2;
-      work.cut = true;
+    if (!work.Fits(count, bytes)) {
+      // The batch is halved until it fits. With little memory it has far fewer rows then, and it would take longer to add up all the
+      // texts that do not fit than to read those that do. So this begins with rows that fit for sure, and goes back to twice as many
+      // as long as they fit too.
+      const auto all = count;
+      uint32_t halves = 0;
+      const auto halved = [&](uint32_t times) {
+        auto rows = all;
+        while (times--) rows = (rows + 1) / 2;
+        return rows;
+      };
+      for (; count > 1 && !work.Fits(count, bytes); bytes = texts(&ColumnReader::MostTextBytes)) count = halved(++halves);
       bytes = texts(&ColumnReader::NextTextBytes);
+      for (; halves; --halves) {
+        const auto fits = std::exchange(count, halved(halves - 1));
+        const auto more = texts(&ColumnReader::NextTextBytes);
+        if (!work.Fits(count, more)) {
+          count = fits;
+          work.cut = true;
+          break;
+        }
+        bytes = more;
+      }
     }
     if (count) work.text_bytes += bytes / count;
     return count;
@@ -5008,28 +5099,20 @@ SelectedPrefix State::SelectScanRows(Context& context, uint32_t count, ScanWork&
       for (const auto& range : ranges.view()) word &= RangeMask(range, start, lanes);
       auto intersect = [&](size_t c, const RuntimeFilter& filter) {
         const auto& column = context.filters[c];
-        const auto bytes = context.layout->encodings[selected_[c]].bytes;
+        const auto key_lanes = key_lanes_[c];
         const auto offset = column.offset + start;
-        const auto* values = column.values.data() + bytes * offset;
+        const auto* values = column.values.data() + key_lanes.width * offset;
         if (std::popcount(word) <= 8) {
           // Earlier predicates already rejected most lanes. Probe only the
           // surviving keys instead of gathering a bitmap word for every lane.
           auto remaining = word;
           while (remaining) {
             const auto lane = std::countr_zero(remaining);
-            int64_t value;
-            if (bytes == 8) {
-              std::memcpy(&value, values + bytes * lane, sizeof(value));
-            } else {
-              int32_t narrow;
-              std::memcpy(&narrow, values + bytes * lane, sizeof(narrow));
-              value = narrow;
-            }
-            if (!filter.Contains(value)) word &= ~(uint64_t{1} << lane);
+            if (!filter.Contains(key_lanes.Load(values + key_lanes.width * lane))) word &= ~(uint64_t{1} << lane);
             remaining &= remaining - 1;
           }
         } else {
-          word &= filter.Mask(values, bytes, lanes);
+          word &= filter.Mask(values, key_lanes, lanes);
         }
         if (column.validity.size())
           word &= ValidityMask(reinterpret_cast<const uint8_t*>(column.validity.data()), offset, lanes);
@@ -5611,12 +5694,10 @@ namespace {
 
 using detail::parquet_scan::LocalFile;
 
-// The footers that registering a table has read.
+// The footers that a statement has read, or registering a table.
 struct OpenedParquet final : detail::OpenedFiles {
   std::shared_ptr<const detail::parquet_scan::BoundMetadata> bound;
   std::optional<LocalFile::Version> version;  // Of a single file. Several have theirs in `bound`.
-  uint64_t footer_bytes = 0;
-  uint64_t bytes() const override { return footer_bytes; }
 };
 
 // The footers of a new scan, unless one of the files could change without a trace. `now` is
@@ -5627,12 +5708,19 @@ std::shared_ptr<const OpenedParquet> KeepFooters(const detail::parquet_scan::Pla
   kept->bound = plan.bound;
   if (plan.file) {
     kept->version = static_cast<const LocalFile&>(*plan.file).version();
-    kept->footer_bytes = plan.metadata.columns->footer_bytes();
-    return LocalFile::Settled(*kept->version, now) ? kept : nullptr;
+    if (!LocalFile::Settled(*kept->version, now)) return nullptr;
+    plan.bound->data.columns->CountIn(kept->held);
+    return kept;
   }
-  for (const auto& part : plan.bound->parts) {
+  for (const auto& part : plan.bound->parts)
     if (!LocalFile::Settled(*part->version, now)) return nullptr;
-    kept->footer_bytes += part->layout.columns->footer_bytes();
+  // One constant stands for a column in all files that do not have it.
+  std::unordered_set<const detail::parquet_scan::MadeUpColumn*> made_up;
+  for (const auto& part : plan.bound->parts) {
+    const auto& columns = *part->layout.columns;
+    columns.CountIn(kept->held);
+    for (size_t c = 0; c < plan.schema().fields.size(); ++c)
+      if (const auto* column = columns.MadeUp(c); column && made_up.insert(column).second) kept->held->Add(column->held_bytes());
   }
   return kept;
 }
@@ -5650,8 +5738,12 @@ std::shared_ptr<detail::parquet_scan::Plan> UseFooters(const OpenedParquet& kept
     // The scan opens the files by the paths in `parts`. Reading the footers would have opened them
     // here. NFS asks its server about a file when it is opened, but not for each look at its path.
     const auto& part = *kept.bound->parts[f];
-    if (detail::PathText(std::filesystem::absolute(detail::PathFromText(paths[f]))) != part.path ||
-        LocalFile(part.path).version() != part.version) return {};
+    if (detail::PathText(std::filesystem::absolute(detail::PathFromText(paths[f]))) != part.path) return {};
+    try {
+      if (LocalFile(part.path).version() != part.version) return {};
+    } catch (const detail::FileError& error) {
+      throw detail::FileError(error.error(), paths[f]);  // By the name that the caller knows.
+    }
   }
   return std::make_shared<Plan>(nullptr, kept.bound);
 }
@@ -5698,25 +5790,26 @@ Query ScanExpandedParquet(const Session& session, const std::vector<std::string>
       session, std::make_shared<detail::Input>(OpenParquet(session, expanded, std::move(columns), options, reader)));
 }
 
+// Reads the footers for SQL. The session keeps them for its next statements.
+std::shared_ptr<detail::ScanPlan> OpenAndKeepParquet(const Session& session, const std::vector<std::string>& paths,
+                                                     const detail::FileScanOptions& options = {}) {
+  const auto now = std::chrono::system_clock::now() + detail::parquet_scan::footer_clock_ahead;
+  auto scan = OpenParquet(session, paths, std::nullopt, options, Reader::Sql);
+  detail::CatalogAccess::Get(session)->KeepOpened("parquet", paths, options,
+                                                  KeepFooters(static_cast<const detail::parquet_scan::Plan&>(*scan), now));
+  return scan;
+}
+
 void RegisterExpandedParquet(Session& session, std::string name, std::vector<std::string> expanded,
-                             std::chrono::system_clock::time_point now = std::chrono::system_clock::now(),
                              const std::vector<std::string>& primary_key = {}) {
   if (expanded.empty()) throw EngineError(ErrorCode::Invalid, "RegisterParquet requires at least one path");
   EnableParquetSql(session);
-  const auto scan = OpenParquet(session, expanded, std::nullopt, {}, Reader::Sql);
-  const auto& plan = static_cast<const detail::parquet_scan::Plan&>(*scan);
   // First what can fail without harm. Once the name reads the new files, this must not throw.
-  detail::CatalogAccess::Get(session)->LeaveOpened("parquet", expanded, KeepFooters(plan, now));
-  detail::CatalogAccess::RegisterFileEntry(session, "parquet", std::move(name), std::move(expanded), plan.schema(), false,
-                                           primary_key);
+  const auto schema = OpenAndKeepParquet(session, expanded)->schema();
+  detail::CatalogAccess::RegisterFileEntry(session, "parquet", std::move(name), std::move(expanded), schema, false, primary_key);
 }
 
 }  // namespace
-
-void detail::parquet_scan::RegisterParquetAt(Session& session, std::string name, std::vector<std::string> paths,
-                                             std::chrono::system_clock::time_point now) {
-  RegisterExpandedParquet(session, std::move(name), std::move(paths), now);
-}
 
 Query ScanParquet(const Session& session, const std::string& path,
     std::optional<std::vector<std::string>> columns) {
@@ -5815,12 +5908,21 @@ void EnableParquetSql(Session& session) {
   detail::FileFormatSqlHooks hooks;
   // Catalog entries and read_parquet(...) pass already-expanded file paths; do not
   // re-run glob expansion on them or a deleted literal like file[1].parquet could match file1.parquet.
-  hooks.scan = [](const Session& s, const std::vector<std::string>& paths, const detail::FileScanOptions& options,
-                  const std::shared_ptr<const detail::OpenedFiles>& opened) {
-    if (opened)
-      if (auto scan = UseFooters(static_cast<const OpenedParquet&>(*opened), paths))
-        return detail::QueryAccess::Make(s, std::make_shared<detail::Input>(std::move(scan)));
-    return ScanExpandedParquet(s, paths, std::nullopt, options, Reader::Sql);
+  hooks.scan = [](const Session& s, const std::vector<std::string>& paths, const detail::FileScanOptions& options) {
+    const auto catalog = detail::CatalogAccess::Get(s);
+    std::shared_ptr<detail::ScanPlan> scan;
+    if (const auto kept = catalog->FindOpened("parquet", paths, options)) {
+      const auto drop = [&] { catalog->DropOpened("parquet", paths, options, *kept); };
+      try {
+        scan = UseFooters(static_cast<const OpenedParquet&>(*kept), paths);
+      } catch (...) {
+        drop();
+        throw;
+      }
+      if (!scan) drop();  // Reading the files again can fail.
+    }
+    if (!scan) scan = OpenAndKeepParquet(s, paths, options);
+    return detail::QueryAccess::Make(s, std::make_shared<detail::Input>(std::move(scan)));
   };
   hooks.inspect = [](const Session& s, const std::vector<std::string>& paths) {
     return ScanExpandedParquet(s, paths, std::nullopt, {}, Reader::Sql).schema();
@@ -5857,6 +5959,6 @@ void detail::parquet_scan::RegisterParquetWithKey(Session& session, std::string 
     auto ex = detail::CatalogAccess::ExpandFilePath(p, "parquet");
     expanded.insert(expanded.end(), ex.begin(), ex.end());
   }
-  RegisterExpandedParquet(session, std::move(name), std::move(expanded), std::chrono::system_clock::now(), primary_key);
+  RegisterExpandedParquet(session, std::move(name), std::move(expanded), primary_key);
 }
 }  // namespace quixote

@@ -66,9 +66,14 @@ jobs:
       - name: Build and run native tests
         run: |
           uv run --no-sync python scripts/workspace.py check
-          # CMake finds the oneTBB of mise.toml, because mise puts its folder on PATH.
+          # CMake finds the oneTBB of mise.toml, because mise puts its folder on PATH. The tests that compare with the Arrow C++ library
+          # take the one that PyArrow has inside.
           cmake --preset parquet \
             -DQUIXOTE_BUILD_TBB=ON \
+            -DQUIXOTE_TEST_ARROW_REFERENCE=ON \
+            -DQUIXOTE_BUILD_ARROW_ADAPTER=ON \
+            -DArrow_DIR="$PWD/tests/qualification/pyarrow" \
+            -DParquet_DIR="$PWD/tests/qualification/pyarrow" \
             -DCMAKE_C_FLAGS_RELWITHDEBINFO="-O2 -g0 -DNDEBUG" \
             -DCMAKE_CXX_FLAGS_RELWITHDEBINFO="-O2 -g0 -DNDEBUG"
           cmake --build --preset parquet
@@ -105,6 +110,8 @@ jobs:
             -C cmake.define.BUILD_TESTING=true \
             -C cmake.define.QUIXOTE_BUILD_TBB=OFF \
             -e .
+          # The command of the package has to do all that the program does.
+          mkdir -p build/command-test && (cd build/command-test && ../parquet/command_test ../../.venv/bin/quixote)
           # Four processes, one for each core. The tests of a file stay together and share its fixtures. A crash ends the run of its file.
           QUIXOTE_TEST_EXTENSION_DIR="$PWD/build/parquet" \
             uv run --no-sync pytest tests/python -n 4 --dist loadfile --max-worker-restart 0 -q -rfEs --junitxml=build/parquet/python-checks.xml

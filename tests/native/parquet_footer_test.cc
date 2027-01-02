@@ -401,11 +401,11 @@ void StatisticsThatLookLikeRowGroups(const std::vector<std::byte>& file) {
 }
 
 std::vector<FileMetadata> DecodeTogether(const std::vector<const std::vector<std::byte>*>& files, const Share& share,
-                                         const std::optional<std::vector<std::string>>& columns = {}) {
+                                         const std::optional<std::vector<std::string>>& columns = {}, bool each_whole = false) {
   FooterReader reader(files.size());
   std::vector<Footer> footers;
   for (const auto* file : files) footers.push_back(reader.Read(MemoryFile(*file)));
-  return DecodeFooters(std::move(footers), columns, nullptr, share);
+  return DecodeFooters(std::move(footers), columns, nullptr, share, nullptr, {}, false, each_whole);
 }
 
 // Splitting a footer changes nothing but the time, so a mistake there can hide. Every piece of
@@ -485,8 +485,41 @@ void OddFilesCostLittle(const std::vector<std::byte>& file) {
   CHECK(DecodeTogether(files, share).size() == 200 && calls < 30);
 }
 
+// Several writers take turns, and each one has a schema of its own. The files are read together all the same. With more writers
+// than one remembers, they are still right.
+void WritersTakeTurns(const std::vector<std::byte>& file) {
+  const auto ref = Reference(file);
+  CHECK(ref);
+  std::vector<std::vector<std::byte>> writers;
+  for (size_t w = 0; w < 40; ++w) {
+    auto own = *ref;
+    own.key_value_metadata.emplace_back().key = "writer " + std::to_string(w);
+    own.row_groups.resize(1 + w % 3);
+    own.num_rows = 0;
+    for (const auto& group : own.row_groups) own.num_rows += group.num_rows;
+    if (w % 2) own.schema[1].__set_converted_type(format::ConvertedType::UINT_64);
+    writers.push_back(WithFooter(file, own, {1, 2, 3, 4, 5, 7}));
+  }
+  for (const size_t count : {2, 3, 40}) {
+    std::vector<const std::vector<std::byte>*> files;
+    for (size_t f = 0; f < 120; ++f) files.push_back(&writers[f % count]);
+    size_t calls = 0;
+    const Share share{[&](size_t, const std::function<void()>& work) { ++calls; work(); }, 200};
+    for (const bool each_whole : {false, true}) {
+      calls = 0;
+      const auto got = DecodeTogether(files, share, {}, each_whole);
+      CHECK(got.size() == files.size());
+      for (size_t f = 0; f < files.size(); ++f) {
+        CHECK(got[f].groups.size() == 1 + f % count % 3);
+        CHECK(got[f].schema.fields[0].type.is_unsigned_integer() == (f % count % 2 == 1));
+      }
+      if (count < 4) CHECK(calls <= count + 2);
+    }
+  }
+}
+
 // Files of one data set, decoded together. Each one gives what it gives alone with the columns
-// of the data set, or the first that cannot be read fails all of them.
+// of the data set, or with all that it has, or the first that cannot be read fails all of them.
 void DataSets(const std::vector<std::byte>& file) {
   const auto ref = Reference(file);
   CHECK(ref);
@@ -537,11 +570,13 @@ void DataSets(const std::vector<std::byte>& file) {
     std::optional<std::vector<std::string>> columns;
     if (round % 4 == 0) columns = {"w", "k"};
     auto names = columns;
+    const bool each_whole = !columns && round % 2;
     std::vector<FileMetadata> alone;
     std::string message;
     try {
       for (const auto* one : files) {
         alone.push_back(ReadMetadata(MemoryFile(*one), names));
+        if (each_whole) continue;
         if (!names) {
           names.emplace();
           for (const auto& field : alone.front().schema.fields) names->push_back(field.name);
@@ -553,7 +588,7 @@ void DataSets(const std::vector<std::byte>& file) {
     } catch (const EngineError& error) { message = error.what(); }
     for (const auto& how : {Share{}, share}) {
       try {
-        const auto together = DecodeTogether(files, how, columns);
+        const auto together = DecodeTogether(files, how, columns, each_whole);
         CHECK(message.empty() && together.size() == alone.size());
         for (size_t f = 0; f < alone.size(); ++f) {
           CHECK(together[f].schema == alone[f].schema && together[f].groups.size() == alone[f].groups.size());
@@ -1036,6 +1071,7 @@ int main(int argc, char** argv) {
   RUN(PiecesAreOfUse(groups));
   RUN(WrongGuessesEndSoon(groups));
   RUN(OddFilesCostLittle(groups));
+  RUN(WritersTakeTurns(groups));
   RUN(OffsetsCanBeAnything(groups));
   RUN(FieldOrderDoesNotChangeTheResult(groups));
   RUN(ColumnCountMustFitTheSchema(groups));
