@@ -102,6 +102,12 @@ void OnceForEachEntry() {
   CHECK(computed(few, "SELECT upper(d) AS x FROM t") == std::pair(uint64_t{40}, uint64_t{1}));
   // Nothing for what the query computes later, for the rows that are left, and for what is known without a text.
   CHECK(computed(few, "SELECT upper(d) AS x, i FROM t ORDER BY i LIMIT 5") == std::pair(uint64_t{0}, uint64_t{0}));
+  // But with a limit as large as this, it is not later.
+  CHECK(computed(few, "SELECT upper(d) AS x, i FROM t ORDER BY i LIMIT 16384") == std::pair(uint64_t{0}, uint64_t{0}));
+  CHECK(computed(few, "SELECT upper(d) AS x, i FROM t ORDER BY i LIMIT 16385") == std::pair(uint64_t{40}, uint64_t{1}));
+  // Each batch has a dictionary of its own here, and is read in many steps, because the texts are long.
+  const Coded many({.rows = 60000, .batches = 3, .words = 40, .longest = 2000, .nulls = false, .entry_nulls = false, .empty = 9}, 6);
+  CHECK(computed(many, "SELECT i, upper(d) AS x FROM t") == std::pair(uint64_t{120}, uint64_t{3}));
   CHECK(computed(few, "SELECT count(*) FILTER (WHERE d IS NULL) AS n, sum(length(e)) AS l FROM t") == std::pair(uint64_t{0}, uint64_t{0}));
   // A scan has a shorter way for one kind of length alone, but not for both and not for a key.
   CHECK(computed(few, "SELECT sum(length(d)) AS a, max(length(d)) AS b FROM t") == std::pair(uint64_t{0}, uint64_t{0}));

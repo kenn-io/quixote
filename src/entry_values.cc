@@ -13,6 +13,7 @@
 #include "kernels.h"
 #include "query.h"
 #include "quixote/error.h"
+#include "sort.h"
 #include "stack_guard.h"
 #include "string_ops_view.h"
 #include "utf8.h"
@@ -157,8 +158,9 @@ class Rewriter {
       }
       return std::make_shared<BoundExpr>(BoundExpr{Op::Column, e->type, e->nullable, width + static_cast<size_t>(at - found.begin())});
     };
-    // Below a sort with a limit, all but its keys is computed later, for the rows that are left: see TopKBeforeSelect.
-    const auto* const sort = stages.size() > 2 && stages[stages.size() - 3]->row_limit ? stages[stages.size() - 2] : nullptr;
+    // Below a sort with a small limit, all but its keys is computed later, for the rows that are left: see TopKBeforeSelect.
+    const auto* const limit = stages.size() > 2 ? stages[stages.size() - 3] : nullptr;
+    const auto* const sort = limit && limit->row_limit && *limit->row_limit + limit->row_offset <= kLateTopKMaxRows ? stages[stages.size() - 2] : nullptr;
     const auto comes_later = [&](size_t v) { return sort && !sort->order.empty() && std::ranges::find(sort->order, v, &BoundPlan::OrderKey::column) == sort->order.end(); };
     auto stage = std::make_shared<BoundPlan>(first);
     for (auto& key : stage->keys) key = column(key);

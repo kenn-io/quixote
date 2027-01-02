@@ -692,7 +692,8 @@ struct KeyColumn {
       if (id != kTexts) ++slots[id].remaining_parts;
     }
     for (auto& slot : slots) {
-      if (slot.remaining_parts > 1) slot.want_share = true;
+      // A part can be read in many steps, and all of them can use what is computed for the entries.
+      if (slot.remaining_parts > 1 || !entry_values.empty()) slot.want_share = true;
     }
   }
 
