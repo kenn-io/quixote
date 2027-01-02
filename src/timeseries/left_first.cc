@@ -104,6 +104,7 @@ std::shared_ptr<LeftFirst> LeftFirst::Make(const JoinPlan& join, uint64_t limit,
     out->ends_ = PieceFilter::Ends{match.left_time, match.left_time, match.forward ? Int128{0} : -distance, match.forward ? distance : Int128{0},
                                    within ? PieceFilter::Ends::Beyond::Nothing : match.forward ? PieceFilter::Ends::Beyond::Oldest : PieceFilter::Ends::Beyond::Newest};
   }
+  out->times_ = out->numbers_.size();
   for (const auto& number : out->numbers_) {
     if (number.add_to_first) out->time_places_.push_back(number.place);
     if (number.add_to_last) out->time_places_.push_back(number.place + 1);
@@ -224,14 +225,40 @@ void LeftFirst::MakePieces(QueryState& query) {
   }
 }
 
+// Whether the range of time leaves only a few rows of the row groups that the scan reads. It has to read the keys of all of them for a filter.
+bool LeftFirst::TimesLeaveFewRows() const {
+  if (!scan_knows_times_ || !time_column_) return false;
+  const auto& scan = *filters_->scan;
+  const auto& field = scan.schema().fields[*time_column_];
+  const auto column = std::make_shared<const BoundExpr>(BoundExpr{Op::Column, field.type, field.nullable, *time_column_});
+  Int128 from = INT64_MIN, to = INT64_MAX;
+  for (const auto& number : std::span(numbers_).first(times_)) {
+    if (number.add_to_first) from = std::max(from, number.first + *number.add_to_first);
+    if (number.add_to_last) to = std::min(to, number.last + *number.add_to_last);
+  }
+  const std::array conditions{LessEqual(NumberOrNull(field.type, from), column), LessEqual(column, NumberOrNull(field.type, to))};
+  std::vector<bool> wanted(scan.schema().fields.size());
+  wanted[*time_column_] = true;
+  const auto estimate = scan.EstimateScan(conditions, wanted);
+  if (!estimate || !estimate->columns[*time_column_].has_int_bounds) return false;
+  const Int128 first = estimate->columns[*time_column_].min_int, last = estimate->columns[*time_column_].max_int;
+  return std::min(to, last) - std::max(from, first) < (last - first) / 8;
+}
+
 void LeftFirst::MakeFilters(QueryState& query) {
   if (!filters_ || filters_->scan->EstimatedRows().value_or(0) / kRightRows < rows_) return;
   const auto &left = join_.left.plan->schema.fields, &right = join_.right.plan->schema.fields;
   const auto resource = std::make_shared<BudgetResource>(query.budget());
+  const bool few_rows = TimesLeaveFewRows();
   for (auto& [key, source_column, out] : filters_->keys) try {
     const auto column = join_.left_keys[key];
     const auto type = left[column].type;
     if (type != right[join_.right_keys[key]].type) continue;
+    // A file that is in the order of the key tells its first and last ones, and then a filter leaves out whole row groups.
+    const auto& scan = *filters_->scan;
+    std::array<int64_t, 32> sample;
+    const auto told = scan.SampleKeyBounds(source_column, sample);
+    if (few_rows && !told) continue;
     // Calls visit(key) for each left row that has one, until that returns false.
     const auto each = [&](auto visit) {
       std::array<int64_t, 1024> values;
@@ -257,7 +284,6 @@ void LeftFirst::MakeFilters(QueryState& query) {
     });
     const bool few = different.size() <= RuntimeFilter::kMaxPruningKeys;
     const auto count = few ? different.size() : rows_;
-    const auto& scan = *filters_->scan;
     const auto make = [&](uint64_t bytes, bool exact) {
       return std::allocate_shared<RuntimeFilter>(ResourceAllocator<RuntimeFilter>(resource), low, high, count, bytes, resource.get(), exact);
     };
@@ -265,8 +291,6 @@ void LeftFirst::MakeFilters(QueryState& query) {
     auto filter = make(low <= high ? RuntimeFilter::Capacity(count, low, high, exact, filters_->keys.size(), query.budget()->state()->limit) : 0, exact);
     each([&](int64_t value) { return filter->Insert(value), true; });
     // If all keys that the file tells of are there, only its first and last ones can leave out something.
-    std::array<int64_t, 32> sample;
-    const auto told = scan.SampleKeyBounds(source_column, sample);
     if (told && std::ranges::all_of(std::span(sample).first(told), [&](int64_t value) { return filter->Contains(value); })) filter = make(0, false);
     else if (few) filter->SetPruningKeys(different);
     out = std::move(filter);

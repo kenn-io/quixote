@@ -32,6 +32,7 @@ struct Few {
 struct Answer {
   std::vector<std::string> rows;
   uint64_t taken = 0, skipped = 0;  // the right rows that the join gets, and the row groups that the last scan does not read
+  uint64_t tested = 0;              // rows whose key that scan compares with those of the left rows
 };
 Answer Run(const Query& query) {
   const auto table = query.Collect({.profile = true});
@@ -41,7 +42,7 @@ Answer Run(const Query& query) {
   const auto profile = *table.profile();
   for (const auto& op : profile.operators) {
     if (op.name == "WindowJoin" || op.name == "AsofJoin") out.taken += op.build_rows;
-    if (op.name == "ParquetScan") out.skipped = op.row_groups_pruned;
+    if (op.name == "ParquetScan") out.skipped = op.row_groups_pruned, out.tested = op.runtime_filter_rows_in;
   }
   return out;
 }
@@ -351,16 +352,16 @@ void FewOfManyKeys(const std::string& folder) {
   Session session(Runtime::Make({2, 1, 256 << 20}), 128 << 20);
   EnableParquetSql(session);
   session.Execute("CREATE TABLE memory AS SELECT (range % 100)::INTEGER AS k, 's' || range % 100 AS sym, range // 100 AS ts, range % 7 AS bid FROM range(20000)");
-  session.Execute("CREATE TABLE trades AS SELECT k::INTEGER AS k, sym, at::BIGINT AS at FROM (VALUES (3, 's3', 190), (90, 's90', 199), (NULL, NULL, 50), (3, NULL, 199), (NULL, 's90', 199)) AS v(k, sym, at)");
+  session.Execute("CREATE TABLE trades AS SELECT k::INTEGER AS k, sym, at::BIGINT AS at FROM (VALUES (3, 's3', 190), (90, 's90', 199), (NULL, NULL, 195), (3, NULL, 199), (NULL, 's90', 199)) AS v(k, sym, at)");
   const auto view = [&](const std::string& name, const std::string& order) {
     const auto path = folder + "/" + name + ".parquet";
     WriteParquet(session.Sql("SELECT * FROM memory ORDER BY " + order), path, {.row_group_rows = 1000, .page_rows = 1000});
     session.Execute("CREATE VIEW " + name + " AS SELECT * FROM read_parquet('" + path + "')");
   };
-  view("by_time", "ts, k"), view("by_key", "k, ts");
+  view("by_time", "ts, k"), view("by_key", "k, ts"), view("mixed", "(ts * 7919 + k * 104729) % 20011, k, ts");
   const auto trades = session.Sql("SELECT * FROM trades");
   const std::vector<Expr> sums{CountRows().Alias("n"), Col("bid").Sum().Alias("bids"), Col("bid").FirstValue().Alias("first")};
-  for (const std::string source : {"memory", "by_time", "by_key"})
+  for (const std::string source : {"memory", "by_time", "by_key", "mixed"})
     for (const auto& by : {std::vector<std::string>{"k"}, {"sym"}, {"k", "sym"}}) {
       const auto quotes = session.Sql("SELECT * FROM " + source);
       const auto check = [&](const std::string& name, const Query& query, uint64_t most) {
@@ -370,7 +371,11 @@ void FewOfManyKeys(const std::string& folder) {
         if (all.taken != 20'000 || some.taken > most) throw std::runtime_error(about + "the join got " + std::to_string(some.taken) + " rows");
         // Each group has ten symbols there. Two have those of the trades.
         if (source == "by_key" && by.front() == "k" && some.skipped != 18) throw std::runtime_error(about + "the scan left out " + std::to_string(some.skipped) + " row groups");
+        // In a file without an order, a short range of time leaves so few rows that it is not worth it to read the keys of all.
+        const bool tests = by.front() == "k" && source != "memory" && !(source == "mixed" && (name == "a short window" || name == "the next quote"));
+        if ((some.tested > 0) != tests) throw std::runtime_error(about + "the scan tested " + std::to_string(some.tested) + " keys");
       };
+      check("a short window", trades.WindowJoin(quotes, by, by, "at", "ts", sums, {-5, 0}), 400);
       // By chance a filter lets other symbols through, here none.
       check("a window", trades.WindowJoin(quotes, by, by, "at", "ts", sums, {-199, 0}), 400);
       check("a window with the row before", trades.WindowJoin(quotes, by, by, "at", "ts", sums, {.start = -100, .end = 0, .valid_at_start = true}), 400);

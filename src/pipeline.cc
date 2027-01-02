@@ -8956,7 +8956,8 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
       bool waits = false;
       if (right_filters) {
         right_filters->trial_rows = FewRows().trial;
-        left_first->Fill(right_filters);
+        const auto time = FindProbeKey(join->right, join->asof->right_time);
+        left_first->Fill(right_filters, time && time->input->scan == right_filters->scan ? std::optional(time->column) : std::nullopt);
         stages[right_begin].build_gates.push_back(left_first->gate());
       }
       for (const auto& stage : std::span(stages).subspan(right_begin)) {

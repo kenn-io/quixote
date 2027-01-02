@@ -40,8 +40,9 @@ class LeftFirst {
   // With what a scan on the right tests its rows. If that are both ends of the time, it leaves out the rows before and after that of all left ones.
   // A scan does not hear of a time that a view computes, if that can fail, or of an unsigned one.
   void ScanReads(std::span<const WaitingConditions::Value> values);
-  // Of the scan on the right, which waits for gate(). They get the keys of the left rows, if these are few beside its own rows.
-  void Fill(std::shared_ptr<JoinFilters> filters) { filters_ = std::move(filters); }
+  // Of the scan on the right, which waits for gate(). They get the keys of the left rows, if these are few beside its own rows. `time_column` is its
+  // column with the time, if it has one.
+  void Fill(std::shared_ptr<JoinFilters> filters, std::optional<size_t> time_column) { filters_ = std::move(filters), time_column_ = time_column; }
   // After Look() has said so: tells more about single right rows, if the left ones are few beside them and each has a range.
   const PieceFilter* pieces() const { return pieces_.get(); }
   // Looks at the rows that have come. Returns whether it is known if they are few. All contexts call this until then.
@@ -71,11 +72,13 @@ class LeftFirst {
   void SetValues();
   void MakePieces(QueryState& query);
   void MakeFilters(QueryState& query);
+  bool TimesLeaveFewRows() const;
 
   const JoinPlan& join_;
   std::shared_ptr<OnlyRow> values_ = std::make_shared<OnlyRow>(std::make_shared<std::atomic<bool>>(false));
   WaitingConditions conditions_;
-  std::vector<Numbers> numbers_;
+  std::vector<Numbers> numbers_;  // The times come first.
+  size_t times_ = 0;              // how many of them are times
   std::vector<Text> texts_;
   size_t places_ = 0;
   std::optional<PieceFilter::Ends> ends_;
@@ -83,6 +86,7 @@ class LeftFirst {
   std::vector<size_t> time_places_;  // of the ends of the time
   bool scan_knows_times_ = false;
   std::shared_ptr<JoinFilters> filters_;
+  std::optional<size_t> time_column_;
   std::shared_ptr<const PieceFilter> pieces_;
   std::atomic<bool> known_{false}, looks_{false};
   // Of the context that looks.
