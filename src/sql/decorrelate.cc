@@ -66,14 +66,22 @@ bool IsWindowOnlyName(std::string_view fn) {
          fn == "first_value" || fn == "last_value" || fn == "nth_value";
 }
 
+// How many lists, structs, maps and other types a type is made of.
+static size_t PartsIn(const Type& type) {
+  detail::CheckStack();
+  size_t count = 1;
+  if (type.is_nested()) for (const auto& field : type.fields()) count += PartsIn(field.type);
+  return count;
+}
+
 void RecordParamIndex(PlannerState& st, size_t idx, Type target, bool is_default) {
   if (!st.inferred_params || idx >= st.inferred_params->size()) return;
   if (is_default) {
     if (st.inferred_param_defaults.size() < st.inferred_params->size())
       st.inferred_param_defaults.resize(st.inferred_params->size());
     auto& slot = st.inferred_param_defaults[idx];
-    // Int32 stands for knowing nothing, as in CASE or coalesce, so any other default says more.
-    if (!slot || *slot == Type::Int32) slot = target;
+    // Int32 stands for knowing nothing, as in CASE or coalesce, so any other default says more. A list of lists says more than a list.
+    if (!slot || *slot == Type::Int32 || PartsIn(target) > PartsIn(*slot)) slot = target;
   } else {
     auto& cands = (*st.inferred_params)[idx];
     if (std::find(cands.begin(), cands.end(), target) == cands.end()) {
@@ -2241,9 +2249,15 @@ static std::pair<BoundVal, BoundVal> UnifyValues(PlannerState& st, BoundVal a, B
     return {{RewriteUntypedNullExpr(std::move(a.expr), t), t, false, a.literal_ast, {}, a.has_param},
             {RewriteUntypedNullExpr(std::move(b.expr), t), t, false, b.literal_ast, {}, b.has_param}};
   }
-  if (a.is_untyped_null) return {CoerceTo(st, std::move(a), b.type, pos), std::move(b)};
-  if (b.is_untyped_null) return {std::move(a), CoerceTo(st, std::move(b), a.type, pos)};
-  if (a.type == b.type) return {std::move(a), std::move(b)};
+  const bool quoted_one = IsQuotedStringLiteral(a) || IsQuotedStringLiteral(b);
+  const auto open = st.inferred_params && !quoted_one ? CommonUntyped(a, b, pos) : nullptr;
+  if (a.is_untyped_null) return {CoerceTo(st, std::move(a), b.type, pos, open), std::move(b)};
+  if (b.is_untyped_null) return {std::move(a), CoerceTo(st, std::move(b), a.type, pos, open)};
+  if (a.type == b.type) {
+    // That of a parameter can be a guess, which the other value proves right.
+    for (const auto* value : {&a, &b}) RecordUntypedParams(st, value->untyped_parts, a.type, open);
+    return {std::move(a), std::move(b)};
+  }
   if (IsQuotedStringLiteral(a) != IsQuotedStringLiteral(b)) {
     auto& quoted = IsQuotedStringLiteral(a) ? a : b;
     const auto type = WithQuotedLiteral((IsQuotedStringLiteral(a) ? b : a).type, quoted, pos);
@@ -2258,7 +2272,7 @@ static std::pair<BoundVal, BoundVal> UnifyValues(PlannerState& st, BoundVal a, B
   }
   const std::array<std::pair<const BoundVal*, Position>, 2> both{{{&a, pos}, {&b, pos}}};
   const Type common = a.type.is_nested() && b.type.is_nested() ? *CommonResultType(both) : CommonSqlType(a.type, b.type, pos);
-  return {CoerceTo(st, std::move(a), common, pos), CoerceTo(st, std::move(b), common, pos)};
+  return {CoerceTo(st, std::move(a), common, pos, open), CoerceTo(st, std::move(b), common, pos, open)};
 }
 
 // A list can hold structs with other fields than the first, and they get NULL there. But two structs that

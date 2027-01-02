@@ -640,7 +640,13 @@ def test_a_parameter_inside_of_a_value_takes_its_type_from_the_other_query_of_a_
             assert cur.adbc_prepare(f"({first}) UNION ALL SELECT [['x']]").types == [texts], first
             cur.execute(f"({first}) UNION ALL SELECT [['x']]", (None,))
             assert cur.fetchall()[0] == ([None],), first
-        assert cur.adbc_prepare("SELECT [[{'a': NULL}], ?, [{'a': DATE '2024-01-01'}]] AS l").types == [points]
+        for sql, kinds in (("SELECT [[{'a': NULL}], ?, [{'a': DATE '2024-01-01'}]] AS l", [points]),
+                           ("SELECT IF(true, [?], ['x']) AS l, CAST(? AS INTEGER) AS i", [pa.string(), pa.int32()]),
+                           ("SELECT [?] = ['x'] AS e, CAST(? AS INTEGER) AS i", [pa.string(), pa.int32()]),
+                           ("SELECT IF(true, [?], [[]]) AS l UNION ALL SELECT [['x']]", [texts]),
+                           # Nothing says what the lists hold, but how deep they are.
+                           ("(SELECT [?] AS l UNION ALL SELECT [[]]) UNION ALL SELECT [[[]]]", [pa.list_(pa.field("item", pa.list_(pa.field("item", pa.int32()))))])):
+            assert cur.adbc_prepare(sql).types == kinds, sql
 
 
 def test_parameter_inference_with_folded_constants_and_case_unions(conn):
