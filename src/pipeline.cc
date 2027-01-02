@@ -1067,7 +1067,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
              scan_->EnableKeyOrderCheck(key));
       }
       if (input_->scan->IsInMemory() && !groups_.empty() && !has_distinct_ && !Page() && !SumPredicate() &&
-          RadixGroupState::Eligible(*plan_, groups_.size(), false, false) &&
+          RadixGroupState::Eligible(*plan_, groups_.size(), false) &&
           std::ranges::any_of(plan_->keys, [](const auto& k) {
             return k->op == Op::Column && k->type.has_byte_offsets();
           })) {
@@ -1443,7 +1443,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     context.kept_rows += rows;
     if (radix_active_.load(std::memory_order_relaxed) || !context.state || census_->Done()) return false;
     const auto& state = *context.state;
-    if (&state.plan != plan_.get() || state.compact_sums() || state.DistinctWords()) return false;
+    if (&state.plan != plan_.get() || state.DistinctWords()) return false;
     if (InOrder(state) && !OutOfOrder()) return false;
     census_->Add(context);
     return census_->ManyGroups(input_rows_, groups_.size());
@@ -2117,7 +2117,8 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       if (!next.rows || next.rows > remaining)
         throw EngineError(ErrorCode::Internal, "scan batch exceeds invocation row budget or is empty");
       if (prune_ranges_) {
-        if (next.first_in_group) groups_[index].range_begin = groups_[index].state->size();
+        // Without one if the partitions have its groups: the row groups can be in order, but not the rows in them.
+        if (next.first_in_group && groups_[index].state) groups_[index].range_begin = groups_[index].state->size();
         end_of_range = next.last_in_group;
       }
       count = next.rows;
@@ -2449,12 +2450,12 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
           !has_distinct_ &&
           // Tuples that fit a word are counted faster by a sort.
           groups_[index].state && groups_[index].state->PackedRows() <= groups_[index].state->size() / 2 &&
-          RadixGroupState::Eligible(*plan_, groups_.size(), false, SumPredicate() != nullptr)) {
+          RadixGroupState::Eligible(*plan_, groups_.size(), false)) {
         groups_[index].input_rows += rows_added;
         const auto batches = ++groups_[index].batches;
         const auto& g = *groups_[index].state;
         const size_t threshold = GroupsForPartitions();
-        if (!g.compact_sums() && (many_groups || (batches >= 2 && g.size() > threshold) || g.size() > threshold * 2) &&
+        if ((many_groups || (batches >= 2 && g.size() > threshold) || g.size() > threshold * 2) &&
             (!InOrder(g) || out_of_order_.load(std::memory_order_relaxed) == Known::Yes) && !TablesPay() && !FewTablesPay() &&
             std::ranges::none_of(groups_, [](const GroupContext& context) { return context.bitmap; })) {
           const auto headroom = GroupHeadroom();

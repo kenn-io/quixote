@@ -327,8 +327,8 @@ bool GroupCensus::ManyGroups(uint64_t input_rows, size_t contexts) const {
   return groups > limit * (1 + std::max(1.0 / 32, 3 / std::sqrt(limit / double(sampled_))));
 }
 
-bool RadixGroupState::Eligible(const BoundPlan& plan, size_t contexts, bool has_prefix, bool has_sum_filter) {
-  return contexts >= 2 && !has_prefix && !has_sum_filter && RadixGroupLayout::Supports(plan);
+bool RadixGroupState::Eligible(const BoundPlan& plan, size_t contexts, bool has_prefix) {
+  return contexts >= 2 && !has_prefix && RadixGroupLayout::Supports(plan);
 }
 
 bool RadixGroupState::SupportsDirectDict(const BoundPlan& plan,
@@ -593,10 +593,7 @@ bool RadixGroupState::FlushLocalGroupState(size_t worker, GroupContext& local_ct
     return true;
   }
   auto& state = *local_ctx.state;
-  if (w.flush_pos == 0) {
-    state.MaterializeDistinct();
-    state.ExpandOrderedSums();
-  }
+  if (w.flush_pos == 0) state.MaterializeDistinct();
   // Hash and encode one range of the groups a call, so that the hashing is
   // within the call's limit as well as the encoding.
   const size_t n = state.size();
