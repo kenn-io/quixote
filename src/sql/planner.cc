@@ -626,7 +626,7 @@ Relation PlanValues(PlannerState& st, const std::vector<std::vector<ExprAst>>& r
     std::vector<BoundVal> lists;  // and other nested values, which are folded only if all others are literals
     bool literal = bound_rows.size() > 1 || !any_nested;
     for (size_t c = 0; c < ncols; ++c) {
-      auto value = unified[c] ? CoerceTo(st, std::move(bound_rows[r][c]), out_cols[c].type, rows[r][c].pos)
+      auto value = unified[c] ? CoerceTo(st, std::move(bound_rows[r][c]), out_cols[c].type, rows[r][c].pos, out_cols[c].untyped_parts)
                               : DefaultUntypedNull(st, std::move(bound_rows[r][c]), Type::Int32);
       if (any_nested && literal && nested(c)) lists.push_back(value);
       row.push_back(FoldConstantVal(st, std::move(value)).expr);
@@ -4977,8 +4977,8 @@ Relation CombineSetOp(PlannerState& st, const SetOpAst& op, Relation left, Relat
     const std::array<std::pair<const BoundVal*, Position>, 2> both{{{&sides[0], op.pos}, {&sides[1], op.pos}}};
     const Type target = with_parts ? *CommonResultType(both, &open)
                         : lc.untyped_null ? rc.type : rc.untyped_null ? lc.type : CommonSqlType(lc.type, rc.type, op.pos);
-    if (lc.untyped_null && !rc.untyped_null) RecordParamTypeIndices(st, lc.untyped_params, target);
-    if (rc.untyped_null && !lc.untyped_null) RecordParamTypeIndices(st, rc.untyped_params, target);
+    if (lc.untyped_null && !rc.untyped_null && !open) RecordParamTypeIndices(st, lc.untyped_params, target);
+    if (rc.untyped_null && !lc.untyped_null && !open) RecordParamTypeIndices(st, rc.untyped_params, target);
     std::vector<size_t> out_untyped_params;
     if (lc.untyped_null && rc.untyped_null) {
       for (size_t idx : lc.untyped_params) AppendUniqueParam(out_untyped_params, idx);
@@ -4988,7 +4988,9 @@ Relation CombineSetOp(PlannerState& st, const SetOpAst& op, Relation left, Relat
     // A bare NULL arm becomes a NULL of the target type; casting its placeholder Int32
     // would fail for types such as DATE.
     const auto as_target = [&](const ColumnRef& c, BoundVal& side) {
-      if (with_parts && (c.untyped_null || c.type != target)) return CastTo(st, std::move(side), target, op.pos, false).expr;
+      if (with_parts && (c.untyped_null || c.type != target)) return CastTo(st, std::move(side), target, op.pos, false, open).expr;
+      // It can have the right type by chance: that of a parameter is a guess until something decides it.
+      if (c.untyped_parts) RecordUntypedParams(st, c.untyped_parts, target, open);
       return c.untyped_null ? RewriteUntypedNullExpr(BareNullOf(c), target) : SqlCast(Col(c.physical), c.type, target, op.pos);
     };
     lproj.push_back(as_target(lc, sides[0]).Alias(name));
@@ -6704,6 +6706,19 @@ void CollectUnboundStatementConstraints(PlannerState& st, const StatementAst& st
   }
 }
 
+// Whether a type has the lists, structs and maps of `shape`, where Int32 stands for what nobody knows.
+bool HasShape(const Type& type, const Type& shape) {
+  detail::CheckStack();
+  if (shape.is_list() && type.is_list()) return HasShape(type.value_field().type, shape.value_field().type);
+  if (shape.id() == TypeId::kMap && type.id() == TypeId::kMap)
+    return HasShape(type.key_field().type, shape.key_field().type) && HasShape(type.item_field().type, shape.item_field().type);
+  if (shape.id() == TypeId::kStruct && type.id() == TypeId::kStruct)
+    return std::ranges::all_of(shape.fields(), [&](const Field& part) {
+      return std::ranges::any_of(type.fields(), [&](const Field& field) { return detail::FoldAscii(field.name) == detail::FoldAscii(part.name) && HasShape(field.type, part.type); });
+    });
+  return shape == Type::Int32 || type == shape;
+}
+
 struct InferencePassResult {
   std::vector<std::vector<Type>> candidates;
   std::vector<std::optional<Type>> insert_types;
@@ -6808,20 +6823,19 @@ std::vector<std::optional<Type>> PlanForTypesAs(
 
   std::vector<std::optional<Type>> inferred(stmt.param_count);
   for (size_t i = 0; i < stmt.param_count; ++i) {
+    // A default that is a list, a struct or a map comes from a place that takes nothing else, and only what is in it is open. len($1) and
+    // $1::VARCHAR would take a text, and $1::VARCHAR[] a list, but it also has a place beside {'a': NULL}.
+    const Type* shape = i < pass1.defaults.size() && pass1.defaults[i] && pass1.defaults[i]->is_nested() ? &*pass1.defaults[i] : nullptr;
+    const auto fits = [&](const Type& type) { return !shape || HasShape(type, *shape); };
     // Tier 1: real type constraints (invariant under changing the placeholder type).
-    if (pass2) {
-      const auto& p2 = pass2->candidates[i];
-      for (const Type& t : pass1.candidates[i]) {
-        if (std::find(p2.begin(), p2.end(), t) != p2.end()) {
-          inferred[i] = t;
-          break;
-        }
-      }
-    } else if (!pass1.candidates[i].empty()) {
-      inferred[i] = pass1.candidates[i].front();
+    for (const Type& t : pass1.candidates[i]) {
+      if (pass2 && std::ranges::find(pass2->candidates[i], t) == pass2->candidates[i].end()) continue;
+      if (!fits(t)) continue;
+      inferred[i] = t;
+      break;
     }
     // Tier 2: INSERT destination column type.
-    if (!inferred[i] && i < pass1.insert_types.size() && pass1.insert_types[i]) {
+    if (!inferred[i] && i < pass1.insert_types.size() && pass1.insert_types[i] && fits(*pass1.insert_types[i])) {
       inferred[i] = pass1.insert_types[i];
     }
     // Tier 3: generic fallback default (e.g. IS NULL, bare SELECT item).

@@ -747,6 +747,7 @@ struct RuntimeState : MemoryObserver {
           WaitsLocked(*query, look.Time());
           continue;
         }
+        query->budget_->state()->may_stay_open = query->has_reader_;
         Invocation wrapped;
         if (small) {
           query->budget_->BeginSmall(query->reservation_ - query->small_bytes_);
