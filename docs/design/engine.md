@@ -441,11 +441,12 @@ go to the same sets as in one step. A context finds the number of a key in a sma
 its own, and asks for one only if the key is new there. Rows with the same key often lie
 together, as those of a user do, so a context can see few keys at first and millions later.
 So two contexts compare the keys that they have met at different places
-(`Pipeline::LookAtKeys`). If one has met most of those of the other, the keys are few. If they
-have hardly any in common, most are still to come, and the keys choose the partitions. And if
-many pairs have a key that came once, as with what people search for, nobody knows how many
-follow, and the sample of one context decides as above. With a directory for the disk the
-sets are not used, because these do not write themselves out.
+(`Pipeline::LookAtKeys`). With little memory only one context groups at first. It compares
+what it has met later with what it had met before. If one has met most of those of the other,
+the keys are few. If they have hardly any in common, most are still to come, and the keys
+choose the partitions. And if many pairs have a key that came once, as with what people
+search for, nobody knows how many follow, and the sample of one context decides as above.
+With a directory for the disk the sets are not used, because these do not write themselves out.
 
 If the keys choose, a key with very many pairs would keep one context busy while the others
 wait. Its partition is crowded: from then on its rows go to further partitions, which all
