@@ -776,15 +776,17 @@ result.
 
 - An allocation beyond the small part does not wait. All contexts leave, everything that the query has is freed, and it
   waits for its whole reservation at its old place in the queue. Then it runs the real pipeline, which was
-  prepared at submission and has not been touched. A query that waits holds only its contexts, so these cannot block each other.
+  prepared at submission and has not been touched. A query that waits holds nothing, so two that want all of R take turns.
 - It gets the whole reservation at the moment when it would have got it without this, also if the small pipeline
   still runs then. That one has few threads, and for a stream it collects all rows before the first. So nothing
   begins later than without a small start, and only work is lost that would not have been done yet.
 - All small parts together are at most R/16. And a request begins with one only if the largest older request still fits
-  beside them once all others have ended. So small starts never keep a large request waiting.
+  beside them once all others have ended. So small starts never keep a large request waiting. The rows of a small stream can stay for
+  ever. So one begins only if the stream that wants the most could still have all of its reservation beside it.
 - Whoever asks how much memory is free hears of the whole. Otherwise a step would go to disk, or choose a plan for little memory.
 - A query must be able to run twice. So this is not for queries that call the application, read a source that can be read only once, or
-  write, nor for those with a profile, which shows a single run.
+  write their rows to a file or a stored table while they run, nor for those with a profile, which shows a single run. `UPDATE`, `DELETE`
+  and `MERGE` first collect their rows and change nothing before, so that part of them can begin like this.
 
 On a successful stream pull, atomically transfer the delivered allocation's
 charge from that query's working bytes to H. Its active reservation, Q or a

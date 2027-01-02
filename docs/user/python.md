@@ -201,7 +201,7 @@ enough, the query begins again as soon as all of its memory is free, at its old 
 queue. So it never runs later than if it had waited. Some queries always wait for all of their
 memory:
 
-- a query that writes a file or a table
+- a query that writes a file, an `INSERT` and a `CREATE TABLE ... AS`
 - a query that reads from your own code, such as an Arrow stream or a Python function
 - `EXPLAIN ANALYZE` and `collect(profile=True)`, because a profile shows a single run
 
