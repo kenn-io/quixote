@@ -325,8 +325,23 @@ quarter of what is free, and when the query runs out, `GiveBack` frees both at o
 while a left row is in the middle of its range. That row then goes through all rows of
 its key and leaves out what it had. Joins on disk do not search.
 
-A join on disk finishes one partition after the other, so its rows come out in
-another order. A plan can ask for the order of the left rows
+A join on disk divides its rows into 16 partitions. With three or more threads it works
+on several of them at once, as many as fit beside the other stages. One context puts the
+right rows of a partition into its index. From then on each context takes a whole block of
+left rows and hands on what it finds, without waiting for its turn. Below a sum, which
+keeps no rows, these partitions take up to half of the free memory. Other stages have
+64 MiB for themselves, or seven eighths of the memory if there is less: a sort with little
+memory writes many small runs, and needs more to merge them later. If the next stage is
+slower than the join, at most a few contexts wait with a batch, and the others rest.
+
+A partition that does not fit after all goes back, since its rows are still on disk. If a
+read or a batch finds no memory, so do those that nobody has begun to probe. Then the join
+finishes one partition after the other, in chunks if it has to. It does so from the start
+with one or two threads, if a partition is too large, if an order of its right rows pays
+for a range, and if somebody asks for the order of the left rows.
+
+So the rows come out in another order, and it can change between runs. A plan can ask for
+the order of the left rows
 (`JoinPlan::keeps_order`). If the next stage looks at the order too, each left row
 gets its place as a number before it goes to disk, and `RestoredOrder` merges the
 partitions by it. The result then goes to disk once more, unless it fits into a
