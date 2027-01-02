@@ -24,7 +24,7 @@ include(CTest)
 find_package(Threads REQUIRED)
 
 option(QUIXOTE_BUILD_PYTHON "Build the Python extension" OFF)
-option(QUIXOTE_START_TOGETHER "Lay the functions that a start of the Python package runs side by side, as the Linux wheels do" OFF)
+option(QUIXOTE_START_TOGETHER "Lay the functions that a start of the Python package or the program runs side by side, as the releases for Linux do" OFF)
 option(QUIXOTE_BUILD_ARROW_ADAPTER "Build the optional official Arrow C++ adapter" OFF)
 option(QUIXOTE_BUILD_TBB "Build the optional shared-oneTBB CPU executor" OFF)
 option(QUIXOTE_BUILD_PARQUET "Build the optional scheduled Parquet scan" OFF)
@@ -528,7 +528,7 @@ if(QUIXOTE_BUILD_PARQUET)
     set_tests_properties(parquet_write_choices PROPERTIES LABELS parquet TIMEOUT 120 PROCESSORS 2)
     add_executable(parquet_write_groups_test tests/native/parquet_write_groups_test.cc)
     target_include_directories(parquet_write_groups_test PRIVATE src tests/support)
-    target_link_libraries(parquet_write_groups_test PRIVATE Quixote::parquet)
+    target_link_libraries(parquet_write_groups_test PRIVATE Quixote::parquet ${CMAKE_DL_LIBS})
     add_test(NAME parquet_write_groups COMMAND parquet_write_groups_test)
     set_tests_properties(parquet_write_groups PROPERTIES LABELS parquet TIMEOUT 120)
     add_executable(parquet_write_publish_test tests/native/parquet_write_publish_test.cc)
@@ -697,6 +697,17 @@ if(QUIXOTE_BUILD_VORTEX)
   include(cmake/Vortex.cmake)
 endif()
 
+# Links the target twice. In between it runs a few queries with it, to see which functions they need. `package` is the folder of the Python
+# files, or - for a program.
+function(quixote_start_together target package)
+  if(QUIXOTE_START_TOGETHER)
+    find_package(Python 3.11 REQUIRED COMPONENTS Interpreter)
+    set(script "${CMAKE_CURRENT_SOURCE_DIR}/scripts/link_start_first.py")
+    set_property(TARGET ${target} PROPERTY CXX_LINKER_LAUNCHER "${Python_EXECUTABLE}" "${script}" "${CMAKE_OBJCOPY}" "${CMAKE_OBJDUMP}" "${package}")
+    set_property(TARGET ${target} APPEND PROPERTY LINK_DEPENDS "${script}")
+  endif()
+endfunction()
+
 # What the program quixote does, for the program itself and for the Python module, whose command runs the same code.
 function(quixote_add_command target)
   target_sources(${target} PRIVATE src/command/command.cc src/command/cells.cc src/command/interrupt.cc src/command/print.cc)
@@ -723,6 +734,7 @@ if(QUIXOTE_BUILD_COMMAND)
   elseif(NOT APPLE AND NOT CMAKE_CXX_FLAGS MATCHES "-fsanitize")
     # A small container can lack the C++ library of GCC. And the names of its functions are a sixth of the program.
     target_link_options(quixote_command PRIVATE -static-libstdc++ -static-libgcc "LINKER:$<IF:$<CONFIG:Release>,--strip-all,--as-needed>")
+    quixote_start_together(quixote_command -)
   endif()
 endif()
 
@@ -910,13 +922,7 @@ if(QUIXOTE_BUILD_PYTHON)
     target_compile_definitions(_native PRIVATE QUIXOTE_WITH_TBB=1)
   endif()
   target_compile_definitions(_native PRIVATE QUIXOTE_VERSION="${quixote_python_version}")
-  if(QUIXOTE_START_TOGETHER)
-    # This links twice. In between it runs a few queries with the library, to see which functions they need.
-    set(quixote_start_first "${CMAKE_CURRENT_SOURCE_DIR}/scripts/link_start_first.py")
-    set_property(TARGET _native PROPERTY CXX_LINKER_LAUNCHER "${Python_EXECUTABLE}" "${quixote_start_first}"
-      "${CMAKE_OBJCOPY}" "${CMAKE_OBJDUMP}" "${CMAKE_CURRENT_SOURCE_DIR}/python/quixote")
-    set_property(TARGET _native APPEND PROPERTY LINK_DEPENDS "${quixote_start_first}")
-  endif()
+  quixote_start_together(_native "${CMAKE_CURRENT_SOURCE_DIR}/python/quixote")
   if(BUILD_TESTING)
     # The same domain as _native, which translates the engine's errors for it.
     nanobind_add_module(_quixote_test NB_STATIC NB_DOMAIN quixote tests/support/python_test_bindings.cc)

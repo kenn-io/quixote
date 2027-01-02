@@ -132,7 +132,6 @@ WINDOWS_SKIPS = MACOS_SKIPS | {
      "requires POSIX fork"),
     ("test_cancellation", "test_sigint_while_python_producer_needs_gil", "sends SIGINT, which is POSIX-only"),
     ("test_command", "test_ctrl_c_and_a_closed_pipe_end_it_as_a_program_and_not_as_python", "Windows has no such signals"),
-    ("test_command", "test_the_examples_of_the_guide", "the examples are lines for a shell"),
     ("test_optional_python", "test_this_python_has_every_name_that_the_module_uses",
      "On Windows the start of the module looks for them"),
 }
