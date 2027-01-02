@@ -9,7 +9,7 @@ namespace quixote::detail::parquet_write {
 // A file of the application, which outlives the calls of this class.
 class HostWriteFile final : public WriteFile {
  public:
-  explicit HostWriteFile(OutputFile& file) : file_(file) {}
+  explicit HostWriteFile(OutputFile& file, const CancelToken& outer = {}) : file_(file), cancel_(outer) {}
   void Write(std::span<const std::byte>) override;
   void Finish() override;
   bool CallsApplication() const noexcept override { return true; }
