@@ -1850,8 +1850,8 @@ Expr CastUntyped(const Expr& expr, const Type& from, const std::shared_ptr<const
       typed.right = detail::ExprAccess::Node(CastUntyped(detail::ExprAccess::Make(*node.right), from.value_field().type, PartOf(untyped, ""), type.value_field().type, try_cast));
       return cast(detail::ExprAccess::Make(std::move(typed)));
     }
-    case detail::Op::CastPart: {
-      // An element of a list that keeps its type. So its parts without a type are cast, though they are NULL.
+    case detail::Op::CastPart: case detail::Op::Column: {
+      // An element of a list that keeps its type, or a column that has one already. So its parts without a type are cast, though they are NULL.
       const auto known = ResolveUntyped(from, untyped, type);
       auto typed = detail::ExprAccess::Get(detail::ExprAccess::SqlCast(expr, known, try_cast));
       typed.value |= detail::kCastOnlyNulls;
@@ -5901,6 +5901,7 @@ ExprAst DecorrelateOneScalar(PlannerState& st, Relation& rel, const ExprAst& sq_
     rel.query = rel.query.Join(sq_q, {}, {}, JoinType::Cross);
     rel.columns.push_back({"", "", phys, detail::FoldAscii(phys), phys, inner.columns[0].type, true, true,
                            inner.columns[0].untyped_null, inner.columns[0].whole, inner.columns[0].untyped_params});
+    rel.columns.back().untyped_parts = inner.columns[0].untyped_parts;
     return PhysicalColumn(phys, sq_ast.pos);
   }
 
