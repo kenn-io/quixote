@@ -319,11 +319,10 @@ void OthersComeAtAnyTime() {
       for (const auto& sql : {kGroups, small, small}) queries.push_back(QueryAccess::StartCollect(session.Sql(sql)));
       const auto all = runtime->stats().active_reserved_bytes;
       if (!ended) {
-        // Each has a quarter if there is one for it beside the sixteenth that they all leave. One that waits for its quarter begins with
-        // a small part there.
-        const auto others = (limit - limit / 16 - first) / quarter;
-        if (first < quarter || first > Most(limit) || !others || others > 2 ||
-            all != first + others * quarter + RuntimeAccess::SmallPart(RuntimeAccess::Bind(session)))
+        // Each has a quarter if there is one for it beside the room that they all leave, see RuntimeState::LeavesLocked. One that waits for
+        // its quarter begins with a small part.
+        const auto small = RuntimeAccess::SmallPart(RuntimeAccess::Bind(session)), others = (limit - limit / 64 - first) / quarter;
+        if (first < quarter || first > Most(limit) || !others || others > 2 || all != first + others * quarter + small)
           throw std::runtime_error("after " + std::to_string(steps) + " steps one query has " + std::to_string(first / kMiB) + " MiB, and with the others it is " + std::to_string(all / kMiB));
         ++(first > quarter ? grown : not_yet);
       }

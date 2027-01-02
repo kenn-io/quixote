@@ -603,11 +603,13 @@ struct RuntimeState : MemoryObserver {
     TellSmallLocked(query);
   }
   // A query whose limit nobody has set wants a quarter of the memory. Four of these would take all that there is, and the small ones would
-  // wait again. So they leave a sixteenth free: three run side by side, and the fourth waits, or tries with a small part. It has to wait for
-  // that only while one of them runs that ends by itself, which is no stream. And none of them calls code of the application, see
+  // wait again. So they leave room for a few of those: three run side by side, and the fourth waits, or tries with a small part. It has to
+  // wait for that only while one of them runs that ends by itself, which is no stream. And none of them calls code of the application, see
   // MostMemory(). So nobody waits here for somebody who waits for him. If a limit has been set, as many run as fit.
   bool IsUsual(const QueryState& query) const noexcept { return query.most_ > query.limit_ && query.reservation_ > options.memory_limit / kSmallShare; }
-  uint64_t LeavesLocked(const QueryState& query) const noexcept { return usual_running && IsUsual(query) ? options.memory_limit / kSmallShare : 0; }
+  uint64_t LeavesLocked(const QueryState& query) const noexcept { return usual_running && IsUsual(query) ? Room() : 0; }
+  // No more, since three quarters have to fit beside what callers hold too. If these hold nothing, nearly a whole quarter stays free.
+  uint64_t Room() const noexcept { return options.memory_limit / 64; }
   void HasAllLocked(QueryState& query) noexcept {
     if (IsUsual(query) && !query.has_reader_ && !std::exchange(query.counts_as_usual_, true)) ++usual_running;
   }
@@ -734,15 +736,13 @@ struct RuntimeState : MemoryObserver {
     lock ? PumpTasksLocked(*lock) : PumpTasks();
   }
 
-  // All small parts together are one part less than what queries with the usual limit leave, see LeavesLocked(). Programs nearly always hold some results,
-  // and if the next large query lacked just their bytes, a small one would have to stop each time a large one begins, and wait behind all of
-  // those.
+  // All small parts together are a little less than a sixteenth of the memory. So the next large query nearly always fits beside them, and
+  // beside what the program holds. Otherwise a small one would have to stop each time a large one begins, and wait behind all of those.
   bool IsSmallPartLeft(uint64_t bytes) const noexcept {
     const auto most = options.memory_limit / kSmallShare;
     return begin_small_with || Plus(small_bytes, bytes) <= std::max(bytes, most - std::min(most, bytes));
   }
-  // A small part of the memory for a query that does not find the whole. All of these together are a little less than what queries with the
-  // usual limit leave. And the older query with the largest limit, `wants_most`, whether it waits or may have to begin again, still fits
+  // A small part of the memory for a query that does not find the whole. All of these together are less than a sixteenth. And the older query with the largest limit, `wants_most`, whether it waits or may have to begin again, still fits
   // beside them and what callers hold, once all others have ended. So however many small ones come, it gets its turn.
   //
   // The rows of a small stream can stay for ever. So it begins only if there is room for that one, or for a stream that has to get back what
@@ -781,7 +781,7 @@ struct RuntimeState : MemoryObserver {
     const auto all = options.memory_limit;
     auto free = all - std::min(all, Plus(Plus(promised.held, promised.reserved), missing));
     const bool may_begin_small = may_try && IsSmallPartLeft(small_part);
-    const auto least = std::min(wants_least, Plus(usual_wants_least, usual_running ? all / kSmallShare : 0));
+    const auto least = std::min(wants_least, Plus(usual_wants_least, usual_running ? Room() : 0));
     const auto enough = [&] { return least <= Plus(free, small_bytes) || (may_begin_small && small_part <= free); };
     if (limit_most > all - std::min(all, promised.held) || enough()) return true;
     EachOpen([&](const QueryState& open) { return free = Plus(free, Unused(open)), !enough(); });

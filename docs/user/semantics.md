@@ -992,7 +992,7 @@ if it ends by itself (not a stream), runs no code of the application, no query
 waits, `R // 4` stays unreserved, and the system says that the memory is there.
 A query that does not find `Q` free first tries with
 [a small part of it](python.md#runtimes-sessions-and-limits). Queries with the default
-`Q` leave a sixteenth of `R` for that, so three of them run at a time.
+`Q` leave room for that, so three of them run at a time.
 A limit that is set, for a session or for one execution, never changes. In C++,
 `RuntimeOptions{}` keeps explicit defaults (`1` CPU thread, `1` I/O thread, `512
 MiB` memory), and `RuntimeOptions::HostDefaults()`, `DefaultIoThreads()` and

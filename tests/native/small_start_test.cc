@@ -6,6 +6,7 @@
 #include <chrono>
 #include <filesystem>
 #include <iostream>
+#include <latch>
 #include <memory>
 #include <optional>
 #include <random>
@@ -21,6 +22,7 @@
 #include "query.h"
 #include "quixote/cancel_token.h"
 #include "quixote/error.h"
+#include "quixote/expression.h"
 #include "quixote/sql.h"
 #include "run_test.h"
 #include "runtime.h"
@@ -398,6 +400,7 @@ class Crowd {
   void Add(uint64_t bytes, uint64_t uses, bool stream, bool tries, bool usual) {
     auto& one = *all_.emplace_back(std::make_unique<One>());
     one.stream = stream;
+    one.bytes = bytes;
     one.query = Start(*session_, [&one, uses](QueryState& query, size_t) {
       if (one.ends) return InvokeResult::Finished;
       if (!std::exchange(one.has_all, true)) one.used = MutableBuffer::Allocate(query.budget(), uses);
@@ -428,6 +431,17 @@ class Crowd {
     all_.erase(all_.begin() + static_cast<std::ptrdiff_t>(place));
     Settle();
   }
+  // All that end by themselves do so, one after the other, until only streams are left. Then nobody waits who fits beside these.
+  void EndAllButStreams() {
+    for (size_t place = 0; place < all_.size();) {
+      if (!all_[place]->stream && all_[place]->has_all) End(place), place = 0;
+      else ++place;
+    }
+    uint64_t kept = kMiB;  // A little for what they have beside their rows.
+    for (const auto& one : all_) if (one->has_all) kept += one->served ? one->used.size() : one->bytes;
+    for (const auto& one : all_)
+      if (!one->stream && !one->has_all && one->bytes + kept <= kAll) throw std::runtime_error("a query of " + std::to_string(one->bytes) + " waits for ever: " + State());
+  }
   size_t size() const { return all_.size(); }
   bool IsStream(size_t place) const { return all_[place]->stream; }
   // What each of them has got: S, a stream with the rows that its reader wants, s, one whose reader waits for more, -, one that has not
@@ -444,7 +458,7 @@ class Crowd {
  private:
   struct One {
     bool stream = false, has_all = false, served = false, taken = false, ends = false;
-    uint64_t had = 0;
+    uint64_t bytes = 0, had = 0;
     MutableBuffer used;
     quixote::CancelSource source;
     std::shared_ptr<QueryState> query;
@@ -501,9 +515,12 @@ void SmallPartsDelayNobody(uint32_t seed) {
     const auto has = with.State(), expected = without.State();
     history += "   " + expected;
     if (has == expected) continue;
-    if (a_stream_ends) return;
+    if (a_stream_ends) break;
     throw std::runtime_error("seed " + std::to_string(seed) + ", step " + std::to_string(step) + ": " + has + " with small parts, and without them" +
                              history);
+  }
+  for (auto* crowd : {&with, &without}) {
+    try { crowd->EndAllButStreams(); } catch (const std::runtime_error& error) { throw std::runtime_error("seed " + std::to_string(seed) + ": " + error.what() + history); }
   }
 }
 
@@ -528,7 +545,7 @@ struct StepByStep {
   std::shared_ptr<QueryState> large;
 };
 
-// Queries whose limit nobody has set leave a sixteenth of the memory free while one of them runs that ends by itself. So small ones find
+// Queries whose limit nobody has set leave some of the memory free while one of them runs that ends by itself. So small ones find
 // room beside them, however many come. Nobody else has to: if a limit has been set, or if only streams are there, four quarters fit.
 void TheUsualOnesLeaveRoom() {
   constexpr uint64_t quarter = kAll / 4;
@@ -562,6 +579,34 @@ void TheUsualOnesLeaveRoom() {
       throw std::runtime_error("case " + std::to_string(static_cast<int>(are)) + ": " + std::to_string(before / kMiB) + " MiB, then " + std::to_string(after / kMiB) +
                                (runs_beside ? ", and the lookup ran beside them" : ", and the lookup waited"));
   }
+}
+
+// Three queries cannot go on until a fourth one has its result: their rows come from the program, which waits for that.
+// All have the usual limit. The fourth one must not wait for room then, since nobody would ever leave any.
+void TheProgramCanWaitForTheFourth() {
+  World world(4, kAll / 4);
+  RuntimeAccess::LetQueriesGrow(world.session);
+  struct FromTheProgram final : BatchSource {
+    explicit FromTheProgram(Batch batch, std::latch& may_go_on) : batch(std::move(batch)), may_go_on(may_go_on) {}
+    const quixote::Schema& schema() const override { return batch.schema(); }
+    std::optional<Batch> Next() override {
+      may_go_on.wait();
+      return std::exchange(gone, true) ? std::nullopt : std::optional(batch);
+    }
+    void RequestCancel() noexcept override {}
+    const Batch batch;
+    std::latch& may_go_on;
+    bool gone = false;
+  };
+  std::latch has_result{1};
+  std::vector<Collection> three;
+  for (int i = 0; i < 3; ++i)
+    three.push_back(QueryAccess::StartCollect(world.session.FromSource(std::make_shared<FromTheProgram>(World::Made().small.batches().front(), has_result)).GroupBy({Col("k")}, {})));
+  auto fourth = QueryAccess::StartCollect(world.session.Sql(kGroups));
+  const bool in_time = fourth.WaitFor(20s);
+  has_result.count_down();
+  for (auto& query : three) CHECK(query.Finish().num_rows() == 1000);
+  CHECK(in_time && World::Sums(fourth.Finish()).SameRows(world.expected[1]));
 }
 
 // A stream that nobody reads lends what it does not use, also if that is only needed for the room that has to stay free.
@@ -1120,6 +1165,7 @@ int main(int argc, char** argv) {
     RUN(AStreamGetsItsMemoryBack());
     RUN(TheUsualOnesLeaveRoom());
     RUN(AStreamLendsForThatRoom());
+    RUN(TheProgramCanWaitForTheFourth());
     RUN(FourThatNeedNearlyAQuarter());
     RUN(StreamsGoOnInTheOrderInWhichTheyBegan());
     RUN(NobodyStopsForAFewBytes());

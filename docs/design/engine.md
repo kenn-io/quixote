@@ -822,7 +822,7 @@ result.
 - A request whose estimated work (`src/query_work.h`) is more than half a second of one thread does not try, but waits at once. Large
   groupings and joins nearly always need their whole reservation, and trying in vain cost them a tenth more processor time. The estimate
   is made only then, so a request that finds its memory free does not pay for it. One whose work nobody knows tries.
-- **Requests with the default Q leave R/16 free for small parts** while one of them runs that ends by itself (`RuntimeState::LeavesLocked`).
+- **Requests with the default Q leave R/64 free, room for four small parts,** while one of them runs that ends by itself (`RuntimeState::LeavesLocked`).
   So three of them run side by side and the fourth waits, or tries. Otherwise four of them would take all of R, and small ones would wait
   again. They had to wait like that before too, if callers held anything at all. This cannot keep anybody waiting for ever: whoever waits
   for this waits for a request that is no stream and calls no application code. With a Q that somebody has set, as many run as fit.
