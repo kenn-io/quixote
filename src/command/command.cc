@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <charconv>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -42,6 +43,7 @@
 #include <io.h>
 #include <windows.h>
 #else
+#include <fcntl.h>
 #include <unistd.h>
 #endif
 
@@ -65,6 +67,8 @@ after the other, in one session. The first error ends the program.
   --threads N                How many threads to use. By default one for each processor.
   --memory-limit SIZE        The most memory for all, such as 500MiB or 4GiB. By default 80 % of that of the machine.
   --temp-directory FOLDER    Write here what does not fit into the memory, and remove it again.
+  --time                     Write to the error stream how many seconds each statement took, from its SQL to its last
+                             row, as a line with only a number, such as 0.123. The start of the program is not in it.
   --sancho                   The standard input is a program in Sancho, and so is an argument that is no file.
   --version                  Say which version this is.
   --help                     Say this.
@@ -94,7 +98,7 @@ struct Options {
   std::optional<std::size_t> threads;
   std::optional<uint64_t> memory_limit;
   std::string temp_directory;
-  bool sancho = false, help = false, version = false;
+  bool sancho = false, time = false, help = false, version = false;
   std::vector<std::string> inputs;
 };
 
@@ -149,6 +153,7 @@ Options Read(int count, const char* const* arguments) {
     if (argument == "--help") flag(options.help);
     else if (argument == "--version") flag(options.version);
     else if (argument == "--sancho") flag(options.sancho);
+    else if (argument == "--time") flag(options.time);
     else if (argument == "--format") {
       const auto& name = needed();
       if (name == "table") options.format = Format::Table;
@@ -197,22 +202,24 @@ bool IsTerminal(std::FILE* file) {
 #endif
 }
 
-void Write(std::string_view text) {
-  if (text.empty() || (std::fwrite(text.data(), 1, text.size(), stdout) == text.size() && !std::fflush(stdout))) return;
+void Write(std::string_view text, std::FILE* file = stdout) {
+  if (text.empty() || (std::fwrite(text.data(), 1, text.size(), file) == text.size() && !std::fflush(file))) return;
 #ifdef _WIN32
   if (errno == EPIPE || errno == EINVAL) throw OutputClosed{};
 #else
   if (errno == EPIPE) throw OutputClosed{};
 #endif
-  throw std::runtime_error(std::string("cannot write the output: ") + std::strerror(errno));
+  throw std::runtime_error(std::string(file == stdout ? "cannot write the output: " : "cannot write the times: ") + std::strerror(errno));
 }
 
 // Runs the inputs of one call.
 class Runner {
  public:
-  Runner(const Runtime& runtime, Session& session, Format format) : runtime_(runtime), session_(session), interrupt_(session), format_(format) {}
+  Runner(const Runtime& runtime, Session& session, Format format, bool time)
+      : runtime_(runtime), session_(session), interrupt_(session), format_(format), time_(time) {}
 
   void Sql(const std::string& text) {
+    start_ = Clock::now();
     const std::map<std::string, Query> tables;
     for (const auto& statement : sql::ParseScript(text)) {
       Check();
@@ -224,12 +231,15 @@ class Runner {
         const auto most = Most(std::holds_alternative<sql::CopyAst>(statement.body));
         const auto result = sql::ExecuteStatement(session_, statement, tables, most, {}, [&] { return interrupt_.happened(); });
         if (result.table) Print(session_.FromTable(*result.table).Stream(Most(true)), plan);
+        else Done();
       }
+      start_ = Clock::now();
     }
   }
 
   void Sancho(const Input& program) {
     Check();
+    start_ = Clock::now();
     Print(session_.Sancho(program.text, {}, {}, program.used).Stream(Most(true)), false);
   }
 
@@ -238,17 +248,27 @@ class Runner {
   }
 
  private:
+  using Clock = std::chrono::steady_clock;
+
+  // The last row of a statement is written.
+  void Done() const {
+    if (!time_) return;
+    const auto took = std::chrono::round<std::chrono::milliseconds>(Clock::now() - start_).count();
+    const auto digits = std::to_string(took % 1000);
+    Send(std::to_string(took / 1000) + "." + std::string(3 - digits.size(), '0') + digits + "\n", stderr);
+  }
+
   // There is one query at a time, so it can have nearly all that the tables of the session leave, or half of it if it is not alone.
   ExecutionOptions Most(bool alone) const {
     const auto held = runtime_.stats().held_bytes, limit = runtime_.memory_limit(), left = limit - std::min(held, limit);
     return {.memory_limit = std::max<uint64_t>(alone ? left - left / 8 : left / 2, 1)};
   }
 
-  void Send(std::string_view text) const {
+  void Send(std::string_view text, std::FILE* file = stdout) const {
     while (!text.empty()) {
-      const auto size = interrupt_.Writable(text.size());
+      const auto size = interrupt_.Writable(file, text.size());
       if (!size) throw Interrupted{};
-      Write(text.substr(0, size));
+      Write(text.substr(0, size), file);
       text.remove_prefix(size);
     }
   }
@@ -284,12 +304,15 @@ class Runner {
     }
     if (printer) printer->End(out);
     Send(out);
+    Done();
   }
 
   const Runtime& runtime_;
   Session& session_;
   Interrupt interrupt_;
   const Format format_;
+  const bool time_;
+  Clock::time_point start_;
   bool printed_ = false;
 };
 
@@ -361,7 +384,7 @@ int Run(int count, const char* const* arguments) {
 #ifdef QUIXOTE_COMMAND_VORTEX
   EnableVortexSql(session);
 #endif
-  Runner runner(*runtime, session, options.format);
+  Runner runner(*runtime, session, options.format, options.time);
   for (const auto& input : inputs) {
     try {
       if (input.sancho) runner.Sancho(input);
@@ -383,6 +406,12 @@ int Main(int count, const char* const* arguments) noexcept {
   SetConsoleOutputCP(CP_UTF8);
   _setmode(_fileno(stdin), _O_BINARY);
   _setmode(_fileno(stdout), _O_BINARY);
+  _setmode(_fileno(stderr), _O_BINARY);
+#else
+  // The caller can have closed one of these. Then the next pipe of ours would get its number, and we would wait for ourselves. So each gets a
+  // file that is open in the wrong direction: to read from it or to write into it is still an error.
+  for (const int stream : {STDIN_FILENO, STDOUT_FILENO, STDERR_FILENO})
+    if (::fcntl(stream, F_GETFD) < 0) (void)::open("/dev/null", stream == STDIN_FILENO ? O_WRONLY : O_RDONLY);
 #endif
   const auto fail = [](const char* message, int code) {
     std::fprintf(stderr, "%s\n", Visible(message, true).c_str());

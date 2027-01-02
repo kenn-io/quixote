@@ -70,7 +70,15 @@ See [Profile a query](profiling.md) for operator timings, memory use and executi
   must not get shorter or change meanwhile. If it gets shorter, the operating system ends
   the program with a bus error (`SIGBUS`), in Quixote as in PyArrow itself.
 - Pass names or expressions to `select()`. Use `qe.col("amount")` to refer to a
-  column and `.alias("name")` to name an output.
+  column. A keyword names an output, as in `select("city", total=qe.col("fare") + qe.col("tip"))`,
+  and so does `.alias("total")`. `agg()` takes names in the same way.
+- Use `with_columns(total=qe.col("fare") + qe.col("tip"))` to keep all columns and add one.
+  If there is a column of this name already, the new one takes its place. `drop("tip")`
+  leaves a column out.
+- Use `qe.count_rows()` to count rows, and `head()` for the first five.
+  `qe.col("fare").between(10, 20)` includes both ends.
+- Sort by names, with `descending=True` for all of them or a list such as `descending=[True, False]`.
+  Or give a key its own direction: `sort(qe.SortKey("fare", descending=True), "city")`.
 - Build typed literals with `qe.lit()` or typed helpers. `qe.lit()` maps Python
   `int` to Int64, `float` to Float64, `bool` to Boolean, `str` to Utf8, `bytes` to Binary,
   `datetime.date` to Date32, `datetime.time` to Time64 in microseconds,
@@ -167,7 +175,9 @@ or `qe.Session()` creates one shared default `Runtime` sized to your machine
   much of it is free at the moment does not matter. In a container below 480 MiB it is less,
   because Python and Arrow need room too: 96 MiB stay free, or half of the container
 - default `Session` `query_memory_limit`: `runtime.memory_limit // 4`. Most queries reserve
-  all of it while they run, also while a stream waits. A query that is alone can get up to half
+  all of it while they run. A stream that you do not read at the moment
+  [lends what it does not use](adbc.md#several-open-cursors) to other queries. A query that is
+  alone can get up to half
 
 **A query that is alone gets more.** When a quarter is not enough, a `collect()` or a query
 that writes a file or a table asks for more before it goes to disk or fails. It gets up to half of

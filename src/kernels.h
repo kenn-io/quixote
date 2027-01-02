@@ -103,7 +103,6 @@ class StringPool {
   size_t HashOf(size_t id) const { return At(id).hash; }
   // The most that adding `count` strings can allocate at once beside their text.
   size_t GrowthBytes(size_t count) const;
-  static constexpr size_t kFirstBlock = 1024, kLastBlock = size_t{1} << 16;
  private:
   struct Entry {
     size_t hash;
@@ -121,6 +120,7 @@ class StringPool {
   // its entries or keeping room for twice as many distinct strings.
   static constexpr size_t kPageSize = 4096;
   const Entry& At(size_t id) const { return pages_[id / kPageSize][id % kPageSize]; }
+  static constexpr size_t kFirstBlock = 1024, kLastBlock = size_t{1} << 16;
   Entry Copy(std::string_view text, size_t hash);
   int64_t Insert(std::string_view text, size_t hash, size_t slot);
   void Grow();
