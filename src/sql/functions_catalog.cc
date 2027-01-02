@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <limits>
 #include <memory>
@@ -170,6 +171,7 @@ S|map_extract,element_at|value:m,key:a|a
 S|range,generate_series|stop:i|l
 S|range,generate_series|start:i,stop:i,step:i?|l
 S|range,generate_series|start:d,stop:d,step:v|l
+S|range,generate_series|start:d,stop:d,step:t|l
 A|count|value:a|I
 A|sum|value:n|n
 A|sum|value:v|v
@@ -206,6 +208,7 @@ T|quixote_functions||
 T|range,generate_series|stop:i|
 T|range,generate_series|start:i,stop:i,step:i?|
 T|range,generate_series|start:d,stop:d,step:v|
+T|range,generate_series|start:d,stop:d,step:t|
 T|unnest|value:l|
 T|read_parquet|path:t,binary_as_string:B?,union_by_name:B?|
 T|read_parquet|paths:l,binary_as_string:B?,union_by_name:B?|
@@ -225,24 +228,15 @@ const char* DecodeType(char c) {
   return idx == std::string_view::npos ? "any" : kNames[idx];
 }
 
-// Nullable string_view: data == nullptr means SQL NULL.
-struct TextCell {
-  const char* data = nullptr;
-  size_t size = 0;
-  static TextCell Of(std::string_view s) { return {s.data(), s.size()}; }
-  static TextCell Opt(const std::optional<std::string>& s) {
-    return s ? TextCell{s->data(), s->size()} : TextCell{};
-  }
-};
-
-template <typename CellAt>
-detail::Column BuildUtf8Column(const std::shared_ptr<detail::QueryBudget>& budget, size_t count, CellAt&& cell_at) {
+template <typename WithCell>
+detail::Column BuildUtf8Column(const std::shared_ptr<detail::QueryBudget>& budget, size_t count, WithCell&& with_cell) {
   size_t data_bytes = 0;
   bool any_null = false;
   for (size_t i = 0; i < count; ++i) {
-    const TextCell cell = cell_at(i);
-    if (cell.data) data_bytes += cell.size;
-    else any_null = true;
+    with_cell(i, [&](std::optional<std::string_view> s) {
+      if (s) data_bytes += s->size();
+      else any_null = true;
+    });
   }
   if (data_bytes > static_cast<size_t>(std::numeric_limits<int32_t>::max()))
     throw EngineError(ErrorCode::ResourceLimit, "quixote_functions() text column exceeds the 32-bit offset limit");
@@ -262,12 +256,13 @@ detail::Column BuildUtf8Column(const std::shared_ptr<detail::QueryBudget>& budge
   int32_t cur = 0;
   off[0] = 0;
   for (size_t i = 0; i < count; ++i) {
-    const TextCell cell = cell_at(i);
-    if (cell.data) {
-      if (bits) bits[i >> 3] |= static_cast<uint8_t>(1u << (i & 7));
-      if (cell.size) std::memcpy(val + cur, cell.data, cell.size);
-      cur += static_cast<int32_t>(cell.size);
-    }
+    with_cell(i, [&](std::optional<std::string_view> s) {
+      if (s) {
+        if (bits) bits[i >> 3] |= static_cast<uint8_t>(1u << (i & 7));
+        if (!s->empty()) std::memcpy(val + cur, s->data(), s->size());
+        cur += static_cast<int32_t>(s->size());
+      }
+    });
     off[i + 1] = cur;
   }
   if (any_null) validity = std::move(valid).Freeze();
@@ -289,119 +284,184 @@ std::vector<FunctionParameter> PositionalParams(const std::vector<Type>& args) {
   return out;
 }
 
-void PushRegistered(std::vector<FunctionInfo>& raw, std::vector<std::string>& keys,
-                    const std::string& folded, std::string name, FunctionKind kind,
-                    std::vector<FunctionParameter> params, std::optional<std::string> ret,
-                    const FunctionMetadata& meta) {
+struct BuiltinEntry {
   FunctionInfo info;
-  info.name = std::move(name);
-  info.kind = kind;
+  std::string format;  // non-empty for read_<format> table functions
+};
+
+const std::vector<BuiltinEntry>& BuiltinCatalog() {
+  static const std::vector<BuiltinEntry> kBuiltins = [] {
+    std::vector<BuiltinEntry> out;
+    out.reserve(300);
+    size_t pos = 0;
+    while (pos < kBuiltinSignatures.size()) {
+      const size_t eol = kBuiltinSignatures.find('\n', pos);
+      const std::string_view line =
+          eol == std::string_view::npos ? kBuiltinSignatures.substr(pos) : kBuiltinSignatures.substr(pos, eol - pos);
+      pos = eol == std::string_view::npos ? kBuiltinSignatures.size() : eol + 1;
+      if (line.empty()) continue;
+
+      const size_t p1 = line.find('|');
+      const size_t p2 = line.find('|', p1 + 1);
+      const size_t p3 = line.find('|', p2 + 1);
+      const FunctionKind kind = line[0] == 'A' ? FunctionKind::Aggregate
+                              : line[0] == 'W' ? FunctionKind::Window
+                              : line[0] == 'T' ? FunctionKind::Table
+                                               : FunctionKind::Scalar;
+      const std::string_view names = line.substr(p1 + 1, p2 - p1 - 1);
+      const std::string_view params_spec = line.substr(p2 + 1, p3 - p2 - 1);
+      const std::string_view ret_spec = line.substr(p3 + 1);
+
+      std::vector<FunctionParameter> params;
+      std::optional<std::string> varargs;
+      for (size_t ppos = 0; ppos < params_spec.size();) {
+        const size_t comma = params_spec.find(',', ppos);
+        const std::string_view tok =
+            comma == std::string_view::npos ? params_spec.substr(ppos) : params_spec.substr(ppos, comma - ppos);
+        ppos = comma == std::string_view::npos ? params_spec.size() : comma + 1;
+        if (tok[0] == '*') {
+          varargs = DecodeType(tok[1]);
+          continue;
+        }
+        const size_t colon = tok.find(':');
+        params.push_back({std::string(tok.substr(0, colon)), DecodeType(tok[colon + 1]), tok.back() == '?'});
+      }
+      std::optional<std::string> ret;
+      if (!ret_spec.empty()) ret = DecodeType(ret_spec[0]);
+
+      for (size_t npos = 0; npos < names.size();) {
+        const size_t comma = names.find(',', npos);
+        const std::string_view name =
+            comma == std::string_view::npos ? names.substr(npos) : names.substr(npos, comma - npos);
+        npos = comma == std::string_view::npos ? names.size() : comma + 1;
+        BuiltinEntry entry;
+        if (kind == FunctionKind::Table && name.starts_with("read_")) entry.format.assign(name.substr(5));
+        entry.info.name.assign(name);
+        entry.info.kind = kind;
+        entry.info.origin = FunctionOrigin::Builtin;
+        entry.info.parameters = params;
+        entry.info.varargs = varargs;
+        entry.info.return_type = ret;
+        out.push_back(std::move(entry));
+      }
+    }
+    return out;
+  }();
+  return kBuiltins;
+}
+
+// Lightweight reference into either BuiltinCatalog() or an immutable CatalogSnapshot host map.
+struct CatalogRow {
+  enum class Source : uint8_t { Builtin, Scalar, Aggregate, Table };
+  Source source = Source::Builtin;
+  uint32_t builtin_index = 0;
+  const void* host = nullptr;
+
+  FunctionKind Kind(const std::vector<BuiltinEntry>& builtins) const {
+    switch (source) {
+      case Source::Builtin: return builtins[builtin_index].info.kind;
+      case Source::Scalar: return FunctionKind::Scalar;
+      case Source::Aggregate: return FunctionKind::Aggregate;
+      case Source::Table: return FunctionKind::Table;
+    }
+    return FunctionKind::Scalar;
+  }
+};
+
+std::vector<CatalogRow> CollectCatalogRows(const detail::CatalogSnapshot& snapshot) {
+  const auto& builtins = BuiltinCatalog();
+  struct SortEntry {
+    CatalogRow row;
+    std::string_view key;
+    uint8_t kind = 0;
+    size_t seq = 0;
+  };
+  const size_t cap = builtins.size() +
+                     (snapshot.functions ? snapshot.functions->size() : 0) +
+                     (snapshot.aggregates ? snapshot.aggregates->size() : 0) +
+                     (snapshot.table_functions ? snapshot.table_functions->size() : 0);
+  std::vector<SortEntry> entries;
+  entries.reserve(cap);
+  for (uint32_t i = 0; i < builtins.size(); ++i) {
+    const auto& b = builtins[i];
+    if (!b.format.empty() &&
+        std::ranges::find(snapshot.enabled_formats, b.format) == snapshot.enabled_formats.end()) {
+      continue;
+    }
+    entries.push_back({{CatalogRow::Source::Builtin, i, nullptr},
+                       b.info.name, static_cast<uint8_t>(b.info.kind), entries.size()});
+  }
+  if (snapshot.functions) {
+    for (const auto& [folded, fn] : *snapshot.functions) {
+      entries.push_back({{CatalogRow::Source::Scalar, 0, fn.get()},
+                         folded, static_cast<uint8_t>(FunctionKind::Scalar), entries.size()});
+    }
+  }
+  if (snapshot.aggregates) {
+    for (const auto& [folded, agg] : *snapshot.aggregates) {
+      entries.push_back({{CatalogRow::Source::Aggregate, 0, agg.get()},
+                         folded, static_cast<uint8_t>(FunctionKind::Aggregate), entries.size()});
+    }
+  }
+  if (snapshot.table_functions) {
+    for (const auto& [folded, tf] : *snapshot.table_functions) {
+      entries.push_back({{CatalogRow::Source::Table, 0, tf.get()},
+                         folded, static_cast<uint8_t>(FunctionKind::Table), entries.size()});
+    }
+  }
+  std::sort(entries.begin(), entries.end(), [](const SortEntry& a, const SortEntry& b) {
+    if (a.key != b.key) return a.key < b.key;
+    if (a.kind != b.kind) return a.kind < b.kind;
+    return a.seq < b.seq;
+  });
+  std::vector<CatalogRow> rows;
+  rows.reserve(entries.size());
+  for (const auto& e : entries) rows.push_back(e.row);
+  return rows;
+}
+
+FunctionInfo MaterializeInfo(const std::vector<BuiltinEntry>& builtins, const CatalogRow& row) {
+  if (row.source == CatalogRow::Source::Builtin) return builtins[row.builtin_index].info;
+  FunctionInfo info;
   info.origin = FunctionOrigin::Registered;
-  info.parameters = std::move(params);
-  info.return_type = std::move(ret);
-  info.description = meta.description;
-  info.examples = meta.examples;
-  raw.push_back(std::move(info));
-  keys.push_back(folded);
+  if (row.source == CatalogRow::Source::Scalar) {
+    const auto* fn = static_cast<const detail::HostFunction*>(row.host);
+    info.name = fn->name;
+    info.kind = FunctionKind::Scalar;
+    info.parameters = PositionalParams(fn->arguments);
+    info.return_type = fn->result.ToString();
+    info.description = fn->metadata.description;
+    info.examples = fn->metadata.examples;
+    return info;
+  }
+  if (row.source == CatalogRow::Source::Aggregate) {
+    const auto* agg = static_cast<const detail::HostAggregate*>(row.host);
+    info.name = agg->name;
+    info.kind = FunctionKind::Aggregate;
+    info.parameters = PositionalParams(agg->function.arguments);
+    info.return_type = agg->function.result.ToString();
+    info.description = agg->function.metadata.description;
+    info.examples = agg->function.metadata.examples;
+    return info;
+  }
+  const auto* tf = static_cast<const detail::HostTableFunction*>(row.host);
+  info.name = tf->name;
+  info.kind = FunctionKind::Table;
+  info.parameters.reserve(tf->function.parameters.size());
+  for (const auto& p : tf->function.parameters) info.parameters.push_back({p.name, p.type.ToString(), p.optional});
+  info.description = tf->function.metadata.description;
+  info.examples = tf->function.metadata.examples;
+  return info;
 }
 
 }  // namespace
 
 std::vector<FunctionInfo> ListFunctions(const detail::CatalogSnapshot& snapshot) {
-  std::vector<FunctionInfo> raw;
-  std::vector<std::string> keys;
-  raw.reserve(300);
-  keys.reserve(300);
-
-  size_t pos = 0;
-  while (pos < kBuiltinSignatures.size()) {
-    const size_t eol = kBuiltinSignatures.find('\n', pos);
-    const std::string_view line =
-        eol == std::string_view::npos ? kBuiltinSignatures.substr(pos) : kBuiltinSignatures.substr(pos, eol - pos);
-    pos = eol == std::string_view::npos ? kBuiltinSignatures.size() : eol + 1;
-    if (line.empty()) continue;
-
-    const size_t p1 = line.find('|');
-    const size_t p2 = line.find('|', p1 + 1);
-    const size_t p3 = line.find('|', p2 + 1);
-    const FunctionKind kind = line[0] == 'A' ? FunctionKind::Aggregate
-                            : line[0] == 'W' ? FunctionKind::Window
-                            : line[0] == 'T' ? FunctionKind::Table
-                                             : FunctionKind::Scalar;
-    const std::string_view names = line.substr(p1 + 1, p2 - p1 - 1);
-    const std::string_view params_spec = line.substr(p2 + 1, p3 - p2 - 1);
-    const std::string_view ret_spec = line.substr(p3 + 1);
-
-    std::vector<FunctionParameter> params;
-    std::optional<std::string> varargs;
-    for (size_t ppos = 0; ppos < params_spec.size();) {
-      const size_t comma = params_spec.find(',', ppos);
-      const std::string_view tok =
-          comma == std::string_view::npos ? params_spec.substr(ppos) : params_spec.substr(ppos, comma - ppos);
-      ppos = comma == std::string_view::npos ? params_spec.size() : comma + 1;
-      if (tok[0] == '*') {
-        varargs = DecodeType(tok[1]);
-        continue;
-      }
-      const size_t colon = tok.find(':');
-      params.push_back({std::string(tok.substr(0, colon)), DecodeType(tok[colon + 1]), tok.back() == '?'});
-    }
-    std::optional<std::string> ret;
-    if (!ret_spec.empty()) ret = DecodeType(ret_spec[0]);
-
-    for (size_t npos = 0; npos < names.size();) {
-      const size_t comma = names.find(',', npos);
-      const std::string_view name =
-          comma == std::string_view::npos ? names.substr(npos) : names.substr(npos, comma - npos);
-      npos = comma == std::string_view::npos ? names.size() : comma + 1;
-      if (kind == FunctionKind::Table && name.starts_with("read_")) {
-        const auto fmt = name.substr(5);
-        if (std::ranges::find(snapshot.enabled_formats, fmt) == snapshot.enabled_formats.end()) continue;
-      }
-      FunctionInfo info;
-      info.name.assign(name);
-      info.kind = kind;
-      info.origin = FunctionOrigin::Builtin;
-      info.parameters = params;
-      info.varargs = varargs;
-      info.return_type = ret;
-      raw.push_back(std::move(info));
-      keys.emplace_back(name);
-    }
-  }
-
-  if (snapshot.functions) {
-    for (const auto& [folded, fn] : *snapshot.functions)
-      PushRegistered(raw, keys, folded, fn->name, FunctionKind::Scalar,
-                     PositionalParams(fn->arguments), fn->result.ToString(), fn->metadata);
-  }
-  if (snapshot.aggregates) {
-    for (const auto& [folded, agg] : *snapshot.aggregates)
-      PushRegistered(raw, keys, folded, agg->name, FunctionKind::Aggregate,
-                     PositionalParams(agg->function.arguments), agg->function.result.ToString(), agg->function.metadata);
-  }
-  if (snapshot.table_functions) {
-    for (const auto& [folded, tf] : *snapshot.table_functions) {
-      std::vector<FunctionParameter> params;
-      params.reserve(tf->function.parameters.size());
-      for (const auto& p : tf->function.parameters) params.push_back({p.name, p.type.ToString(), p.optional});
-      PushRegistered(raw, keys, folded, tf->name, FunctionKind::Table,
-                     std::move(params), std::nullopt, tf->function.metadata);
-    }
-  }
-
-  // Sort integer indices instead of moving FunctionInfo structs inside std::sort.
-  std::vector<size_t> order(raw.size());
-  for (size_t i = 0; i < order.size(); ++i) order[i] = i;
-  std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
-    if (keys[a] != keys[b]) return keys[a] < keys[b];
-    if (raw[a].kind != raw[b].kind) return static_cast<uint8_t>(raw[a].kind) < static_cast<uint8_t>(raw[b].kind);
-    return a < b;
-  });
-
+  const auto& builtins = BuiltinCatalog();
+  const auto rows = CollectCatalogRows(snapshot);
   std::vector<FunctionInfo> out;
-  out.reserve(raw.size());
-  for (size_t i : order) out.push_back(std::move(raw[i]));
+  out.reserve(rows.size());
+  for (const auto& row : rows) out.push_back(MaterializeInfo(builtins, row));
   return out;
 }
 
@@ -433,23 +493,131 @@ struct RowSlice {
   size_t operator[](size_t i) const { return begin + (selection.empty() ? i : selection[i]); }
 };
 
+template <typename Emit>
+void ForEachListText(const std::vector<BuiltinEntry>& builtins, const CatalogRow& row, size_t col, Emit&& emit) {
+  if (col == 9) {
+    const std::vector<std::string>* exs = nullptr;
+    if (row.source == CatalogRow::Source::Scalar)
+      exs = &static_cast<const detail::HostFunction*>(row.host)->metadata.examples;
+    else if (row.source == CatalogRow::Source::Aggregate)
+      exs = &static_cast<const detail::HostAggregate*>(row.host)->function.metadata.examples;
+    else if (row.source == CatalogRow::Source::Table)
+      exs = &static_cast<const detail::HostTableFunction*>(row.host)->function.metadata.examples;
+    if (exs) {
+      for (const auto& ex : *exs) emit(std::string_view(ex));
+    }
+    return;
+  }
+  if (row.source == CatalogRow::Source::Builtin) {
+    for (const auto& p : builtins[row.builtin_index].info.parameters)
+      emit(col == 3 ? std::string_view(p.name) : std::string_view(p.type));
+    return;
+  }
+  if (row.source == CatalogRow::Source::Table) {
+    for (const auto& p : static_cast<const detail::HostTableFunction*>(row.host)->function.parameters) {
+      if (col == 3) {
+        emit(std::string_view(p.name));
+      } else {
+        const std::string t = p.type.ToString();
+        emit(std::string_view(t));
+      }
+    }
+    return;
+  }
+  const auto& args = row.source == CatalogRow::Source::Scalar
+                         ? static_cast<const detail::HostFunction*>(row.host)->arguments
+                         : static_cast<const detail::HostAggregate*>(row.host)->function.arguments;
+  for (size_t j = 0; j < args.size(); ++j) {
+    if (col == 3) {
+      char buf[32];
+      const int len = std::snprintf(buf, sizeof(buf), "arg%zu", j + 1);
+      emit(std::string_view(buf, static_cast<size_t>(len)));
+    } else {
+      const std::string t = args[j].ToString();
+      emit(std::string_view(t));
+    }
+  }
+}
+
+size_t ParameterCount(const std::vector<BuiltinEntry>& builtins, const CatalogRow& row) {
+  switch (row.source) {
+    case CatalogRow::Source::Builtin: return builtins[row.builtin_index].info.parameters.size();
+    case CatalogRow::Source::Scalar: return static_cast<const detail::HostFunction*>(row.host)->arguments.size();
+    case CatalogRow::Source::Aggregate:
+      return static_cast<const detail::HostAggregate*>(row.host)->function.arguments.size();
+    case CatalogRow::Source::Table:
+      return static_cast<const detail::HostTableFunction*>(row.host)->function.parameters.size();
+  }
+  return 0;
+}
+
+template <typename Emit>
+void VisitUtf8Cell(const std::vector<BuiltinEntry>& builtins, const CatalogRow& row, size_t col, Emit&& emit) {
+  auto emit_opt = [&](const std::optional<std::string>& s) {
+    emit(s ? std::optional<std::string_view>(*s) : std::nullopt);
+  };
+  if (col == 1) {
+    emit(std::string_view(kKindNames[static_cast<uint8_t>(row.Kind(builtins))]));
+    return;
+  }
+  if (col == 2) {
+    emit(std::string_view(row.source == CatalogRow::Source::Builtin ? "builtin" : "registered"));
+    return;
+  }
+  if (row.source == CatalogRow::Source::Builtin) {
+    const auto& info = builtins[row.builtin_index].info;
+    if (col == 0) emit(std::string_view(info.name));
+    else if (col == 6) emit_opt(info.varargs);
+    else if (col == 7) emit_opt(info.return_type);
+    else emit(std::nullopt);
+    return;
+  }
+  if (col == 6) {
+    emit(std::nullopt);
+    return;
+  }
+  if (row.source == CatalogRow::Source::Scalar) {
+    const auto* fn = static_cast<const detail::HostFunction*>(row.host);
+    if (col == 0) emit(std::string_view(fn->name));
+    else if (col == 7) {
+      const std::string t = fn->result.ToString();
+      emit(std::string_view(t));
+    } else {
+      emit_opt(fn->metadata.description);
+    }
+    return;
+  }
+  if (row.source == CatalogRow::Source::Aggregate) {
+    const auto* agg = static_cast<const detail::HostAggregate*>(row.host);
+    if (col == 0) emit(std::string_view(agg->name));
+    else if (col == 7) {
+      const std::string t = agg->function.result.ToString();
+      emit(std::string_view(t));
+    } else {
+      emit_opt(agg->function.metadata.description);
+    }
+    return;
+  }
+  const auto* tf = static_cast<const detail::HostTableFunction*>(row.host);
+  if (col == 0) emit(std::string_view(tf->name));
+  else if (col == 7) emit(std::nullopt);
+  else emit_opt(tf->function.metadata.description);
+}
+
 detail::Column BuildFunctionColumn(const std::shared_ptr<detail::QueryBudget>& budget,
-                                   const Schema& schema, const std::vector<FunctionInfo>& funcs,
+                                   const Schema& schema, const std::vector<CatalogRow>& catalog,
                                    const RowSlice& rows, size_t col) {
+  const auto& builtins = BuiltinCatalog();
   const size_t n = rows.size();
   constexpr size_t kMaxInt32 = static_cast<size_t>(std::numeric_limits<int32_t>::max());
   if (col == 3 || col == 4 || col == 9) {
     size_t total = 0;
     size_t data_bytes = 0;
     for (size_t i = 0; i < n; ++i) {
-      const auto& f = funcs[rows[i]];
-      if (col == 9) {
-        total += f.examples.size();
-        for (const auto& ex : f.examples) data_bytes += ex.size();
-      } else {
-        total += f.parameters.size();
-        for (const auto& p : f.parameters) data_bytes += (col == 3 ? p.name.size() : p.type.size());
-      }
+      ForEachListText(builtins, catalog[rows[i]], col, [&](std::string_view s) {
+        ++total;
+        data_bytes += s.size();
+      });
     }
     if (total > kMaxInt32)
       throw EngineError(ErrorCode::ResourceLimit, "quixote_functions() list column exceeds the 32-bit offset limit");
@@ -465,18 +633,12 @@ detail::Column BuildFunctionColumn(const std::shared_ptr<detail::QueryBudget>& b
     str_off[0] = 0;
     size_t item_idx = 0;
     int32_t cur = 0;
-    auto write_text = [&](std::string_view s) {
-      if (!s.empty()) std::memcpy(str_val + cur, s.data(), s.size());
-      cur += static_cast<int32_t>(s.size());
-      str_off[++item_idx] = cur;
-    };
     for (size_t i = 0; i < n; ++i) {
-      const auto& f = funcs[rows[i]];
-      if (col == 9) {
-        for (const auto& ex : f.examples) write_text(ex);
-      } else {
-        for (const auto& p : f.parameters) write_text(col == 3 ? std::string_view(p.name) : std::string_view(p.type));
-      }
+      ForEachListText(builtins, catalog[rows[i]], col, [&](std::string_view s) {
+        if (!s.empty()) std::memcpy(str_val + cur, s.data(), s.size());
+        cur += static_cast<int32_t>(s.size());
+        str_off[++item_idx] = cur;
+      });
       list_off[i + 1] = static_cast<int32_t>(item_idx);
     }
     detail::Column child{std::move(str_values).Freeze(), {}, 0, 0, std::move(str_offsets).Freeze(), 4};
@@ -484,7 +646,7 @@ detail::Column BuildFunctionColumn(const std::shared_ptr<detail::QueryBudget>& b
   }
   if (col == 5) {
     size_t total = 0;
-    for (size_t i = 0; i < n; ++i) total += funcs[rows[i]].parameters.size();
+    for (size_t i = 0; i < n; ++i) total += ParameterCount(builtins, catalog[rows[i]]);
     if (total > kMaxInt32)
       throw EngineError(ErrorCode::ResourceLimit, "quixote_functions() list column exceeds the 32-bit offset limit");
     auto list_offsets = detail::MutableBuffer::Allocate(budget, (n + 1) * sizeof(int32_t));
@@ -496,32 +658,36 @@ detail::Column BuildFunctionColumn(const std::shared_ptr<detail::QueryBudget>& b
     list_off[0] = 0;
     size_t bit_idx = 0;
     for (size_t i = 0; i < n; ++i) {
-      for (const auto& p : funcs[rows[i]].parameters) {
-        if (p.optional) bits[bit_idx >> 3] |= static_cast<uint8_t>(1u << (bit_idx & 7));
-        ++bit_idx;
+      const auto& row = catalog[rows[i]];
+      if (row.source == CatalogRow::Source::Builtin) {
+        for (const auto& p : builtins[row.builtin_index].info.parameters) {
+          if (p.optional) bits[bit_idx >> 3] |= static_cast<uint8_t>(1u << (bit_idx & 7));
+          ++bit_idx;
+        }
+      } else if (row.source == CatalogRow::Source::Table) {
+        for (const auto& p : static_cast<const detail::HostTableFunction*>(row.host)->function.parameters) {
+          if (p.optional) bits[bit_idx >> 3] |= static_cast<uint8_t>(1u << (bit_idx & 7));
+          ++bit_idx;
+        }
+      } else {
+        bit_idx += ParameterCount(builtins, row);
       }
       list_off[i + 1] = static_cast<int32_t>(bit_idx);
     }
     return MakeListColumn(budget, schema.fields[col].type, std::move(list_offsets), total,
                           detail::Column{std::move(values).Freeze()});
   }
-  return BuildUtf8Column(budget, n, [&](size_t i) -> TextCell {
-    const auto& f = funcs[rows[i]];
-    if (col == 0) return TextCell::Of(f.name);
-    if (col == 1) return TextCell::Of(kKindNames[static_cast<uint8_t>(f.kind)]);
-    if (col == 2) return TextCell::Of(f.origin == FunctionOrigin::Builtin ? "builtin" : "registered");
-    if (col == 6) return TextCell::Opt(f.varargs);
-    if (col == 7) return TextCell::Opt(f.return_type);
-    return TextCell::Opt(f.description);
+  return BuildUtf8Column(budget, n, [&](size_t i, auto&& emit) {
+    VisitUtf8Cell(builtins, catalog[rows[i]], col, emit);
   });
 }
 
 class FunctionsScanState final : public detail::ScanState {
  public:
-  FunctionsScanState(const Schema& schema, const std::vector<FunctionInfo>& funcs,
+  FunctionsScanState(const Schema& schema, const std::vector<CatalogRow>& rows,
                      std::shared_ptr<detail::QueryBudget> budget, const detail::ScanProjection& projection,
                      size_t contexts)
-      : schema_(schema), funcs_(funcs), budget_(std::move(budget)),
+      : schema_(schema), rows_(rows), budget_(std::move(budget)),
         filtering_(projection.filtering), filters_(projection.filters), outputs_(projection.outputs),
         contexts_(contexts) {}
 
@@ -534,8 +700,8 @@ class FunctionsScanState final : public detail::ScanState {
     size_t count = 0;
     const uint64_t batch_cap = std::min<uint64_t>(max_rows, kMaxBatchRows);
     for (;;) {
-      if (begin >= funcs_.size()) return {detail::ScanStatus::Finished, {}, 0, 0};
-      count = static_cast<size_t>(std::min<uint64_t>(batch_cap, funcs_.size() - begin));
+      if (begin >= rows_.size()) return {detail::ScanStatus::Finished, {}, 0, 0};
+      count = static_cast<size_t>(std::min<uint64_t>(batch_cap, rows_.size() - begin));
       if (next_row_.compare_exchange_weak(begin, begin + count, std::memory_order_relaxed)) break;
     }
     c.begin = begin;
@@ -543,7 +709,7 @@ class FunctionsScanState final : public detail::ScanState {
     const auto& cols = filtering_ ? filters_ : outputs_;
     const RowSlice slice{begin, count, {}};
     c.first.reserve(cols.size());
-    for (size_t col : cols) c.first.push_back(BuildFunctionColumn(budget_, schema_, funcs_, slice, col));
+    for (size_t col : cols) c.first.push_back(BuildFunctionColumn(budget_, schema_, rows_, slice, col));
     return {detail::ScanStatus::Ready, c.first, count, begin};
   }
 
@@ -553,7 +719,7 @@ class FunctionsScanState final : public detail::ScanState {
     c.out.clear();
     c.out.reserve(outputs_.size());
     const RowSlice slice{c.begin, c.rows, {}};
-    for (size_t col : outputs_) c.out.push_back(BuildFunctionColumn(budget_, schema_, funcs_, slice, col));
+    for (size_t col : outputs_) c.out.push_back(BuildFunctionColumn(budget_, schema_, rows_, slice, col));
     return std::span<const detail::Column>(c.out);
   }
 
@@ -566,7 +732,7 @@ class FunctionsScanState final : public detail::ScanState {
     c.out.clear();
     c.out.reserve(outputs_.size());
     const RowSlice slice{c.begin, selection.size(), selection};
-    for (size_t col : outputs_) c.out.push_back(BuildFunctionColumn(budget_, schema_, funcs_, slice, col));
+    for (size_t col : outputs_) c.out.push_back(BuildFunctionColumn(budget_, schema_, rows_, slice, col));
     return {c.out, true};
   }
 
@@ -576,7 +742,7 @@ class FunctionsScanState final : public detail::ScanState {
     std::vector<detail::Column> first, out;
   };
   const Schema& schema_;
-  const std::vector<FunctionInfo>& funcs_;
+  const std::vector<CatalogRow>& rows_;
   std::shared_ptr<detail::QueryBudget> budget_;
   bool filtering_;
   std::vector<size_t> filters_, outputs_;
@@ -586,27 +752,34 @@ class FunctionsScanState final : public detail::ScanState {
 
 class FunctionsScanPlan final : public detail::ScanPlan {
  public:
-  explicit FunctionsScanPlan(std::vector<FunctionInfo> funcs)
-      : schema_(FunctionsSchema()), funcs_(std::move(funcs)) {}
+  explicit FunctionsScanPlan(const detail::CatalogSnapshot& snapshot)
+      : schema_(FunctionsSchema()),
+        functions_(snapshot.functions),
+        aggregates_(snapshot.aggregates),
+        table_functions_(snapshot.table_functions),
+        rows_(CollectCatalogRows(snapshot)) {}
   const Schema& schema() const override { return schema_; }
   const char* ProfileName() const override { return "Functions"; }
   bool IsInMemory() const override { return true; }
-  std::optional<uint64_t> EstimatedRows() const override { return funcs_.size(); }
+  std::optional<uint64_t> EstimatedRows() const override { return rows_.size(); }
   std::unique_ptr<detail::ScanState> Open(std::shared_ptr<detail::QueryBudget> budget,
                                           const detail::ScanProjection& projection, size_t contexts,
                                           std::span<const detail::ScanKeyFilter>) const override {
-    return std::make_unique<FunctionsScanState>(schema_, funcs_, std::move(budget), projection, contexts);
+    return std::make_unique<FunctionsScanState>(schema_, rows_, std::move(budget), projection, contexts);
   }
 
  private:
   const Schema schema_;
-  const std::vector<FunctionInfo> funcs_;
+  std::shared_ptr<const detail::HostFunctions> functions_;
+  std::shared_ptr<const detail::HostAggregates> aggregates_;
+  std::shared_ptr<const detail::HostTableFunctions> table_functions_;
+  const std::vector<CatalogRow> rows_;
 };
 
 }  // namespace
 
 std::shared_ptr<detail::ScanPlan> MakeFunctionsScan(const detail::CatalogSnapshot& snapshot) {
-  return std::make_shared<FunctionsScanPlan>(ListFunctions(snapshot));
+  return std::make_shared<FunctionsScanPlan>(snapshot);
 }
 
 }  // namespace quixote::sql

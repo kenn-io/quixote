@@ -364,10 +364,11 @@ void TestSignatureAccuracy() {
   expect_type("SELECT quantile_cont(INTERVAL '10 seconds', 0.5)", dur_us);
   expect_type("SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY INTERVAL '10 seconds')", dur_us);
   auto has_sig = [&](std::string_view name, FunctionKind kind, std::initializer_list<std::string_view> ptypes,
-                     std::string_view ret) {
+                     std::optional<std::string_view> ret) {
     const auto matches = find_all(name, kind);
     const bool in_cpp = std::ranges::any_of(matches, [&](const FunctionInfo* f) {
-      if (f->return_type != ret || f->parameters.size() != ptypes.size()) return false;
+      const bool ret_ok = ret ? (f->return_type == *ret) : !f->return_type.has_value();
+      if (!ret_ok || f->parameters.size() != ptypes.size()) return false;
       size_t i = 0;
       for (std::string_view pt : ptypes) {
         if (f->parameters[i++].type != pt) return false;
@@ -381,11 +382,14 @@ void TestSignatureAccuracy() {
       ptypes_sql += "'" + std::string(pt) + "'";
     }
     ptypes_sql += "]";
-    const char* kind_sql = kind == FunctionKind::Aggregate ? "aggregate" : "scalar";
+    const char* kind_sql = kind == FunctionKind::Aggregate ? "aggregate"
+                         : kind == FunctionKind::Table     ? "table"
+                                                           : "scalar";
+    const std::string ret_pred = ret ? ("return_type = '" + std::string(*ret) + "'") : "return_type IS NULL";
     const bool in_sql =
         session.Sql("SELECT 1 FROM quixote_functions() WHERE function_name = '" + std::string(name) +
                     "' AND function_type = '" + kind_sql + "' AND parameter_types = " + ptypes_sql +
-                    " AND return_type = '" + std::string(ret) + "'")
+                    " AND " + ret_pred)
             .Collect().num_rows() == 1;
     CHECK_MSG(in_cpp && in_sql, std::string(name) + " missing expected overload");
   };
@@ -434,6 +438,15 @@ void TestSignatureAccuracy() {
   // Require both flagged list_zip forms to be advertised as returning a list.
   has_sig("list_zip", FunctionKind::Scalar, {"list", "boolean"}, "list");
   has_sig("list_zip", FunctionKind::Scalar, {"list", "list", "boolean"}, "list");
+
+  // Temporal range / generate_series accept text interval strings as well as INTERVAL values.
+  expect_type("SELECT range(DATE '2026-01-01', DATE '2026-01-04', '1 day')", Type::List(Type::TimestampUs()));
+  CHECK(session.Sql("SELECT * FROM generate_series(DATE '2026-01-01', DATE '2026-01-03', '1 day')")
+            .Collect().num_rows() == 3);
+  for (std::string_view fn : {"range", "generate_series"}) {
+    has_sig(fn, FunctionKind::Scalar, {"temporal", "temporal", "text"}, "list");
+    has_sig(fn, FunctionKind::Table, {"temporal", "temporal", "text"}, std::nullopt);
+  }
 
   // struct_field / struct_extract on map with text keys.
   expect_type("SELECT struct_extract(map(['a'], [1]), 'a')", Type::Int64);
@@ -539,6 +552,49 @@ void TestMemoryAccountingAndUtf8Validation() {
       CHECK(small_rt->stats().imported_logical_bytes == 0);
     }
     CHECK(small_rt->stats().held_bytes == 0);
+  }
+  {
+    // Planning quixote_functions() must not copy unprojected registered documentation; projecting
+    // description/examples must still enforce QueryBudget.
+    auto tight_rt = MakeTestRuntime({1, 1, 128 * 1024});
+    Session tight(tight_rt, 128 * 1024);
+    ScalarFunction huge_doc;
+    huge_doc.arguments = {Type::Int64};
+    huge_doc.result = Type::Int64;
+    huge_doc.open = [](const CallRequest&) -> std::shared_ptr<FunctionEvaluator> { return {}; };
+    huge_doc.metadata.description = std::string(1024 * 1024, 'd');
+    huge_doc.metadata.examples = {std::string(1024 * 1024, 'e')};
+    tight.RegisterFunction("huge_doc_fn", huge_doc);
+
+    const auto planned_name = tight.Sql(
+        "SELECT function_name FROM quixote_functions() WHERE function_name = 'huge_doc_fn'");
+    // Unregistering after Sql() must leave the planned snapshot valid without copying metadata.
+    CHECK(tight.UnregisterFunction("huge_doc_fn"));
+    const auto name_rows = Utf8Rows(planned_name.Collect());
+    CHECK(name_rows.size() == 1 && name_rows[0] == "huge_doc_fn");
+    CHECK(tight_rt->stats().held_bytes == 0);
+
+    tight.RegisterFunction("huge_doc_fn", huge_doc);
+    CHECK(tight.Sql("SELECT count(*) FROM quixote_functions()").Collect().num_rows() == 1);
+    CHECK(tight_rt->stats().held_bytes == 0);
+
+    bool desc_limited = false;
+    try {
+      (void)tight.Sql("SELECT description FROM quixote_functions() WHERE function_name = 'huge_doc_fn'").Collect();
+    } catch (const EngineError& e) {
+      desc_limited = e.code() == ErrorCode::ResourceLimit;
+    }
+    CHECK(desc_limited);
+    CHECK(tight_rt->stats().held_bytes == 0);
+
+    bool ex_limited = false;
+    try {
+      (void)tight.Sql("SELECT examples FROM quixote_functions() WHERE function_name = 'huge_doc_fn'").Collect();
+    } catch (const EngineError& e) {
+      ex_limited = e.code() == ErrorCode::ResourceLimit;
+    }
+    CHECK(ex_limited);
+    CHECK(tight_rt->stats().held_bytes == 0);
   }
   {
     auto rt = MakeTestRuntime({1, 1, 64 * 1024 * 1024});
