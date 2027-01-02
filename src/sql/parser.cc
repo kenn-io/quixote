@@ -1199,7 +1199,7 @@ class Parser {
   // Parses one item inside ROLLUP(...), CUBE(...), or GROUPING SETS(...):
   // (), (e1, e2, ...), or a single expression (including parenthesized expressions like (a + 1) * 2).
   std::vector<ExprAst> ParseGroupingTuple() {
-    if (AtSym("(")) {
+    if (AtSym("(") && !AtKw("select", 1) && !AtKw("with", 1)) {  // A subquery is one expression, and the planner refuses it.
       if (AtSym(")", 1)) {
         Advance();
         Advance();
@@ -2681,7 +2681,7 @@ class Parser {
       if (canonical == "year" || canonical == "quarter" || canonical == "month" ||
           canonical == "week" || canonical == "day" || canonical == "hour" ||
           canonical == "minute" || canonical == "second" || canonical == "dayofweek" ||
-          canonical == "isodow" || canonical == "dayofyear" || canonical == "epoch") {
+          canonical == "isodow" || canonical == "isoyear" || canonical == "yearweek" || canonical == "dayofyear" || canonical == "epoch") {
         call.text = std::move(canonical);
         SetArgs(call, std::move(arg));
       } else {

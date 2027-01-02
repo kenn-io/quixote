@@ -359,13 +359,17 @@ KeptDictionaries UsefulDictionaries(const Table& table) {
       if (const auto* dictionary = DictionaryOf(batch, c)) kept[c][dictionary] += batch.num_rows();
   if (std::ranges::all_of(kept, [](const auto& rows) { return rows.empty(); })) return kept;
   // The bytes of each column, and those of the numbers and dictionaries beside it.
-  std::vector<uint64_t> bytes(fields.size()), more(fields.size());
+  std::vector<uint64_t> bytes(fields.size()), numbers(fields.size()), more(fields.size());
   for (size_t c = 0; c < fields.size(); ++c) {
     for (const auto& batch : batches) bytes[c] += detail::ColumnRangeBytes(fields[c].type, detail::Columns(batch)[c], 0, batch.num_rows());
     std::erase_if(kept[c], [](const auto& entry) {
       return !detail::TextEntries::WorthKeeping(entry.first->length, DictionaryBytes(*entry.first), entry.second);
     });
-    for (const auto& [dictionary, rows] : kept[c]) more[c] += DictionaryBytes(*dictionary) + rows * detail::TextEntries::WidthFor(dictionary->length);
+    for (const auto& [dictionary, rows] : kept[c]) {
+      numbers[c] += rows * detail::TextEntries::WidthFor(dictionary->length);
+      more[c] += DictionaryBytes(*dictionary);
+    }
+    more[c] += numbers[c];
   }
   // Long texts gain most from the numbers, and pay the least for them. So the column comes first whose numbers take the smallest part of it.
   auto room = std::max(std::reduce(bytes.begin(), bytes.end()) / detail::TextEntries::kMostOfTable, detail::TextEntries::kSmall);
@@ -375,8 +379,9 @@ KeptDictionaries UsefulDictionaries(const Table& table) {
     for (size_t c = 0; c < fields.size(); ++c) if (more[c] && !done[c] && (!best || part(c) < part(*best))) best = c;
     if (!best) break;
     done[*best] = true;
-    if (more[*best] > room) kept[*best].clear();
-    else room -= more[*best];
+    if (more[*best] <= room) room -= more[*best];
+    // `bytes` has one more for each row, which says if it is NULL.
+    else if (!detail::TextEntries::FewBesideTexts(numbers[*best], bytes[*best] - table.num_rows())) kept[*best].clear();
   }
   return kept;
 }
