@@ -674,14 +674,17 @@ std::shared_ptr<LocalFile> OpenPart(const Partition& part) {
   return check(LocalFile::Shared(part.path));
 #else
   using Place = std::pair<dev_t, ino_t>;
+  struct Known {
+    LocalFile::Version version;
+    std::weak_ptr<LocalFile> file;
+  };
   struct Files {
     std::mutex mutex;
-    std::map<Place, std::weak_ptr<LocalFile>> files;
-    // The one that stands there now, if it has this version.
+    std::map<Place, Known> files;
+    // The one with this version. Whoever gets it has to let it go without the lock, as the last one to do so takes it again.
     std::shared_ptr<LocalFile> Find(const LocalFile::Version& version) const {
       const auto at = files.find({version.device, version.inode});
-      auto file = at == files.end() ? nullptr : at->second.lock();
-      return file && file->version() == version ? file : nullptr;
+      return at != files.end() && at->second.version == version ? at->second.file.lock() : nullptr;
     }
   };
   static auto& open = *new Files;  // It never goes, as a query can end while the process does.
@@ -697,13 +700,13 @@ std::shared_ptr<LocalFile> OpenPart(const Partition& part) {
     const std::unique_ptr<LocalFile> closes_last(file);
     std::lock_guard lock(open.mutex);
     const auto at = open.files.find({file->version().device, file->version().inode});
-    if (at != open.files.end() && at->second.expired()) open.files.erase(at);
+    if (at != open.files.end() && at->second.file.expired()) open.files.erase(at);
   });
   std::shared_ptr<LocalFile> other;
   {
     std::lock_guard lock(open.mutex);
     other = open.Find(mine->version());  // Somebody can have been faster.
-    if (!other) open.files[{mine->version().device, mine->version().inode}] = mine;
+    if (!other) open.files[{mine->version().device, mine->version().inode}] = {mine->version(), mine};
   }
   return check(other ? std::move(other) : mine);
 #endif
