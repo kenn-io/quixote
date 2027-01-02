@@ -110,7 +110,7 @@ def test_a_folder_comes_before_a_column_of_the_files(session, put):
 def test_paths_that_do_not_agree(session, put):
     put("year=2024/a.parquet", x=[1])
     files = put("month=3/b.parquet", x=[2])
-    with pytest.raises(ValueError, match=r"year=2024/a.parquet' has a folder for 'year' and '.*month=3/b.parquet' does not. The option union_by_name reads NULL there"):
+    with pytest.raises(ValueError, match=r"year=2024[/\\]a.parquet' has a folder for 'year' and '.*month=3[/\\]b.parquet' does not. The option union_by_name reads NULL there"):
         session.sql(f"SELECT x FROM {read(files)}")
     found = ask(session, f"SELECT * FROM {read(files, 'union_by_name => true')} ORDER BY x")
     assert found.to_pydict() == {"x": [1, 2], "month": [None, 3], "year": [2024, None]}
@@ -140,7 +140,7 @@ def test_a_name_twice(session, put, options):
     with pytest.raises(ValueError, match="has two folders for 'k'"):
         session.sql(f"SELECT x FROM {read(files, *options)}")
     others = [put("../n/Year=1/a.parquet"), put("../n/year=2/a.parquet")][0].replace("**", "../n/**")
-    with pytest.raises(ValueError, match="year=2/a.parquet' has 'year' and not 'Year' as others"):
+    with pytest.raises(ValueError, match=r"year=2[/\\]a.parquet' has 'year' and not 'Year' as others"):
         session.sql(f"SELECT x FROM {read(others, *options)}")
 
 
