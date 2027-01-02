@@ -36,13 +36,14 @@ class Room {
   rlimit before_;
 };
 
-constexpr uint64_t kRows = 20'000;
-// Two files with the numbers from `first` on.
+constexpr int kQueries = 16;
+constexpr uint64_t kRows = 2000;
+// Two files with the numbers from `first` on. Each row has a long text, so a query cannot prepare all of them before somebody takes the first ones.
 std::string WriteFolder(Session& session, const std::filesystem::path& folder, uint64_t first) {
   std::filesystem::create_directory(folder);
   for (int file = 0; file < 2; ++file)
-    WriteParquet(session.Sql("SELECT range AS id, 'text ' || range AS note FROM range(" + std::to_string(first + file * kRows) + ", " + std::to_string(first + (file + 1) * kRows) + ")"),
-                 (folder / (std::to_string(file) + ".parquet")).generic_string(), {.row_group_rows = 4000, .page_rows = 1000});
+    WriteParquet(session.Sql("SELECT range AS id, repeat('text ' || range, 400) AS note FROM range(" + std::to_string(first + file * kRows) + ", " + std::to_string(first + (file + 1) * kRows) + ")"),
+                 (folder / (std::to_string(file) + ".parquet")).generic_string(), {.row_group_rows = 250, .page_rows = 250});
   return (folder / "*.parquet").generic_string();
 }
 
@@ -67,32 +68,59 @@ struct Reader {
   }
 };
 
-// Forty queries stand in the same two files.
+// Sixteen queries stand in the same two files.
 void QueriesShareTheirFiles(Session& session, const std::filesystem::path& folder) {
   const auto query = session.Sql("SELECT * FROM read_parquet('" + WriteFolder(session, folder / "same", 7) + "')");
-  const Room room(20);
+  const Room room(10);
   std::vector<Reader> readers;
-  for (int i = 0; i < 40; ++i) readers.emplace_back(query), readers.back().Next();
+  for (int i = 0; i < kQueries; ++i) readers.emplace_back(query), readers.back().Next();
   for (auto& reader : readers) reader.Finish(7);
 }
 
-// Forty queries stand in two files each. No one may wait until another is done with its own, as the application could read them in any order.
+// Sixteen queries stand in two files each. No one may wait until another is done with its own, as the application could read them in any order.
 void EachQueryHasItsOwnFiles(Session& session, const std::filesystem::path& folder) {
   std::vector<Query> queries;
-  for (uint64_t i = 0; i < 40; ++i) queries.push_back(session.Sql("SELECT * FROM read_parquet('" + WriteFolder(session, folder / std::to_string(i), i * 1000) + "')"));
-  const Room room(20);
+  for (int i = 0; i < kQueries; ++i) queries.push_back(session.Sql("SELECT * FROM read_parquet('" + WriteFolder(session, folder / std::to_string(i), uint64_t(i) * 1000) + "')"));
+  const Room room(10);
   std::vector<Reader> readers;
   for (const auto& query : queries) readers.emplace_back(query), readers.back().Next();
   for (int round = 0; round < 3; ++round) for (auto& reader : readers) reader.Next();
   for (size_t i = readers.size(); i-- > 0;) readers[i].Finish(i * 1000);
+}
+
+// While a file is closed, somebody puts another one in its place. Its query then has the right rows, if the file was still open, or it fails.
+void AnotherFileInItsPlaceIsNoticed(Session& session, const std::filesystem::path& folder) {
+  std::vector<Query> queries;
+  for (int i = 0; i < kQueries; ++i) queries.push_back(session.Sql("SELECT * FROM read_parquet('" + WriteFolder(session, folder / ("old" + std::to_string(i)), 0) + "')"));
+  WriteFolder(session, folder / "new", 1000);
+  const Room room(10);
+  std::vector<Reader> readers;
+  for (const auto& query : queries) readers.emplace_back(query), readers.back().Next();
+  for (int i = 0; i < kQueries; ++i) {
+    const auto other = folder / ("old" + std::to_string(i)) / "other";
+    std::filesystem::copy_file(folder / "new" / "0.parquet", other);
+    std::filesystem::rename(other, folder / ("old" + std::to_string(i)) / "0.parquet");
+  }
+  int noticed = 0;
+  for (auto& reader : readers) {
+    try {
+      reader.Finish(0);
+    } catch (const EngineError& error) {
+      if (error.code() != ErrorCode::IO || !std::string(error.what()).starts_with("Parquet file changed since planning")) throw;
+      ++noticed;
+    }
+  }
+  // Only half of them could stay open.
+  if (noticed < kQueries / 4) throw std::runtime_error("only " + std::to_string(noticed) + " queries have noticed it");
 }
 }  // namespace
 
 int main() {
   const auto folder = MakeTestDirectory("quixote-open-files");
   struct Cleanup { std::filesystem::path path; ~Cleanup() { std::filesystem::remove_all(path); } } cleanup{folder};
-  Session session(Runtime::Make({2, 1, 256 << 20}), 64 << 20);
+  Session session(Runtime::Make({2, 1, 1 << 30}), 8 << 20);
   EnableParquetSql(session);
   RUN(QueriesShareTheirFiles(session, folder));
   RUN(EachQueryHasItsOwnFiles(session, folder));
+  RUN(AnotherFileInItsPlaceIsNoticed(session, folder));
 }

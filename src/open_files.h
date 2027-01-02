@@ -35,12 +35,16 @@ class SharedDescriptor {
 
   // Call this before another file is opened. It closes some if the process has too many.
   static void MakeRoom();
+  // For an open that has failed with this error: whether it can try again, as the process had too many files open and some of these are closed now.
+  static bool MakeRoomAfter(int error);
 
  private:
   int Begin() const;
   int OpenAgain() const;
   // Gives the descriptor to whoever closes it, or -1 if somebody reads the file.
   int TakeIfIdle() const;
+
+  static size_t CloseIdle(size_t wanted, bool all_idle);
 
   const std::function<int()> open_;
   mutable std::atomic<int> fd_;

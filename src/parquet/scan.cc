@@ -380,7 +380,9 @@ class LocalFile final : public VectoredFile {
   mutable std::atomic<void*> map_{nullptr};
 #endif
   static int Open(const std::string& path, bool wait, Version& version, bool& regular) {
-    const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | (wait ? 0 : O_NONBLOCK));
+    const auto open = [&] { return ::open(path.c_str(), O_RDONLY | O_CLOEXEC | (wait ? 0 : O_NONBLOCK)); };
+    int fd = open();
+    if (fd < 0 && SharedDescriptor::MakeRoomAfter(errno)) fd = open();
     if (fd < 0) IOError(path);
     struct stat stat;
     if (::fstat(fd, &stat) < 0) {

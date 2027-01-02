@@ -3,6 +3,7 @@
 
 #if !defined(_WIN32)
 #include <algorithm>
+#include <cerrno>
 #include <utility>
 #include <vector>
 
@@ -61,19 +62,26 @@ void SharedDescriptor::MakeRoom() {
   const auto open = all.open.load(std::memory_order_relaxed);
   if (open < most) return;
   // A few more than needed, so that not every open has to look for one.
-  auto wanted = open - most + 1 + most / 16;
+  CloseIdle(open - most + 1 + most / 16, false);
+}
+
+bool SharedDescriptor::MakeRoomAfter(int error) { return (error == EMFILE || error == ENFILE) && CloseIdle(SIZE_MAX, true) > 0; }
+
+size_t SharedDescriptor::CloseIdle(size_t wanted, bool all_idle) {
+  auto& all = All();
   std::vector<int> idle;
   {
     std::lock_guard lock(all.mutex);
     // The first time around it leaves out those that somebody has used since the last look.
     for (size_t looks = 2 * all.files.size(); looks && wanted; --looks) {
       const auto& file = *all.files[all.hand++ % all.files.size()];
-      if (file.recent_.exchange(false, std::memory_order_relaxed)) continue;
+      if (file.recent_.exchange(false, std::memory_order_relaxed) && !all_idle) continue;
       if (const int fd = file.TakeIfIdle(); fd >= 0) idle.push_back(fd), --wanted;
     }
   }
   for (const int fd : idle) ::close(fd);
   all.open.fetch_sub(idle.size(), std::memory_order_relaxed);
+  return idle.size();
 }
 
 // Either it sees the user that Begin() has counted, or Begin() sees that the descriptor is gone.
