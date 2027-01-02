@@ -1588,7 +1588,7 @@ Relation PlanInnerRegion(PlannerState& st, std::vector<Relation> leaves,
 
   // Check once whether any multi-leaf join predicate can throw (syntactically or via
   // implicit binding casts); if so, keep FROM-order joins and skip IN pushdown.
-  const auto freedom = st.inferred_params ? JoinFreedom::None : FreedomOf(st, multi, leaves);
+  const auto freedom = st.inferred_params ? JoinFreedom::None : FreedomOf(st, multi, subquery_preds, leaves);
 
   // Apply sound per-leaf OR factors only when the target leaf has no potentially throwing
   // computations that the new filter would run ahead of. It does not matter whether another part

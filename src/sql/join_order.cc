@@ -180,19 +180,29 @@ bool CanFailInside(const Query& query) {
   return CanFailInside({data.input, data.plan}, seen);
 }
 
-JoinFreedom FreedomOf(PlannerState& st, const std::vector<MultiLeafPred>& multi, const std::vector<Relation>& leaves) {
+JoinFreedom FreedomOf(PlannerState& st, const std::vector<MultiLeafPred>& multi, const std::vector<ExprAst>& with_subqueries,
+                      const std::vector<Relation>& leaves) {
   std::vector<ColumnRef> combined;
   for (const auto& leaf : leaves) {
     combined.insert(combined.end(), leaf.columns.begin(), leaf.columns.end());
   }
+  // Another order or size of the sides can make the query compute an integer for a row that the keys of a join dropped before: one in a
+  // table, in a key, or in front of IN.
+  const auto may_overflow = [&] {
+    const auto in = [&](const ExprAst& ast) { return MayOverflow(combined, BindExpr(st, ast, combined).expr); };
+    return std::ranges::any_of(leaves, [](const auto& leaf) { return MayOverflow(leaf.query); }) ||
+           std::ranges::any_of(multi, [&](const auto& pi) { return !pi.synthetic_key_only && in(pi.ast); }) ||
+           std::ranges::any_of(with_subqueries, [&](const auto& p) {
+             return p.kind == ExprKind::InSubquery && p.args.size() == 1 && p.args[0].kind != ExprKind::Tuple && !ContainsSubquery(p.args[0]) && in(p.args[0]);
+           });
+  };
   auto freedom = JoinFreedom::All;
   for (const auto& pi : multi) {
     if (pi.synthetic_key_only) continue;
     auto pb = CoerceTo(st, BindExpr(st, pi.ast, combined, nullptr, nullptr, Type::Boolean),
                        Type::Boolean, pi.ast.pos);
     if (IsNonThrowingBound(combined, pb.expr, detail::Overflow::MayHide)) continue;
-    // Another order or size of the sides can make a table compute an integer for a row that the keys of a join dropped before.
-    if (std::ranges::any_of(leaves, [](const auto& leaf) { return MayOverflow(leaf.query); })) return JoinFreedom::None;
+    if (freedom == JoinFreedom::All && may_overflow()) return JoinFreedom::None;
     // A text of upper() that takes more than 2 GiB is no reason to keep an order. A time plus an interval is one, although it fails only
     // far out, too: it mostly stands in a range of times, and the cost of another order does not know how few rows meet that.
     const auto plan = detail::BindFilter(detail::BindInput(ColumnsFor(combined, pb.expr)), pb.expr);
@@ -554,7 +564,8 @@ std::vector<OrLeafFilters> ExtractOrLeafFilters(PlannerState& st,
         if (deps.size() != 1 || *deps.begin() != leaf) continue;
         auto cb = CoerceTo(st, BindExpr(st, *c, leaves[leaf].columns, nullptr, nullptr, Type::Boolean),
                            Type::Boolean, c->pos);
-        if (!IsNonThrowingBound(leaves[leaf].columns, cb.expr)) continue;
+        // The join tests the whole OR again. A text for each row of the table can cost more than that.
+        if (!IsNonThrowingBound(leaves[leaf].columns, cb.expr) || ComputesText(leaves[leaf].columns, cb.expr)) continue;
         per_arm[a].push_back(c);
       }
       if (per_arm[a].empty()) {

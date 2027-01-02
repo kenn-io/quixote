@@ -52,7 +52,9 @@ struct MultiLeafPred {
 // What the conditions over several tables allow for an inner join of `leaves`: nothing that could bring an error which the written order does
 // not have, only filters taken from an OR, as one of them can fail, or also another order of the joins.
 enum class JoinFreedom { None, Filters, All };
-JoinFreedom FreedomOf(PlannerState& st, const std::vector<MultiLeafPred>& multi, const std::vector<Relation>& leaves);
+// `with_subqueries` are the other conditions, as `x * 2 IN (SELECT ...)` can also filter a table before it is joined.
+JoinFreedom FreedomOf(PlannerState& st, const std::vector<MultiLeafPred>& multi, const std::vector<ExprAst>& with_subqueries,
+                      const std::vector<Relation>& leaves);
 
 struct OrLeafFilters {
   std::vector<ExprAst> filters;

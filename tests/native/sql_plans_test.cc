@@ -268,7 +268,11 @@ void EventsNearAFewTimes(const std::shared_ptr<Runtime>& runtime, const std::str
            {"(SELECT * FROM " + file + " WHERE id IN (SELECT id FROM few WHERE id < 15)) f", {15, 5000}}})
     Check(session, {{"SELECT count(*) AS n FROM " + from + " JOIN many_file m " + both, {}, built, {}, {}, {{"259"}}}});
   // A function that fails only for a text of 2 GiB leaves the order of the joins free, but not here.
-  Check(session, {{"SELECT count(*) AS n FROM " + file + " JOIN many_file m ON f.k = m.k AND upper(f.id || 'x') <> m.id || 'y'", {}, {{5000}}, {}, {}, {{"19000"}}}});
+  const std::string text = " AND upper(f.id || 'x') <> m.id || 'y'";
+  Check(session, {{"SELECT count(*) AS n FROM " + file + " JOIN many_file m ON f.k = m.k" + text, {}, {{5000}}, {}, {}, {{"19000"}}},
+                  // The product can also stand in a key, or in front of IN.
+                  {"SELECT count(*) AS n FROM few_file f JOIN many_file m ON f.k = m.k AND f.n * 2 = m.id * 2" + text, {}, {{5000}}, {}, {}, {{"19"}}},
+                  {"SELECT count(*) AS n FROM few_file f JOIN many_file m ON f.k = m.k" + text + " WHERE f.n * 2 IN (SELECT range FROM range(5))", {}, {}, {}, {}, {{"3000"}}}});
   // A time to which an interval is added can leave its type, too, but no data has such a time. So the smaller side stays in memory.
   Check(session, {{"SELECT count(*) AS n FROM (SELECT * FROM few_file WHERE id <> 7 AND ts < ts + INTERVAL 5 HOUR) f JOIN many_file m " + both, {}, {{19}}, {}, {}, {{"259"}}}});
   Check(session, {{"SELECT count(*) AS n FROM few_file f JOIN many_file m " + both + " AND f.n * 2 - f.n * 2 = m.id - m.id", {}, {{5000}}, {}, {}, {{"259"}}}});

@@ -215,6 +215,9 @@ void AnOrFiltersBothTables(const std::shared_ptr<Runtime>& runtime) {
                                     "(units <> 0 AND brand = 4 AND mode = 3) OR (" + condition + " AND units <> 0 AND mode = 2 AND brand = 1)"})
       Check(session, {{.sql = from + where, .shown = {{"table -> filter", 2}}}});
   }
+  // A part that makes a text for each row is left out alone, and not with the rest of its arm.
+  Check(session, {{.sql = "SELECT count(*) AS n FROM sales JOIN parts ON sales.part = parts.part WHERE (brand = 1 AND mode = 2 AND left(note, 2) = 'no') OR (brand = 4 AND mode = 3 AND substring(note, 1, 1) = 'n')",
+                   .shown = {{"table -> filter", 2}}}});
   // An arm that says nothing plain of a table lets all of its rows through.
   Check(session, {{.sql = "SELECT count(*) AS n FROM sales JOIN parts ON sales.part = parts.part WHERE (brand = 1 AND upper(note) = 'NOTE1') OR (mode = 3 AND brand = 4)", .shown = {{"table -> filter", 1}}}});
 }
