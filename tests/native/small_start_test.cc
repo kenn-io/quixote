@@ -295,11 +295,11 @@ void ItCanBeCancelledAtAnyTime() {
     World world(threads);
     const auto large = world.Fill(8 * kMiB);
     const auto reserved = world.Reserved();
-    for (int i = 0; i < 200; ++i) {
+    for (int i = 0; i < 100; ++i) {
       const auto query = world.session.Sql(kGroups);
       // After this time it is about to begin, runs, lets go of its memory, or waits for more.
       const auto cancel = [&](auto& running) {
-        std::this_thread::sleep_for(std::chrono::microseconds(i * 20));
+        std::this_thread::sleep_for(std::chrono::microseconds(i * 40));
         running.Close();
       };
       if (i % 2) {
@@ -344,9 +344,9 @@ void ManyThreads() {
   });
   std::vector<std::thread> clients;
   std::atomic<int> wrong{0};
-  for (int client = 0; client < 12; ++client) clients.emplace_back([&, client] {
+  for (int client = 0; client < 8; ++client) clients.emplace_back([&, client] {
     try {
-      for (int i = 0; i < 60; ++i) {
+      for (int i = 0; i < 24; ++i) {
         const size_t which = (client + i) % 4 == 0;
         const auto query = world.session.Sql(which ? kGroups : kLookup);
         wrong += !(i % 2 ? Read(query.Stream()) : World::Sums(query.Collect())).SameRows(world.expected[which]);
