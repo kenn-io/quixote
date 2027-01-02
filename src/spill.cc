@@ -211,11 +211,11 @@ SharedSpillFile::Regions::Place SharedSpillFile::Regions::At(uint64_t offset) {
     numbers_.reserve(index + 1);
     std::lock_guard all(file_.mutex_);
     while (numbers_.size() <= index) {
-      // The first free one, so that the file stays short.
-      const auto at = std::ranges::find(file_.taken_, false);
-      numbers_.push_back(static_cast<uint32_t>(at - file_.taken_.begin()));
-      if (at == file_.taken_.end()) file_.taken_.push_back(true);
-      else *at = true;
+      // The first free one, so that the file stays short. There is room for its number already, so none gets lost if there is no memory.
+      const auto at = static_cast<size_t>(std::ranges::find(file_.taken_, false) - file_.taken_.begin());
+      if (at == file_.taken_.size()) file_.taken_.push_back(true);
+      else file_.taken_[at] = true;
+      numbers_.push_back(static_cast<uint32_t>(at));
     }
   }
   return {numbers_[index] * bytes + within, bytes - within};
