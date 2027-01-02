@@ -204,6 +204,9 @@ After that commit, only documents, examples, tests and the version may change, a
 - **Counts of different values:** `distinct_counts.py OLD NEW` compares `count(DISTINCT)` with the last release over a grid of sizes, threads
   and limits. 0.10.0 had a faster way that was slower in kinds that nobody had measured. Run it before the freeze if groupings have
   changed, and name in the notes what it finds.
+- **Everyday queries:** `daily_queries.py OLD NEW` beside it does the same for more than 230 kinds of groups, sorts, conditions, joins and
+  windows, in 4,005 cases. Run it before each freeze, on 16 cores or more. It takes about 20 minutes, and 4 GB for its tables. It cannot
+  see a loss of less than about a fifth in a single case, and not what happens with little memory or several files.
 - **A release that only repairs the last one** comes from a branch of its tag, such as `release/0.10.1`, so that nothing else has to be
   tested. No workflow starts there by itself: start all five with `gh workflow run NAME --ref BRANCH`, and call `github_release.sh` with
   `QUIXOTE_RELEASE_BRANCH=<branch>`. Afterwards, bring its notes and its version to `main`.
