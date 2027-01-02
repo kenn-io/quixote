@@ -14,7 +14,7 @@ published to PyPI.
 
 The new program `quixote` runs SQL and Sancho from a terminal, without Python. The Python package is half as large. SQL can join each row with the nearest
 one in time. With little memory, queries use all their threads in most cases where only one of them worked. Joins of tables in memory take less time, and
-`count(DISTINCT)` takes about half the time and memory. Almost all that 0.9.0 made slower is repaired: [the table below](#repaired-0100) has it.
+`count(DISTINCT)` of numbers takes about half the time and memory. Almost all that 0.9.0 made slower is repaired: [the table below](#repaired-0100) has it.
 
 **When you upgrade**
 
@@ -90,8 +90,9 @@ Each change was measured against the code right before it, mostly on workstation
 - **Joins with Parquet files.** A `LEFT JOIN` of a few rows reads only the parts of the large file that can match: 1.9 and not 70 ms for a thousand rows
   and 20 million (#1605). Keys of two integer types, such as `INTEGER` in the file and `BIGINT` from pandas, filter the file as equal types do. A year of
   taxi trips joined with one zone takes 38 % less time, and a month that is sorted by the zone 74 % less (#1695).
-- **`count(DISTINCT x)`** of large columns takes about half the processor time or less for numbers, and 20 to 30 % less for short texts. ClickBench's
-  queries 4, 5, 8 and 9 take 43, 76, 48 and 66 % of their former time with 32 threads (#1678).
+- **`count(DISTINCT x)` of large columns of numbers** takes about half the processor time or less. Columns with millions of different short texts take 20
+  to 30 % less, and [some others longer](#disappoint-0100). ClickBench's queries 4, 5, 8 and 9 take 43, 76, 48 and 66 % of their former time with 32
+  threads (#1678).
 - **Large groupings by text that do not fit into memory** are written to disk by all threads, from 32 MiB for each on. Below 128 MiB one thread did it
   alone. With 8 threads and a limit of 1,000 MiB, 12 million texts take 1.2 and not 3.0 seconds. This is the work of
   [@deepyaman](https://github.com/deepyaman), thank you (#1662).
@@ -168,6 +169,9 @@ Each row is from one pull request. "Before" is the code right before it, which h
 
 ### What can disappoint { #disappoint-0100 }
 
+- **`count(DISTINCT x)` of some ten thousand different texts takes up to 1.9 times as long as in 0.9.0 with up to eight threads,** also with the default
+  settings. That is mostly so for texts of more than 12 letters: 5 million rows with 20,000 different ones take 75 and not 39 ms with eight threads, and
+  208 and not 118 with two. Shorter texts take up to 1.4 times as long in some cases, and less time in others. The next release will repair it (#1678).
 - **`count(DISTINCT x)` of texts can take three to five times as long as in 0.9.0 with two to four threads, if there is a directory for temporary files.**
   It then writes to disk as soon as it has about a quarter of its memory limit, also if all values would fit. 10 million rows with 2 million different
   texts of 60 bytes, 2 threads and a limit of 512 MiB: 4.6 and not 1.5 seconds. On a machine with 2 threads and 4 GB, the default limit is small enough for
