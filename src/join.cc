@@ -4209,7 +4209,7 @@ class GraceJoin {
         out.CountOutput(out.batch->num_rows());
         out.Notify();
       }
-      q.Wake();
+      q.WakeBusy();
       return InvokeResult::Ready;
     }
     if (!probe_eof_) {
@@ -4224,7 +4224,7 @@ class GraceJoin {
       }
       if (!batch) probe_eof_ = true;
       else if (batch->num_rows()) staged_.push_back(std::move(*batch));
-      q.Wake();
+      q.WakeBusyAnd(1);
       return InvokeResult::Ready;
     }
     if (split_) {

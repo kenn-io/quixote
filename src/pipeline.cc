@@ -8697,6 +8697,7 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
       stages.push_back({Timed(channel->op, [open](QueryState& query, size_t) { return open->Invoke(query); }), channel, begin});
       stages.back().parts = std::move(open);
     } else {
+      for (auto& branch : branches) branch.channel->union_above = stages.size();
       if (any_order) channel->ordered_output = false;
       stages.push_back({Timed(channel->op, Concatenate(std::move(branches), schema, channel, quota)), channel, begin});
     }
@@ -9206,8 +9207,9 @@ PreparedPipeline MakePipeline(std::shared_ptr<Input> input, std::shared_ptr<cons
     if (!resting || is_blocked || own_rows) return InvokeResult::Waiting;
     // The stages that take the rows of a resting one only wait for these. Any other can wait for the turn of its rows, or have a part of a
     // file that nobody else reads. WakeBusy() has to reach those.
+    const auto above = [&](size_t stage) { const auto& rows = *(*stages)[stage].output; return std::min(rows.consumer, rows.union_above); };
     for (auto left = resting; left; left &= left - 1)
-      for (auto up = (*stages)[std::countr_zero(left)].output->consumer; up < 64; up = (*stages)[up].output->consumer) waiting &= ~(uint64_t{1} << up);
+      for (auto up = above(std::countr_zero(left)); up < 64; up = above(up)) waiting &= ~(uint64_t{1} << up);
     return waiting ? InvokeResult::Waiting : InvokeResult::Resting;
   };
   return {[turn = std::move(turn), owes = false](QueryState& query, std::size_t index) mutable {
