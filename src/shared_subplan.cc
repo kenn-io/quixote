@@ -1081,6 +1081,20 @@ bool CallsApplication(const QueryData& query, bool or_its_aggregates) {
   return false;
 }
 
+bool HasJoin(const QueryData& query) {
+  std::unordered_set<const QueryData*> seen;
+  std::vector<const QueryData*> left{&query};
+  while (!left.empty()) {
+    const auto* node = left.back();
+    left.pop_back();
+    if (!seen.insert(node).second) continue;
+    if (node->input->join) return true;
+    ForEachInput(*node, [&](const QueryData& below) { left.push_back(&below); });
+    if (node->IsRecursion()) left.push_back(node->input->iterate->step.get());
+  }
+  return false;
+}
+
 std::vector<std::shared_ptr<const QueryData>> KeptParts(const std::shared_ptr<const QueryData>& step,
                                                         const Input& working) {
   Readers changing(working);

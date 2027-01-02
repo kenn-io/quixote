@@ -73,6 +73,8 @@ class StringPool {
     return -1;
   }
   int64_t Append(std::string_view text, size_t hash);
+  // The same for many strings whose IDs nobody needs. With a large pool it loads their places ahead.
+  void InternAll(std::span<const std::string_view> texts, std::span<const uint64_t> hashes);
   int64_t Intern(const StringPool& other, size_t id) { return Intern(other.Get(id), other.HashOf(id)); }
   // Interning a string of another pool misses the cache three times: on the
   // other pool's entry, on the string's bytes and on the slot here. A caller
