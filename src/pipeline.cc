@@ -1277,21 +1277,57 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     return 2 * static_cast<double>(spill_->context_memory[context].size()) / static_cast<double>(std::bit_ceil(state->size()));
   }
 
+  // How many different values `all` rows have, if `read` of them had so many `different` ones, and each row takes one of the values at random. The
+  // repeats so far tell how many values there are. Without any, each row has one of its own. It can be too few: if most rows have one of a few
+  // values and the others one of their own, or if the input is in order. Then a file is divided and written once more, which costs far less than
+  // many files with small pieces.
+  static double ExpectedDifferent(double different, double read, double all) {
+    all = std::max(all, read);
+    const auto share = different / read;
+    if (share >= 1) return all * share;
+    // Solves (1 - exp(-x)) / x = share, where x is `read` divided by the number of values. The left side falls from one to zero.
+    double low = 0, high = 1 / share;
+    for (int step = 0; step < 50; ++step) {
+      const auto x = (low + high) / 2;
+      (x > 0 && -std::expm1(-x) / x > share ? low : high) = x;
+    }
+    const auto values = read / high;
+    return -values * std::expm1(-all / values);
+  }
+
   // The same for the sets of distinct aggregates. One of them comes back as a table with nothing else beside it.
-  void ChooseSetFiles() {
+  void ChooseSetFiles(const QueryState& query) {
     auto& spill = *spill_;
     const auto tuples = static_cast<double>(distinct_->WorkToFinish().tuples);
     const auto read = static_cast<double>(std::accumulate(spill.grouped_rows.begin(), spill.grouped_rows.end(), uint64_t{0}));
     if (tuples < 1 || read < 1 || !input_rows_known_) return;
-    const auto expected = tuples * std::max(1.0, static_cast<double>(input_rows_) / read) / static_cast<double>(distinct_->num_operands());
-    // A number has 24 bytes there with its slots, and a pair about as much, or twice that in a table that has just doubled. With texts
-    // it is what they take now.
-    const auto bytes = has_variable_groups_ ? static_cast<double>(spill.memory.size()) / tuples : 48.0;
+    const auto all = std::max(read, static_cast<double>(input_rows_));
+    // A number has 24 bytes there with its slots, and a pair about as much, or twice that in a table that has just doubled. Texts take what the
+    // numbers leave of the memory in use, and long ones more of it than short ones. If nobody can tell which is which, all take as much.
+    constexpr double kNumber = 48, kBesideText = 32;
+    const auto memory = static_cast<double>(spill.memory.size()), average = has_variable_groups_ ? memory / tuples : kNumber;
     const auto room = static_cast<double>(budget_->state()->limit) / (has_variable_groups_ ? 4 : 3);  // See DistinctMemoryPressure.
-    const auto files = std::min<uint64_t>(static_cast<uint64_t>(std::min(1.05 * expected * bytes / room, 1e9)) + 1,
-                                          std::min<uint64_t>(GroupSpill::most_files, SerialFlushFrameBytes() / 1024));
     try {
-      for (auto& set : spill.distinct_files) if (files > set.size()) set.resize(files);
+      std::vector<std::optional<DistinctState::Seen>> all_seen;
+      double numbers = 0, texts = 0;
+      for (size_t d = 0; d < spill.distinct_files.size(); ++d) {
+        const auto& seen = all_seen.emplace_back(distinct_->SeenBy(d, [&] { return query.IsTerminal(); }));
+        if (seen) (seen->text_bytes ? texts : numbers) += seen->tuples * (seen->text_bytes ? kBesideText + *seen->text_bytes : kNumber);
+      }
+      const auto grown = texts > 0 ? std::max(1.0, (memory - numbers) / texts) : 1.0;
+      for (size_t d = 0; d < spill.distinct_files.size(); ++d) {
+        const auto& seen = all_seen[d];
+        const auto bytes = !seen ? average : seen->text_bytes ? (kBesideText + *seen->text_bytes) * grown : kNumber;
+        const auto expected = seen ? ExpectedDifferent(seen->different, read * seen->with_value, all * seen->with_value)
+                                   : tuples / static_cast<double>(distinct_->num_operands()) * all / read;
+        const auto files = std::min<uint64_t>(static_cast<uint64_t>(std::min(1.05 * expected * bytes / room, 1e9)) + 1,
+                                              std::min<uint64_t>(GroupSpill::most_files, SerialFlushFrameBytes() / 1024));
+        if (files > spill.distinct_files[d].size()) spill.distinct_files[d].resize(files);
+      }
+      if (!spill.distinct_files.empty()) {
+        NumericPartitionHooks().first_set_files.store(spill.distinct_files.front().size(), std::memory_order_relaxed);
+        NumericPartitionHooks().last_set_files.store(spill.distinct_files.back().size(), std::memory_order_relaxed);
+      }
     } catch (const EngineError& error) {
       if (error.code() != ErrorCode::ResourceLimit) throw;  // As below.
     }
@@ -1300,9 +1336,9 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
   // Before the first group goes to disk: into how many files. If the groups of a file do not fit into a table later, the
   // file is read, divided and written once more by a single context. The files are about as large as each other, so a
   // little less memory can be the difference between none of them and all.
-  void ChooseSpillFiles() {
+  void ChooseSpillFiles(const QueryState& query) {
     auto& spill = *spill_;
-    if (distinct_) ChooseSetFiles();
+    if (distinct_) ChooseSetFiles(query);
     // Without keys only the sets of distinct values go to disk. The numeric partitions have divided their groups already.
     if (groups_.empty() || !spill.numeric.empty()) return;
     auto& sample = spill.sample;
@@ -1449,7 +1485,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
         if (spill_->phase != GroupSpill::Phase::Input) {
           scan_work.read_bytes = 0;
           if (active_) return InvokeResult::Waiting;
-          if (!std::exchange(spill_->files_chosen, true)) ChooseSpillFiles();
+          if (!std::exchange(spill_->files_chosen, true)) ChooseSpillFiles(query);
           if (spill_->phase == GroupSpill::Phase::Flush && radix_)
             return RadixSpillStep(query, index, lock);
           if (spill_->phase == GroupSpill::Phase::Flush && spill_->parallel_flush &&
