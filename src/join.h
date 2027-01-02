@@ -101,12 +101,17 @@ struct JoinReplaySteps {
   bool always = false;  // For tests: with a directory, each join goes to disk, also if it would fit.
   std::atomic<size_t>* together = nullptr;  // Counts how often a context takes rows while those before them are not out yet.
   bool (*refuses)() = nullptr;              // Whether there is no memory to join the pieces that a read has found.
+  bool side_by_side = true;                 // Whether a join on disk works on several partitions at once if they fit.
+  std::atomic<size_t>* lanes = nullptr;     // The most that did.
+  bool (*part_fails)() = nullptr;           // Whether there is no memory for the next rows of such a partition.
+  void (*batch_waits)() = nullptr;          // Called by a context that has a batch of such a partition and no lock.
+  bool (*batch_fails)() = nullptr;          // Whether there is no memory for the next batch of such a partition.
 };
 inline thread_local JoinReplaySteps join_replay_steps;
 // For tests, as long as it lives: the joins of this thread go to disk.
 struct JoinsGoToDisk {
   explicit JoinsGoToDisk(bool always = true) { join_replay_steps.always = always; }
-  ~JoinsGoToDisk() { join_replay_steps.always = false; }
+  ~JoinsGoToDisk() { join_replay_steps.always = false, join_replay_steps.side_by_side = true; }
 };
 
 // Whether a join reads its build side in the order of the scan below it, although nobody

@@ -144,6 +144,9 @@ class QueryState : public std::enable_shared_from_this<QueryState> {
   void WakeBusy(bool one = false) noexcept { WakeWaiting(one ? Whom::BusyOrOne : Whom::Busy); }
   // And up to `more` of those that rest, if there is work for so many.
   void WakeBusyAnd(std::size_t more) noexcept { WakeWaiting(Whom::Busy, more); }
+  // For work that any context can do, such as a part of a file: up to `more` of those that rest. If there are fewer, it also reaches all others
+  // that wait, because one of them may have nothing to do either. Most of these have rows and wait for room or for their turn.
+  void WakeForWork(std::size_t more) noexcept { if (more) WakeWaiting(Whom::Free, more); }
   // While the first `size` contexts run a part of the query by themselves, such as a round of a recursion, what one of them
   // does there is news for these alone. As long as this lives, a Wake() on this thread starts only them. All others would get
   // up, find nothing and sleep again, which can take far longer than the part. Whoever brings news for others too, such as
@@ -265,7 +268,7 @@ class QueryState : public std::enable_shared_from_this<QueryState> {
   friend struct RuntimeState;
   friend struct RuntimeAccess;
   void WakeTeam(std::size_t size) noexcept;
-  enum class Whom { All, Busy, BusyOrOne };
+  enum class Whom { All, Busy, BusyOrOne, Free };
   void WakeWaiting(Whom whom, std::size_t more = 0) noexcept;
   void WakeAll(Whom whom, std::size_t more) noexcept;
   bool WaitUntil(std::unique_lock<std::mutex>& lock, std::optional<std::chrono::steady_clock::time_point> end) const;
