@@ -126,12 +126,37 @@ def test_a_folder_of_some_files_and_a_column_of_others(session, put):
             run()
     put("b.parquet", x=[2], year=[[2023]])
     put("c.parquet", x=[3], year=["text"])
-    with pytest.raises(ValueError, match="'year' is a column of some files, and not a folder in the path '.*b.parquet'"):
+    with pytest.raises(ValueError, match="'year' is a folder in the path of some files, and a column in '.*b.parquet'"):
         session.sql(f"SELECT x FROM {read(files, 'union_by_name => true')}")
     put("c.parquet", x=[3])
     put("year=2024/a.parquet", x=[1], year=[7])
     files = put("b.parquet", x=[2])
     assert ask(session, f"SELECT * FROM {read(files, 'union_by_name => true')} ORDER BY x").to_pydict() == {"x": [1, 2, 3], "year": [2024, None, None]}
+
+
+def test_a_list_in_some_files_under_the_name_of_a_folder(session, put):
+    """The file without the folder does not have the column either, so nothing is hidden."""
+    put("year=2024/a.parquet", x=[1], year=[[7]])
+    files = put("b.parquet", x=[2])
+    assert ask(session, f"SELECT * FROM {read(files, 'union_by_name => true')} ORDER BY x").to_pydict() == {"x": [1, 2], "year": [2024, None]}
+
+
+@pytest.mark.parametrize("bad", [0, 1, 2, 3, 4])
+def test_places_of_columns_that_cannot_be_read(session, put, bad):
+    """Names by place, where two columns give way to folders and the types of one that stays differ."""
+    for folder, value in (("k=1/m=3", 5), ("k=2/m=4", "text")):
+        columns = {"k": [0], "a": [10], "m": [0], "b": [20], "c": [30]}
+        columns[list(columns)[bad]] = [value]
+        files = put(f"{folder}/x.parquet", **columns)
+    left = [name for name in "abc" if name != list(columns)[bad]]
+    source = f"{read(files)} AS t(one, two, three, four, five)"
+    names = dict(zip("abckm", ["one", "two", "three", "four", "five"]))
+    for name, value in {"a": [10, 10], "b": [20, 20], "c": [30, 30], "k": [1, 2], "m": [3, 4]}.items():
+        if name in left or name in "km":
+            assert ask(session, f"SELECT {names[name]} AS v FROM {source} ORDER BY four")["v"].to_pylist() == value
+        else:
+            with pytest.raises(ValueError, match=f"'{name}'"):
+                session.sql(f"SELECT {names[name]} FROM {source}")
 
 
 @pytest.mark.parametrize("options", [[], ["union_by_name => true"]], ids=["plain", "union_by_name"])
@@ -168,7 +193,7 @@ def test_scan_parquet(session, put):
     assert scan(columns=["year", "y"]).schema.names == ["year", "y"]
     assert scan(columns=["year"]).to_pydict() == {"year": [1, 2]}
     assert scan(columns=["y"]).to_pydict() == {"y": [3, 4]}
-    assert scan(columns=[]).num_columns == 0
+    assert scan(columns=[]).num_columns == 0 and scan(columns=[]).num_rows == 2
     with pytest.raises(TypeError):
         session.scan_parquet(files, hive_partitioning=None)  # Left free, so that it can get a meaning.
     for columns, message in ((["year", "year"], "duplicate Parquet column: year"), (["x", "x"], "duplicate Parquet column: x"), (["z"], "unknown Parquet column: z")):
@@ -176,12 +201,26 @@ def test_scan_parquet(session, put):
             scan(columns=columns)
 
 
-def test_a_view_and_kept_footers(session, put):
+@pytest.mark.parametrize("union", [False, True])
+def test_no_columns_still_check_the_folders(session, put, union):
+    def count(files):
+        return pa.table(session.scan_parquet(files, columns=[], hive_partitioning=True, union_by_name=union).collect()).num_rows
+
+    put("year=1/a.parquet", x=[1, 2])
+    files = put("month=2/a.parquet", x=[3])
+    if union:
+        assert count(files) == 3
+    else:
+        with pytest.raises(ValueError, match="does not. The option union_by_name reads NULL there"):
+            count(files)
+    put("year=1/Year=2/a.parquet", x=[1])
+    with pytest.raises(ValueError, match="has two folders for 'year'"):
+        count(files)
+
+
+def test_a_view(session, put):
     put("year=1/a.parquet", x=[1])
     files = put("year=2/a.parquet", x=[2])
-    for _ in range(3):
-        assert ask(session, f"SELECT * FROM {read(files)} ORDER BY x").to_pydict() == {"x": [1, 2], "year": [1, 2]}
-        assert ask(session, f"SELECT * FROM '{files}' ORDER BY x").to_pydict() == {"x": [1, 2]}
     session.execute(f"CREATE OR REPLACE VIEW by_year AS SELECT * FROM {read(files)}")
     assert ask(session, "SELECT x FROM by_year WHERE year = 2").to_pydict() == {"x": [2]}
 

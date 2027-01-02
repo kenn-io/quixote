@@ -1228,21 +1228,17 @@ struct BoundMetadata {
     if (differs || (folders && !table && has_folder()) || !join(table)) {
       if (!compare) throw EngineError(ErrorCode::Internal, "a Parquet file does not have the types of its table");
       decoded.clear();
-      auto common = Compare(decode(footers, std::nullopt, nullptr, true), table_files, columns, options.union_by_name, differs);
-      for (size_t c = common.columns.size(); folders && c-- > 0;) {
-        if (!is_folder(common.columns[c])) continue;
-        for (const auto& [name, f] : behind.without)
-          if (FoldAscii(name) == FoldAscii(common.columns[c].name) && common.names[f][c])
+      auto whole = decode(footers, std::nullopt, nullptr, true);
+      if (folders) {
+        // A NULL for the folder would hide what the file has.
+        for (const auto& [name, f] : behind.without) {
+          const auto same = [&](const auto& column) { return FoldAscii(column.name) == FoldAscii(name); };
+          if (std::ranges::any_of(whole[f].schema.fields, same) || (whole[f].unread && std::ranges::any_of(*whole[f].unread, same)))
             throw EngineError(ErrorCode::Invalid, "hive_partitioning: '" + name + "' is a folder in the path of some files, and a column in '" + files[f].first + "', whose path does not have it");
-        common.columns.erase(common.columns.begin() + c);
-        for (auto& names_in_file : common.names) names_in_file.erase(names_in_file.begin() + c);
+        }
+        for (auto& file : whole) RemoveColumns(file, is_folder);
       }
-      // These are in some files or in all, and with several types or one that cannot be read.
-      for (const auto& column : common.left_out)
-        for (const auto& [name, f] : behind.without)
-          if (FoldAscii(name) == FoldAscii(column.name))
-            throw EngineError(ErrorCode::Invalid, "hive_partitioning: '" + name + "' is a column of some files, and not a folder in the path '" + files[f].first + "'");
-      if (folders) std::erase_if(common.left_out, is_folder);
+      auto common = Compare(whole, table_files, columns, options.union_by_name, differs);
       std::vector<std::string> names;
       for (const auto& column : common.columns) names.push_back(column.name);
       std::optional<TableColumns> all;
@@ -1278,6 +1274,23 @@ struct BoundMetadata {
       }
       parts.push_back(std::make_unique<Partition>(std::move(files[f].first), files[f].second, inputs[f].file, std::move(part)));
     }
+  }
+
+  // As if the file did not have them. Only for CompareFiles().
+  static void RemoveColumns(FileMetadata& file, const auto& removed) {
+    const auto places = PlacesOfOthers(file.unread.get(), file.schema.fields.size());
+    std::vector<size_t> gone;
+    for (size_t c = places.size(); c-- > 0;) {
+      if (!removed(file.schema.fields[c])) continue;
+      gone.push_back(places[c]);
+      file.schema.fields.erase(file.schema.fields.begin() + c);
+      file.encodings.erase(file.encodings.begin() + c);
+    }
+    if (!file.unread) return;
+    UnreadColumns unread;
+    for (const auto& column : *file.unread) (removed(column) ? (void)gone.push_back(column.place) : unread.push_back(column));
+    for (auto& column : unread) column.place -= std::ranges::count_if(gone, [&](size_t place) { return place < column.place; });
+    file.unread = std::make_shared<const UnreadColumns>(std::move(unread));
   }
 
   // What the files have in common, or those of `columns`. `differs` is why they are not all the same, if there is an error for that.
@@ -6022,11 +6035,14 @@ std::shared_ptr<detail::ScanPlan> OpenParquet(const Session& session, const std:
 Query ScanExpandedParquet(const Session& session, const std::vector<std::string>& expanded,
                           std::optional<std::vector<std::string>> columns, detail::FileScanOptions options = {},
                           Reader reader = Reader::Other) {
-  if (columns && columns->empty()) options.hive_partitioning = false;
   if (!columns || !options.hive_partitioning)
     return detail::QueryAccess::Make(session, std::make_shared<detail::Input>(OpenParquet(session, expanded, std::move(columns), options, reader)));
   // Some of the names are those of folders. As in SQL, a column that cannot be read is only an error if it is one of `columns`.
   auto all = OpenParquet(session, expanded, std::nullopt, options, Reader::Sql);
+  if (columns->empty()) {  // The folders are checked, and the rows still count.
+    options.hive_partitioning = false;
+    return detail::QueryAccess::Make(session, std::make_shared<detail::Input>(OpenParquet(session, expanded, std::move(columns), options, reader)));
+  }
   std::vector<Expr> some;
   for (const auto& name : *columns) {
     if (std::ranges::count(*columns, name) > 1) throw EngineError(ErrorCode::Invalid, "duplicate Parquet column: " + name);

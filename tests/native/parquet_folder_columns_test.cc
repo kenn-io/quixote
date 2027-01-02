@@ -2,9 +2,12 @@
 // ParquetScanOptions::hive_partitioning: a column for each folder such as year=2024. What SQL and Python make of it is in
 // tests/python/test_parquet_folder_columns.py.
 #include <cstring>
+#include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <utility>
+#include "parquet/file.h"
 #include "parquet_files.h"
 #include "path_text.h"
 #include "quixote/profile.h"
@@ -81,9 +84,23 @@ void AConditionSkipsTheOtherFiles() {
   for (const auto& op : profile->operators) total += op.row_groups_total, pruned += op.row_groups_pruned;
   CHECK(total == 4 && pruned == 3);
 }
+
+// A session keeps what it has read of files that are not new, for its next statements. That must not mix up the options.
+void KeptFooters() {
+  const auto before = std::exchange(detail::parquet_scan::footer_clock_ahead, std::chrono::hours(1));
+  Files files;
+  for (const std::string year : {"1", "2"}) files.Put("year=" + year + "/a.parquet", "SELECT " + year + " AS x");
+  const auto pattern = "read_parquet('" + detail::PathText((files.dir / "**" / "*.parquet").make_preferred()) + "'";
+  for (int again = 0; again < 3; ++again) {
+    CHECK(Rows(files.session.Sql("SELECT * FROM " + pattern + ", hive_partitioning => true) ORDER BY x").Collect()) == (Lines{"1|1", "2|2"}));
+    CHECK(Rows(files.session.Sql("SELECT * FROM " + pattern + ") ORDER BY x").Collect()) == (Lines{"1", "2"}));
+  }
+  detail::parquet_scan::footer_clock_ahead = before;
+}
 }  // namespace
 
 int main() {
+  RUN(KeptFooters());
   RUN(PathsAndNamesOfFiles());
   RUN(AListOfColumnsHasItsOwnValues());
   RUN(AConditionSkipsTheOtherFiles());
