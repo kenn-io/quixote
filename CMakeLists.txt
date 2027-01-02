@@ -264,7 +264,7 @@ if(QUIXOTE_BUILD_PARQUET)
   include(cmake/Brotli.cmake)
   add_library(quixote_parquet STATIC src/parquet/scan.cc src/parquet/column.cc src/parquet/nested_reader.cc src/parquet/write_file.cc
     src/parquet/write.cc src/parquet/output_file.cc src/parquet/write_metadata.cc src/parquet/arrow_schema.cc
-    src/parquet/block_codec.cc src/parquet/bloom_filter.cc src/parquet/gzip_codec.cc src/parquet/brotli_codec.cc src/parquet/page.cc src/parquet/file_metadata.cc src/parquet/common_columns.cc src/parquet/table_columns.cc src/parquet/made_up_column.cc src/parquet/rle.cc src/parquet/delta.cc
+    src/parquet/block_codec.cc src/parquet/bloom_filter.cc src/parquet/gzip_codec.cc src/parquet/brotli_codec.cc src/parquet/page.cc src/parquet/file_metadata.cc src/parquet/common_columns.cc src/parquet/folder_columns.cc src/parquet/table_columns.cc src/parquet/made_up_column.cc src/parquet/rle.cc src/parquet/delta.cc
     src/parquet/write_values.cc src/parquet/write_dictionary.cc src/parquet/write_delta.cc src/vendor/parquet/parquet_types.cpp
     src/vendor/thrift/protocol/TProtocol.cpp
     src/vendor/thrift/transport/TTransportException.cpp
@@ -547,7 +547,7 @@ if(QUIXOTE_BUILD_PARQUET)
     set_tests_properties(parquet_narrow_decimals PROPERTIES LABELS parquet TIMEOUT 60)
     # These make their files page by page.
     foreach(name changed_files many_files strings find_pages layouts filters encodings levels extremes text_lengths unread_pages read_ahead
-        row_filters entry_filters settled_conditions distinct_counts several_distinct_counts group_look fixed_bytes binary_as_string filename types unread_columns utf8 damaged_dictionary long_texts little_memory)
+        row_filters entry_filters settled_conditions distinct_counts several_distinct_counts group_look fixed_bytes binary_as_string filename folder_columns types unread_columns utf8 damaged_dictionary long_texts little_memory)
       add_executable(parquet_${name}_test tests/native/parquet_${name}_test.cc)
       target_include_directories(parquet_${name}_test PRIVATE src tests/support third_party/zstd/lib)
       target_link_libraries(parquet_${name}_test PRIVATE Quixote::parquet)

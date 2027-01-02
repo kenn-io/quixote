@@ -428,7 +428,7 @@ void NamesThatDoNotFit() {
   for (const std::string from : {"range(stop => 3)", "range(1, stop => 3)", "generate_series(stop => 1, start => 3)",
                                  "read_vortex(path => 'none.vortex')"})
     fails(ErrorCode::NotImplemented, "takes its arguments by position only", from);
-  fails(ErrorCode::Invalid, "read_parquet has no option 'path', only: binary_as_string, filename, union_by_name", "read_parquet(path => 'none.parquet')");
+  fails(ErrorCode::Invalid, "read_parquet has no option 'path', only: binary_as_string, filename, hive_partitioning, union_by_name", "read_parquet(path => 'none.parquet')");
   fails(ErrorCode::NotImplemented, "unknown table function: acme_none", "acme_none(a => 3)");
   FAILS_WITH("only a table function takes arguments by name", f.session.Sql("SELECT abs(x => 3)"));
   FAILS_WITH("only a table function takes arguments by name", f.session.Sql("SELECT abs(\"x\" := 3)"));

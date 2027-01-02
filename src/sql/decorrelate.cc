@@ -2993,6 +2993,48 @@ bool ContainsColumnRef(const detail::ExprNode& node) {
   return false;
 }
 
+// A name or a number as in the query, or three dots for anything longer.
+std::string WrittenAs(const ExprAst& ast) {
+  if (ast.kind == ExprKind::Number) return ast.text;
+  if (ast.kind == ExprKind::Unary && ast.text == "-" && ast.args[0].kind == ExprKind::Number) return "-" + ast.args[0].text;
+  if (ast.kind != ExprKind::Column) return "...";
+  const auto name = [](const std::string& text) {
+    const bool plain = std::ranges::all_of(text, [](unsigned char c) { return std::isalnum(c) || c == '_'; });
+    return plain ? text : '"' + text + '"';
+  };
+  return (ast.qualifier.empty() ? "" : name(ast.qualifier) + ".") + name(ast.text);
+}
+
+// Refuses to compare a column of texts with numbers, such as the `month` of a folder month=05: nobody can say whether '05' is meant as a
+// text or as a number. The error has the comparison of the query as it would be for numbers. `first` is the value of the first operand
+// of `ast`, and `others` are the values of the others.
+QUIXOTE_OWN_FRAME void RefuseTextBesideNumber(const ExprAst& ast, const BoundVal& first, std::span<const BoundVal> others) {
+  const auto is_text = [&](size_t i, const BoundVal& value) {
+    return ast.args[i].kind == ExprKind::Column && ast.args[i].physical.empty() && !value.is_untyped_null && value.type.is_text();
+  };
+  const auto is_number = [](const BoundVal& value) { return !value.is_untyped_null && IsNumeric(value.type); };
+  const auto refuse = [&](size_t i, std::span<const BoundVal> numbers, const std::string& before, const std::string& after) {
+    const bool whole = std::ranges::all_of(numbers, [&](const BoundVal& value) { return !is_number(value) || value.type.integer_bits(); });
+    const auto name = WrittenAs(ast.args[i]);
+    const auto other = i ? first.type : std::ranges::find_if(numbers, is_number)->type;
+    Fail(ast.pos,
+         "incompatible SQL types: " + (i ? other : first.type).ToString() + " and " + (i ? others[0].type : other).ToString() + ". " + name +
+             " is a text; to compare it as a number, write " + before + "CAST(" + name + " AS " +
+             (whole ? "BIGINT" : "DOUBLE") + ")" + after,
+         ErrorCode::Type);
+  };
+  if (is_text(0, first) && std::ranges::any_of(others, is_number)) {
+    if (ast.kind == ExprKind::InList) {
+      std::string list;
+      for (size_t i = 1; i < ast.args.size() && i < 10; ++i) list += (i == 1 ? "" : ", ") + (i == 9 ? "..." : WrittenAs(ast.args[i]));
+      refuse(0, others, "", (ast.flag ? " NOT IN (" : " IN (") + list + ")");
+    }
+    if (ast.kind == ExprKind::Between) refuse(0, others, "", std::string(ast.flag ? " NOT BETWEEN " : " BETWEEN ") + (ast.flag2 ? "SYMMETRIC " : "") + WrittenAs(ast.args[1]) + " AND " + WrittenAs(ast.args[2]));
+    refuse(0, others, "", " " + ast.text + " " + WrittenAs(ast.args[1]));
+  }
+  if (others.size() == 1 && is_number(first) && is_text(1, others[0])) refuse(1, {&first, 1}, WrittenAs(ast.args[0]) + " " + ast.text + " ", "");
+}
+
 // Infers a comparison type across a probe and candidate list independently of candidate order,
 // so preceding NULLs or quoted literals do not block a later typed DATE/TIMESTAMP/DECIMAL/BOOL.
 // Returns nullopt when exact mixed-scale Decimal128 comparison is needed (no 38-digit common decimal).
@@ -4369,6 +4411,7 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
       }();
       // Comparisons
       if (auto compared = CompareTicks(st, op, l, r, ast.pos)) return {std::move(*compared), Type::Boolean, false, nullptr};
+      if (!op.starts_with("is_")) RefuseTextBesideNumber(ast, l, {&r, 1});
       NarrowComparisonLiterals(l, r);
       auto [lu, ru] = UnifyForCompare(st, std::move(l), std::move(r), ast.pos);
       if (op == "=") return {lu.expr.Equal(ru.expr), Type::Boolean, false, nullptr};
@@ -4414,6 +4457,7 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         return {ast.flag ? res.Not() : std::move(res), Type::Boolean, false, nullptr};
       }
       CompareAsSeconds(st, std::array{&ops[0], &ops[1], &ops[2]}, ast.pos);
+      RefuseTextBesideNumber(ast, ops[0], std::span(ops).subspan(1));
       NarrowComparisonLiterals(ops[0], std::span(ops).subspan(1));
       // As in DuckDB, a quoted bound takes the common type of the other typed operands:
       // 0::DECIMAL(4,0) BETWEEN -1.1 AND '-0.1' reads '-0.1' as DECIMAL(5,1).
@@ -4558,6 +4602,7 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         Expr res = ticks->In();
         return {ast.flag ? res.Not() : std::move(res), Type::Boolean, false, nullptr};
       }
+      RefuseTextBesideNumber(ast, probe, items);
       Expr res = IsOneOf(st, std::move(probe), std::move(items), ast.pos);
       return {ast.flag ? res.Not() : std::move(res), Type::Boolean, false, nullptr};
     }();
