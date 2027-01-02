@@ -71,6 +71,9 @@ See [Profile a query](profiling.md) for operator timings, memory use and executi
   the program with a bus error (`SIGBUS`), in Quixote as in PyArrow itself.
 - Pass names or expressions to `select()`. Use `qe.col("amount")` to refer to a
   column and `.alias("name")` to name an output.
+- If a loop builds an expression from its previous step, such as `total = total * rate + total`,
+  give each step a `select()` of its own. In a single expression, every such step doubles the
+  time to plan the query, and after 18 of them it raises `ResourceLimitError`.
 - Build typed literals with `qe.lit()` or typed helpers. `qe.lit()` maps Python
   `int` to Int64, `float` to Float64, `bool` to Boolean, `str` to Utf8, `bytes` to Binary,
   `datetime.date` to Date32, `datetime.time` to Time64 in microseconds,

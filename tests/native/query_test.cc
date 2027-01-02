@@ -31,6 +31,7 @@
 #include "kernels_visit.h"
 #include "nested.h"
 #include "pipeline.h"
+#include "plan_work.h"
 #include "range_selection.h"
 #include "set_ops.h"
 #include "sort.h"
@@ -3186,6 +3187,64 @@ void RemappedColumnsKeepSharedParts() {
   CHECK(node->op == Op::Column && node->column == 8);
 }
 
+// A program can write an expression in a loop that uses the step before twice. Python and C++ keep each step once, but planning goes to a
+// part as often as it stands there. So every call that takes expressions counts them first, and the limit is lowered here to see that.
+void ExpressionsThatRepeatTheirPartsAreRefused() {
+  const Session session(MakeTestRuntime({1, 1, 64 << 20}), 32 << 20);
+  const Schema schema{{{"k", Type::Int64, false, {}}, {"n", Type::Int64, false, {}}}, {}};
+  const auto rows = session.FromTable(Table::FromBatches(schema, {FixtureBatch(schema, {{1, 2}, {3, 4}})}));
+  const auto doubled = [](int times, Expr e) {
+    for (int i = 0; i < times; ++i) e = e.Add(e);
+    return e;
+  };
+  // Each call with an expression in every place that it has for one.
+  using Call = std::function<Query(const std::function<Expr(Expr)>&)>;
+  const auto n = Col("n"), other = Col("n_right");
+  const std::vector<Call> calls{
+      [&](const auto& make) { return rows.Filter(make(n).Greater(Lit(int64_t{0}))); },
+      [&](const auto& make) { return rows.Select({Col("k"), make(n).Alias("n")}); },
+      [&](const auto& make) { return rows.Select({make(n).Sum().Alias("n")}); },
+      [&](const auto& make) { return rows.GroupBy({make(n).Alias("g")}, {CountRows().Alias("n")}); },
+      [&](const auto& make) { return rows.GroupBy({Col("k")}, {make(n).Sum().Alias("n")}); },
+      [&](const auto& make) { return rows.GroupBy({Col("k")}, {make(n.Sum()).Alias("n")}); },
+      [&](const auto& make) { return rows.Join(rows, {"k"}, {"k"}, JoinType::Inner, make(n).LessEqual(make(other))); },
+      [&](const auto& make) { return rows.Join(rows, {"k"}, {"k"}, JoinType::LeftAnti, make(n).Less(make(other))); },
+      [&](const auto& make) { return rows.JoinUsing(rows, {"k"}, JoinType::Inner, make(n).LessEqual(make(other))); },
+      [&](const auto& make) { return rows.JoinUsing(rows, {"k"}, JoinType::LeftSemi, make(n).LessEqual(make(other))); },
+      [&](const auto& make) { return rows.Window({}, {{"k"}}, {make(n).Sum().Alias("s")}); },
+      [&](const auto& make) { return rows.Window({}, {{"k"}}, {make(n.Sum()).Alias("s")}); },
+      [&](const auto& make) { return rows.WindowJoin(rows, {}, {}, "k", "k", {make(n).Sum().Alias("s")}, {0, 0}); },
+      [&](const auto& make) { return rows.WindowJoin(rows, {}, {}, "k", "k", {make(n.Sum()).Alias("s")}, {0, 0}); },
+      [&](const auto& make) { return rows.WindowJoin(rows, {}, {}, "k", "k", {CountRows().Alias("s")}, {make(Col("k")), make(Col("k"))}); }};
+  const struct Limit {
+    explicit Limit(size_t most) { quixote::detail::max_plan_work = most; }
+    ~Limit() { quixote::detail::max_plan_work = usual; }
+    size_t usual = quixote::detail::max_plan_work;
+  } limit(1000);
+  for (const auto& call : calls) {
+    CHECK(call([&](const Expr& e) { return doubled(7, e); }).Collect().num_rows() > 0);
+    std::string message;
+    try { (void)call([&](const Expr& e) { return doubled(10, e); }); }
+    catch (const EngineError& e) { if (e.code() == ErrorCode::ResourceLimit) message = e.what(); }
+    CHECK(message.find("repeats its parts") != std::string::npos);
+  }
+  // Several that fit alone can be too much together.
+  const auto eight = doubled(8, n);
+  CHECK(Values(rows.Select({eight.Alias("a")}).Collect(), 0) == (std::vector<Cell>{3 * 256, 4 * 256}));
+  bool refused = false;
+  try { (void)rows.Select({eight.Alias("a"), eight.Alias("b"), eight.Alias("c")}); }
+  catch (const EngineError& e) { refused = e.code() == ErrorCode::ResourceLimit; }
+  CHECK(refused);
+
+  // An expression that is only long stays allowed, also if it uses some of its parts several times, and a short one that uses a part often.
+  CHECK(Values(rows.Select({Greatest(std::vector(150, n.Add(n))).Alias("most")}).Collect(), 0) == (std::vector<Cell>{6, 8}));
+  std::vector<Expr> different, shared;
+  for (int64_t i = 0; i < 400; ++i) different.push_back(n.Add(Lit(i)).Modulo(Lit(int64_t{7})));
+  CHECK(rows.Select({Greatest(different).Alias("most")}).Collect().num_rows() == 2);
+  for (int i = 0; i < 4; ++i) shared.push_back(Greatest(different).Add(Lit(int64_t{i})));
+  CHECK(Values(rows.Select({Greatest(shared).Alias("most")}).Collect(), 0) == (std::vector<Cell>{9, 9}));
+}
+
 // One row of an expression with 2^13 nodes. Without the check a cancelled query computes it all.
 void CancelEndsALongExpression() {
   using namespace quixote::detail;
@@ -4153,6 +4212,7 @@ int main() {
     RUN(SetOperationSpill());
     RUN(NonfiniteStatisticalPartials());
     RUN(RemappedColumnsKeepSharedParts());
+    RUN(ExpressionsThatRepeatTheirPartsAreRefused());
     RUN(CancelEndsALongExpression());
   RUN(CancelEndsTheSplitOfAText());
     RUN(ConditionalStringScratchAcrossBatches());

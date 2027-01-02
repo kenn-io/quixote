@@ -33,6 +33,20 @@ def test_a_record_of_its_own_fields_is_refused_as_well(session):
             value = value.select(qe.struct_(a=qe.col("v").struct_field("a"), b=qe.col("v").struct_field("a")).alias("v"))
 
 
+def test_an_expression_that_doubles_itself_is_refused_before_it_is_planned(session):
+    """The same loop without a select for each step. Planned, each of these would take years."""
+    k = total = qe.col("k")
+    for _ in range(LEVELS):
+        total = total + total
+    table = session.sql("SELECT * FROM t")
+    for query in (lambda: table.select(total.alias("total")), lambda: table.filter(total < 5), lambda: table.group_by("x").agg(total.sum().alias("total")),
+                  lambda: table.join(table, on="k", filter=total < qe.col("x")),
+                  lambda: table.window(total.sum().alias("total"), order_by="k")):
+        with pytest.raises(qe.ResourceLimitError, match="Compute the inner part as a column in a select of its own"):
+            query()
+    assert table.select((k + k).alias("k")).select(((k + k) + (k + k)).alias("k")).to_arrow().to_pydict() == {"k": [8, 16, 24]}
+
+
 def test_only_many_levels_give_the_column_a_stage_of_its_own(session):
     def selects(levels):
         query = "SELECT k + k AS k, r FROM (" * levels + "SELECT k, 10 % x AS r FROM t" + ") q" * levels
