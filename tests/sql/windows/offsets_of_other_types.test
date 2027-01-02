@@ -25,6 +25,8 @@ SELECT sum(i) OVER (ORDER BY i ROWS TIMESTAMP '2024-01-01' PRECEDING) FROM t
 ----
 the offset of a ROWS or GROUPS frame must be a number, not timestamp
 
+# DuckDB takes true for 1.
+skipif duckdb
 statement error Type
 SELECT sum(i) OVER (ORDER BY i GROUPS BETWEEN 1 PRECEDING AND true FOLLOWING) FROM t
 ----
@@ -32,7 +34,7 @@ the offset of a ROWS or GROUPS frame must be a number, not bool
 
 # Whole numbers of every type, and those in quotes.
 query
-SELECT i, lag(i, 1::UTINYINT) OVER (ORDER BY i) AS a, lag(i, '1') OVER (ORDER BY i) AS b, lead(i, 2 - 1) OVER (ORDER BY i) AS c, nth_value(i, 2::BIGINT) OVER (ORDER BY i) AS d, sum(i) OVER (ORDER BY i ROWS '1' PRECEDING) AS e FROM t ORDER BY i
+SELECT i, lag(i, 1::UTINYINT) OVER (ORDER BY i) AS a, lag(i, '1') OVER (ORDER BY i) AS b, lead(i, 2 - 1) OVER (ORDER BY i) AS c, nth_value(i, 2::BIGINT) OVER (ORDER BY i) AS d, (sum(i) OVER (ORDER BY i ROWS '1' PRECEDING))::BIGINT AS e FROM t ORDER BY i
 ----
 i int32  a int32  b int32  c int32  d int32  e int64
 1        NULL     NULL     2        NULL     1
