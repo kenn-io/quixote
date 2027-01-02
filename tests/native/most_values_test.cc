@@ -132,7 +132,7 @@ void ARowForEachValueIsEnoughForATie() {
   const Kind kind{"ties", "CASE WHEN r < 7284 THEN 5000 + r % 607 WHEN r < 17284 THEN 1000 + r % 2000 ELSE 20000 + r END", "CASE WHEN r < 7284 THEN r // 607 % 5 ELSE r END"};
   const auto rows = Make(kind);
   for (const std::string limit : {"10", "1"})
-    CHECK(Compare("SELECT k, count(DISTINCT s) AS n FROM rows GROUP BY k ORDER BY n DESC, k LIMIT " + limit, rows).second_rounds);
+    CHECK(Compare("SELECT key, count(DISTINCT s) AS n FROM rows GROUP BY key ORDER BY n DESC, key LIMIT " + limit, rows).second_rounds);
 }
 
 // Nearly all keys with many rows have two values, and one has nine. A key with a row less has eight, so it is the second. If both are in
@@ -194,6 +194,23 @@ void WithLittleMemory() {
       }
       CHECK(answered > 2 && (refused || disk) && PartitionHooks().chosen_rows);
     }
+  }
+  // Each key has one value, so all tie and a second sort key decides. Then no group may be left out, and together they take more than their
+  // rows. With a directory that has to work with any limit from a few megabytes on, for which there are fewer rows here.
+  const auto rows = Make({"each once", "r * 7919 % " + std::to_string(kRows), "r"});
+  const std::string wide = "SELECT t, p, d, j, count(DISTINCT s) AS n FROM rows GROUP BY t, p, d, j ORDER BY n DESC, t LIMIT 10";
+  Session one(MakeTestRuntime({1, 1, uint64_t{1} << 30}), 512 << 20);
+  one.RegisterTable("rows", rows);
+  const auto expected = Rows(one.Sql(wide).Collect());
+  for (uint64_t limit = 2 << 20; limit < 64 << 20; limit += limit / 6) {
+    const auto [runtime, order] = ChosenOrder::Make({4, 1, uint64_t{1} << 30, path.string()}, ChosenOrder::Calls::AreSteps);
+    order->Seed(limit);
+    Session session(runtime, limit);
+    session.RegisterTable("rows", rows);
+    auto query = QueryAccess::StartCollect(session.Sql(wide), {});
+    order->RunAll();
+    CHECK(Rows(query.Finish()) == expected);
+    order->RunAll();
   }
   CHECK(std::filesystem::remove(path));
 }

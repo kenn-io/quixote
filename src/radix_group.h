@@ -447,6 +447,10 @@ class RadixGroupState {
   // that it has of a prefix, and the next stage adds these counts up, which are few. How many prefixes there will be does not show
   // in the first tuples if a few of them are frequent.
   static bool ManyPrefixes(const GroupState& seen, size_t keys, std::pmr::memory_resource* memory);
+  // Whether the counts of a partition, which CountPrefixes has made, are those of whole prefixes.
+  bool HasWholePrefixes(size_t p) const {
+    return dividing_keys_ != SIZE_MAX && p < num_partitions_ && !crowded_[p].load(std::memory_order_relaxed) && !uncounted_.load(std::memory_order_relaxed);
+  }
   // Under the pipeline's lock, for each call of the pipeline: whether all of these lookups are done, or there are none.
   bool LookedUp();
   // Under the lock: a step, or SIZE_MAX if there is none for now.
@@ -651,6 +655,7 @@ class RadixGroupState {
     // The counts of the tuples that CountPrefixes has seen.
     std::shared_ptr<GroupState> counts;
     size_t counted = 0;
+    bool counts_done = false;  // The counts have taken the place of the tuples.
     // Of a crowded partition, whether a further one has the tuple too. CountPrefixes first leaves these out: it has checked
     // so many tuples, and kept so many of them.
     std::pmr::vector<uint8_t> elsewhere;

@@ -4790,12 +4790,13 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     }
     auto& target = radix->targets()[p].state;
     if (target && ((GroupLimit() && !target->KeepTopK(*GroupLimit())) ||
-                   (prefix_ && !radix->CountPrefixes(p, *prefix_, step_rows)))) {
+                   (prefix_ && !radix->CountPrefixes(p, *prefix_, step_rows)) ||
+                   (PrefixLimit() && radix->HasWholePrefixes(p) && !target->KeepTopK(*PrefixLimit())))) {
       pruning = true;
       return InvokeResult::Ready;
     }
     // The partitions still to come need the memory of the groups that the limit dropped.
-    if (target && GroupLimit()) target->ShrinkToFit();
+    if (target && (GroupLimit() || PrefixLimit())) target->ShrinkToFit();
     pruning = false;
     claim = SIZE_MAX;
     lock.lock();
@@ -5219,7 +5220,10 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
   // Whether a partition can keep most of its groups, or something of each, until all partitions are grouped. Else a limit
   // drops them, and the next partition gets their memory. With a second sort key all groups can tie, and the moments of a
   // variance stay in any case.
-  bool GroupsStay() const { return !PrefixLimit() && (!GroupLimit() || GroupLimit()->keep_ties || moment_bytes_per_group_); }
+  bool GroupsStay() const {
+    const auto* const limit = PrefixLimit() ? PrefixLimit() : GroupLimit();
+    return !limit || limit->keep_ties || moment_bytes_per_group_;
+  }
   // Whether the whole input can wait and be grouped in three quarters of the memory that is left. A filter can only make
   // it fewer rows. All partitions are grouped before the first one is handed on. If the groups stay, they take the place of
   // the rows partition by partition, and each row can have a group of its own. `groups` are those that a context has so far.

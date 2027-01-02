@@ -2983,8 +2983,8 @@ bool RadixGroupState::GroupTheBestPrefixes(size_t p, size_t max_rows) {
     uint64_t worst = 0;
     if (counted && part.counts->size() >= limit.rows) {
       const auto best = std::span(c.best).first(limit.rows);
-      for (const auto& prefix : part.counts->accumulators()) {
-        const uint64_t tuples = prefix.count;
+      for (const size_t end = std::min(part.counts->size(), quick < SIZE_MAX - c.at ? c.at + quick : SIZE_MAX); c.at < end; ++c.at) {
+        const uint64_t tuples = part.counts->accumulators()[c.at].count;
         if (c.found < best.size()) {
           best[c.found++] = tuples;
           std::push_heap(best.begin(), best.begin() + static_cast<std::ptrdiff_t>(c.found), std::greater{});
@@ -2994,6 +2994,7 @@ bool RadixGroupState::GroupTheBestPrefixes(size_t p, size_t max_rows) {
           std::ranges::push_heap(best, std::greater{});
         }
       }
+      if (c.at < part.counts->size()) return false;
       worst = best[0];
     }
     for (auto last = best_count_.load(std::memory_order_relaxed); worst > last && !best_count_.compare_exchange_weak(last, worst);) {}
@@ -3241,6 +3242,7 @@ bool RadixGroupState::CountTuples(size_t p, const BoundPlan& count, size_t max_r
 bool RadixGroupState::CountPrefixes(size_t p, const BoundPlan& count, size_t max_rows) {
   auto& part = partitions_[p];
   auto& target = targets_[p];
+  if (part.counts_done) return true;
   if (!part.elsewhere.empty()) {
     PartitionHooks().move_steps.fetch_add(1, std::memory_order_relaxed);
     const auto checked = std::min(part.elsewhere.size(), part.checked + max_rows);
@@ -3274,6 +3276,7 @@ bool RadixGroupState::CountPrefixes(size_t p, const BoundPlan& count, size_t max
     }
     target.state.emplace(std::move(*part.counts));
     target.state->DropLookup();
+    part.counts_done = true;
   }
   part.counts.reset();
   return true;
