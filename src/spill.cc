@@ -97,7 +97,7 @@ SpillDirectory::SpillDirectory(const std::filesystem::path& path) {
 }
 SpillDirectory::~SpillDirectory() = default;
 
-SpillHandle SpillDirectory::Create(bool* full) const {
+SpillHandle SpillDirectory::Create(bool* full, bool*) const {
   static std::atomic<uint64_t> counter{};
   for (;;) {
     const auto name = path_ / (L"quixote-" + std::to_wstring(GetCurrentProcessId()) + L"-" +
@@ -158,7 +158,7 @@ SpillDirectory::SpillDirectory(const std::filesystem::path& path) : path_(path) 
 }
 SpillDirectory::~SpillDirectory() { close(fd_); }
 
-int SpillDirectory::Create(bool* full) const {
+int SpillDirectory::Create(bool* full, bool* crowded) const {
   static std::atomic<uint64_t> counter{};
   for (;;) {
     char name[96];
@@ -167,6 +167,7 @@ int SpillDirectory::Create(bool* full) const {
     int fd = openat(fd_, name, O_CREAT | O_EXCL | O_NOFOLLOW | O_RDWR | O_CLOEXEC, 0600);
     if (fd < 0) {
       if (errno == EEXIST || errno == EINTR) continue;
+      if (crowded && (errno == EMFILE || errno == ENFILE)) return *crowded = true, -1;
       if (full) *full = IsFull(errno);
       DirectoryError("create", path_);
     }
@@ -193,8 +194,7 @@ uint64_t MostOwnFiles() {
 }
 }  // namespace
 
-SharedSpillFile* SpillDirectory::SharedIfCrowded(int error) const {
-  if (error ? error != EMFILE && error != ENFILE : own_files.load(std::memory_order_relaxed) < MostOwnFiles()) return nullptr;
+SharedSpillFile* SpillDirectory::Shared() const {
   // A process that may not write long files would be killed for a write far behind the start of one.
   rlimit longest;
   if (::getrlimit(RLIMIT_FSIZE, &longest) != 0 || longest.rlim_cur != RLIM_INFINITY) return nullptr;
@@ -246,14 +246,14 @@ SpillFile::SpillFile(std::shared_ptr<MemoryLedger> ledger, bool* full) : ledger_
 #if defined(_WIN32)
   fd_ = directory.Create(full);
 #else
-  auto* shared = directory.SharedIfCrowded();
-  if (!shared) try {
-    fd_ = directory.Create(full);
-    own_files.fetch_add(1, std::memory_order_relaxed);
-    return;
-  } catch (const FileError& error) {
-    shared = directory.SharedIfCrowded(error.error().value());
-    if (!shared) throw;
+  auto* const shared = directory.Shared();
+  bool crowded = shared && own_files.load(std::memory_order_relaxed) >= MostOwnFiles();
+  if (!crowded) {
+    fd_ = directory.Create(full, shared ? &crowded : nullptr);
+    if (!crowded) {
+      own_files.fetch_add(1, std::memory_order_relaxed);
+      return;
+    }
   }
   regions_ = std::make_unique<SharedSpillFile::Regions>(*shared);
   fd_ = shared->fd();

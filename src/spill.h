@@ -67,11 +67,12 @@ class SpillDirectory {
   explicit SpillDirectory(const std::filesystem::path& path);
   ~SpillDirectory();
   SpillDirectory(const SpillDirectory&) = delete;
-  // Sets `full` if it fails because the disk or a quota is full.
-  SpillHandle Create(bool* full = nullptr) const;
+  // Sets `full` if it fails because the disk or a quota is full. If the process can open no more files, it only fails without `crowded`, and sets that
+  // otherwise.
+  SpillHandle Create(bool* full = nullptr, bool* crowded = nullptr) const;
 #if !defined(_WIN32)
-  // In place of Create(), if the process has too many files open. It can also be the other way to go on after Create() has failed with this error.
-  SharedSpillFile* SharedIfCrowded(int error = 0) const;
+  // The one for all who do not get a file of their own. Nothing if the process may not write such a long one.
+  SharedSpillFile* Shared() const;
 #endif
  private:
   std::filesystem::path path_;

@@ -44,7 +44,7 @@ struct Folder {
 };
 struct Disk {
   Disk() { ledger->spill = std::make_shared<SpillDirectory>(folder.path); }
-  const SharedSpillFile* shared() const { return ledger->spill->SharedIfCrowded(EMFILE); }
+  const SharedSpillFile* shared() const { return ledger->spill->Shared(); }
   uint64_t SharedBytes() const {
     struct stat stat;
     Need(::fstat(shared()->fd(), &stat) == 0, "no shared file");
