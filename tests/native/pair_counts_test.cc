@@ -79,13 +79,16 @@ constexpr std::array kAll{From::Table, From::Source, From::File};
 constexpr std::array kAll{From::Table, From::Source};
 #endif
 
-bool CountsPairs(const Table& result) {
-  return std::ranges::any_of(result.profile()->spans, [](const TraceSpan& span) { return span.name == "GroupBy.Pairs"; });
+bool Did(const Table& result, std::string_view step) {
+  return std::ranges::any_of(result.profile()->spans, [&](const TraceSpan& span) { return span.name == step; });
 }
+bool CountsPairs(const Table& result) { return Did(result, "GroupBy.Pairs"); }
+// The sets took the pairs and counted them, and did not give them back.
+bool CountsToTheEnd(const Table& result) { return Did(result, "GroupBy.CountPairs") && !Did(result, "GroupBy.ReturnPairs"); }
 
 // The same rows as with one thread, in some orders of the steps. Returns whether the query went this way each time if all contexts have the
 // same chance. If most wait for long, one can read all rows alone, and then nobody compares the keys with it.
-bool Compare(const std::string& sql, From from = From::Table, const Table& rows = Rows(), uint64_t seeds = 2) {
+bool Compare(const std::string& sql, From from = From::Table, const Table& rows = Rows(), uint64_t seeds = 2, bool (*way)(const Table&) = CountsPairs) {
   Session one(MakeTestRuntime({1, 1, uint64_t{1} << 30}), 512 << 20);
   Register(one, from, rows);
   const auto expected = Lines(one.Sql(sql).Collect());
@@ -101,7 +104,7 @@ bool Compare(const std::string& sql, From from = From::Table, const Table& rows 
     const auto result = query.Finish();
     order->RunAll();
     if (Lines(result) != expected) throw std::runtime_error("other rows, seed " + std::to_string(seed) + ": " + sql);
-    here += seed % 2 == 0 && CountsPairs(result);
+    here += seed % 2 == 0 && way(result);
   }
   return here == (seeds + 1) / 2;
 }
@@ -126,14 +129,14 @@ void EveryKindOfKeyAndValue() {
   Compare("SELECT text, count(DISTINCT v_large) AS n, count(DISTINCT v_small) AS m FROM rows GROUP BY text");
 }
 
-// The first rows have few keys. Later there are more: one new key in each batch, some hundred at once, or so many that all contexts add to
-// the same counts, and that they go out in several batches.
+// The first rows have few keys. Later there are more: one new key in each batch, some hundred at once, or 30,000. Those are so many that all
+// contexts add to the same counts, and that they go out in several batches, but not so many that the pairs go back.
 void ManyKeysAfterAll() {
   const Small small;
   Session maker(MakeTestRuntime({2, 1, uint64_t{1} << 30}), 512 << 20);
-  for (const std::string later : {"CASE WHEN r % 300 = 11 THEN r // 300 ELSE r % 5 END", "r % 700", "r % 50000"}) {
+  for (const std::string later : {"CASE WHEN r % 300 = 11 THEN r // 300 ELSE r % 5 END", "r % 700", "r % 30000"}) {
     const auto rows = InBatchesOf(kBatchRows, maker.Sql("SELECT 'key ' || CASE WHEN r < 6000 THEN r % 7 ELSE " + later + " END AS text, r * 7919 % 20011 AS v FROM (SELECT range AS r FROM range(56000)) AS q").Collect());
-    CHECK(Compare("SELECT text, count(DISTINCT v) AS n FROM rows GROUP BY text", From::Table, rows));
+    CHECK(Compare("SELECT text, count(DISTINCT v) AS n FROM rows GROUP BY text", From::Table, rows, 2, CountsToTheEnd));
   }
 }
 
@@ -219,7 +222,6 @@ void TheSetsGiveTheirPairsBack() {
   const Small small;
   const auto& rows = FewAndThenMany();
   size_t went_back = 0, runs = 0;
-  const auto returned = [](const Table& result) { return std::ranges::any_of(result.profile()->spans, [](const TraceSpan& span) { return span.name == "GroupBy.ReturnPairs"; }); };
   for (const std::string sql : {"SELECT text, count(DISTINCT v) AS n FROM rows GROUP BY text", "SELECT text, flag, count(DISTINCT v) AS n FROM rows GROUP BY text, flag",
                                 "SELECT text, count(*) AS n FROM (SELECT DISTINCT text, v FROM rows) AS q GROUP BY text", "SELECT text, count(DISTINCT v) AS n FROM rows GROUP BY text ORDER BY n DESC, text LIMIT 9"})
     for (const size_t partitions_from : {size_t{0}, size_t{2'000}}) {
@@ -238,13 +240,46 @@ void TheSetsGiveTheirPairsBack() {
         const auto result = query.Finish();
         order->RunAll();
         if (Lines(result) != expected) throw std::runtime_error("other rows, seed " + std::to_string(seed) + ", partitions from " + std::to_string(partitions_from) + ": " + sql);
-        went_back += returned(result);
+        went_back += Did(result, "GroupBy.ReturnPairs");
         ++runs;
         CHECK(order->RunForASlowCaller(session, session.Sql(sql), 512 << 20) == expected.size());
       }
     }
   PartitionedGroupingActivationGroups() = 0;
   CHECK(2 * went_back > runs);
+}
+
+// The pairs that come back have to meet the same ones of later rows in the groups, whatever keys and values are made of. Else they count twice.
+void EveryKindComesBack() {
+  const Small small;
+  Session maker(MakeTestRuntime({2, 1, uint64_t{1} << 30}), 512 << 20);
+  const auto rows = InBatchesOf(kBatchRows, maker.Sql(
+      "SELECT (k - 20000) * 1000000007 AS number, (k - 20000)::INTEGER AS small, DATE '1970-01-01' + (k - 20000)::INTEGER AS day, CASE WHEN k % 9 = 0 THEN -0.0::DOUBLE ELSE k / 8.0 END AS point, 'key ' || k AS text, (k * 100000000000003)::DECIMAL(30, 2) AS wide, r % 3 = 0 AS flag, "
+      "CASE WHEN x % 13 > 0 THEN (x - 9000) * 1000000007 END AS v_large, CASE WHEN x % 13 > 0 THEN (x - 9000)::INTEGER END AS v_small, DATE '1970-01-01' + (x - 9000)::INTEGER AS v_day, TIMESTAMP '1970-01-01' + INTERVAL 1 SECOND * (x - 9000) AS v_time, "
+      "CASE x % 9 WHEN 0 THEN 'NaN'::DOUBLE WHEN 1 THEN -0.0::DOUBLE WHEN 2 THEN 0.0::DOUBLE ELSE x / 8.0 END AS v_point, (x / 100.0)::DECIMAL(12, 2) AS v_decimal "
+      "FROM (SELECT range AS r, CASE WHEN range < 6000 OR range % 5 = 0 THEN range % 7 ELSE range % 40009 END AS k, range * 7919 % 20011 AS x FROM range(110000)) AS q").Collect());
+  Session one(MakeTestRuntime({1, 1, uint64_t{1} << 30}), 512 << 20);
+  one.RegisterTable("rows", rows);
+  size_t went_back = 0, runs = 0;
+  const auto check = [&](const std::string& keys, const std::string& x, uint64_t seed) {
+    const auto sql = "SELECT " + keys + ", count(*) AS n FROM (SELECT DISTINCT " + keys + ", " + x + " FROM rows) AS q GROUP BY " + keys;
+    const auto [runtime, order] = ChosenOrder::Make({5, 1, uint64_t{1} << 30}, ChosenOrder::Calls::AreSteps);
+    order->Seed(seed);
+    Session session(runtime, 512 << 20);
+    session.RegisterTable("rows", rows);
+    auto query = QueryAccess::StartCollect(session.Sql(sql), {.profile = true});
+    order->RunAll();
+    const auto result = query.Finish();
+    order->RunAll();
+    if (Lines(result) != Lines(one.Sql(sql).Collect())) throw std::runtime_error("other rows: " + sql);
+    went_back += Did(result, "GroupBy.ReturnPairs");
+    ++runs;
+  };
+  const std::vector<std::string> keys{"number", "small", "day", "point", "text", "wide", "small, day", "number, flag", "small, day, number", "text, small"};
+  const std::vector<std::string> values{"v_large", "v_small", "v_day", "v_time", "v_point", "v_decimal"};
+  for (size_t k = 0; k < keys.size(); ++k) check(keys[k], values[k % values.size()], k), check(keys[k], values[(k + 1) % values.size()], k);
+  for (const auto& x : values) check("number", x, 1);
+  if (2 * went_back <= runs) throw std::runtime_error(std::to_string(went_back) + " of " + std::to_string(runs) + " went back");
 }
 
 const std::vector<std::string> kQueries{"SELECT text, count(DISTINCT v_large) AS n FROM rows GROUP BY text", "SELECT long_text, flag, count(DISTINCT v_small) AS n FROM rows WHERE r % 7 > 0 GROUP BY long_text, flag ORDER BY n DESC LIMIT 5",
@@ -298,6 +333,32 @@ void OneAloneFindsItToo() {
       Session one(MakeTestRuntime({1, 1, uint64_t{1} << 30}), 512 << 20);
       one.RegisterTable("rows", rows);
       CHECK(Lines(result) == Lines(one.Sql("SELECT text, count(DISTINCT v) AS n FROM rows GROUP BY text").Collect()));
+    }
+  }
+}
+
+// The context that hands over the last pairs can stand still right after that, while the others count them and pass the counts on. Then there
+// is nothing left for it to do.
+void WhoHandsOverLastComesLate() {
+  const Small small;
+  Session one(MakeTestRuntime({1, 1, uint64_t{1} << 30}), 512 << 20);
+  one.RegisterTable("rows", Rows());
+  for (const std::string keys : {"text", "text, flag"}) {
+    const auto sql = "SELECT " + keys + ", count(DISTINCT v_large) AS n FROM rows GROUP BY " + keys;
+    const auto expected = Lines(one.Sql(sql).Collect());
+    for (uint64_t seed = 0; seed < 10; ++seed) {
+      const auto [runtime, order] = ChosenOrder::Make({5, 1, uint64_t{1} << 30}, ChosenOrder::Calls::AreSteps);
+      order->Seed(seed);
+      Session session(runtime, 512 << 20);
+      session.RegisterTable("rows", Rows());
+      size_t stood = 0, others = 0;
+      AfterLastPairs() = [&] { ++stood, others += order->RunOthers(); };
+      auto query = QueryAccess::StartCollect(session.Sql(sql), {.profile = true});
+      order->RunAll();
+      AfterLastPairs() = nullptr;
+      CHECK(Lines(query.Finish()) == expected);
+      order->RunAll();
+      CHECK(stood == 1 && others > 0);
     }
   }
 }
@@ -403,8 +464,10 @@ int main() try {
   RUN(WhenItIsUsed());
   RUN(KeysThatLieTogetherAreMany());
   RUN(TheSetsGiveTheirPairsBack());
+  RUN(EveryKindComesBack());
   RUN(AllJoinInOnceThereAreSets());
   RUN(OneAloneFindsItToo());
+  RUN(WhoHandsOverLastComesLate());
   RUN(NobodyIsForgotten());
   RUN(AnEndInTheMiddle());
   RUN(RealThreads());

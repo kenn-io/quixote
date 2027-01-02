@@ -458,6 +458,8 @@ class GroupState {
   // winners of disjoint partitions fit as separate groups.
   void ReserveReplay(uint64_t rows, uint64_t bytes);
   void MergePartials(const Batch&);
+  // The hash that the rows with these keys have in the lookup of this table. Of a text it is the number that the table has given it.
+  uint64_t HashKeys(std::span<const int64_t> keys, std::span<const uint8_t> valid) const;
   // Adds one operand's reductions of its distinct values, by group, to the
   // aggregates of their slots: the summary's groups from `begin` to `end`.
   void AddDistinct(const GroupDistinctSummary&, size_t begin = 0, size_t end = SIZE_MAX);

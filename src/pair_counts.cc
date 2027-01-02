@@ -25,6 +25,11 @@ BoundPlan ByKeys(const BoundPlan& pairs, const BoundPlan& count, bool counts) {
 }
 }  // namespace
 
+std::function<void()>& AfterLastPairs() {
+  static std::function<void()> hook;
+  return hook;
+}
+
 bool PairCounts::Takes(const BoundPlan& pairs, const BoundPlan& count) {
   if (pairs.keys.size() != count.keys.size() + 1 || !pairs.values.empty()) return false;
   const auto& type = pairs.keys.back()->type;
@@ -206,9 +211,7 @@ std::optional<bool> PairCounts::Return(GroupContext& to, const BoundPlan& pairs)
     std::ranges::copy(table.Valid(id), valid.begin());
     pair[keys_] = x.value_or(0);
     valid[keys_] = x.has_value();
-    uint64_t hash = 0;
-    for (size_t k = 0; k <= keys_; ++k) hash = HashGroupKey(hash, pair[k], valid[k]);
-    groups.FindOrInsert(pair, valid, hash);
+    groups.FindOrInsert(pair, valid, groups.HashKeys(pair, valid));
   };
   parts_.EachRowOf(part, [&](const DistinctParts::Rows& rows) {
     for (size_t r = 0; r < rows.count; ++r) add(static_cast<size_t>(rows.words[2 * r]), rows.words[2 * r + 1]);
@@ -233,6 +236,7 @@ std::optional<bool> PairCounts::Flush(std::span<GroupContext> groups) {
   }
   if (end_ > kOwnCounts) std::pmr::vector<std::atomic<int64_t>>(end_, resource_).swap(shared_);
   flushed_.store(true, std::memory_order_release);
+  if (const auto& hook = AfterLastPairs()) hook();
   return true;
 }
 

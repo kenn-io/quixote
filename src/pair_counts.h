@@ -4,6 +4,7 @@
 #include <atomic>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <memory>
 #include <memory_resource>
 #include <mutex>
@@ -15,6 +16,9 @@
 #include "grouping.h"
 
 namespace quixote::detail {
+// For tests: called by the context that hands over the last pairs, before it does anything else.
+std::function<void()>& AfterLastPairs();
+
 // Counts the different x for each key of a count(DISTINCT x), if there are few keys and x is a number. Else that takes two steps: the
 // first one groups by the keys and x, which writes the keys down for every pair. Here each key gets a number, whatever it is made of,
 // and the pairs of that and x go to the sets of DistinctParts.
@@ -71,7 +75,6 @@ class PairCounts {
   std::optional<bool> Flush(std::span<GroupContext> groups);
   std::optional<bool> Count(size_t context, size_t max_rows);
   bool Flushed() const { return flushed_.load(std::memory_order_acquire); }
-  bool Counted() const { return counted_.load(std::memory_order_acquire) == parts_.partitions(); }
   // After all of that: groups for all keys with their counts, in one context or in several.
   void Finish(std::pmr::vector<GroupContext>& to);
 
