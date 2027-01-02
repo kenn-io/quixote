@@ -406,6 +406,16 @@ void SortsThatWriteToDisk(size_t threads, bool heaps) {
   std::filesystem::remove_all(directory, ignored);
 }
 
+// A heap of best rows lets go of the batches with the texts that the scan has written out. Of these rows, the texts take about 20 MB.
+void BestRowsLeaveTheirBatches() {
+  const Coded coded({.rows = 50000, .batches = 1, .words = 50, .longest = 400, .nulls = false, .entry_nulls = false, .empty = 9}, 81);
+  for (const size_t threads : {1, 4}) {
+    const Both both(coded, MakeTestRuntime({threads, 1, uint64_t{1} << 30}), uint64_t{6} << 20);
+    for (const std::string sql : {"SELECT d, e, i, v FROM t ORDER BY octet_length(d), i LIMIT 1000", "SELECT i, upper(e) AS x FROM t ORDER BY d || e DESC, i LIMIT 1000"})
+      both.Check(sql, true);
+  }
+}
+
 void JoinsThatWriteToDisk() {
   const auto directory = MakeTestDirectory("dictionary-rows");
   auto runtime = MakeTestRuntime({4, 1, uint64_t{1} << 30, directory});
@@ -506,6 +516,7 @@ int main() {
     RUN(SortsThatWriteToDisk(1, false));
     RUN(SortsThatWriteToDisk(4, false));
     RUN(SortsThatWriteToDisk(4, true));
+    RUN(BestRowsLeaveTheirBatches());
     RUN(JoinsThatWriteToDisk());
     RUN(JoinsHandOnTheOtherColumns());
     RUN(SortsTakeNumbersFromJoins());

@@ -8,6 +8,7 @@
 #include <optional>
 #include <mutex>
 #include <span>
+#include <string>
 #include <utility>
 #include <unordered_map>
 #include <vector>
@@ -111,6 +112,9 @@ struct MemoryLedger {
   uint64_t memory_limit = 0;
   // Queries that wait until there is memory for them.
   std::atomic<uint32_t> waiting{0};
+  // Open results that nobody reads and that have given back what they did not use: how many, and what they still have. See
+  // QueryBudget::GiveBack. Changes under the mutex.
+  uint64_t idle_results = 0, idle_bytes = 0;
 
  private:
   mutable std::mutex budgets_mutex_;
@@ -147,6 +151,10 @@ constexpr uint64_t kMostSixteenths = 8;
 // How much spare memory this thread is reading, see BudgetState::AddSpare, if whoever takes that back has to wait for it. Until it
 // is zero again, the thread must not ask for memory, except with TryAllocate. It would wait for itself if nothing is left.
 inline thread_local constinit uint32_t spare_readings = 0;
+
+// For the errors about open results: "6.1 GiB", and "3 open results hold 6.1 GiB".
+std::string SizeText(uint64_t bytes);
+std::string OpenResults(uint64_t results, uint64_t bytes);
 
 class QueryProfiler;
 struct BudgetState {
@@ -214,6 +222,8 @@ struct BudgetState {
   std::atomic<bool> active{true};
   // What the query was granted. Changes under the ledger mutex and Exact, together with `remaining`.
   std::atomic<uint64_t> reservation;
+  // What it has given back of that and does not have again, see QueryBudget::GiveBack. Changes like the grant.
+  std::atomic<uint64_t> given_back{0};
   // Odd while a thread changes `announced` and the sum of the ledger, and higher after each change.
   std::atomic<uint32_t> announcements{0};
   // What the rows take that sorts have. See SortClaims.
@@ -247,6 +257,13 @@ struct BudgetState {
   static constexpr uint64_t kSpareSteps = 2;
   bool TakeStep(uint64_t seen) noexcept;
   virtual void Grew() noexcept {}  // For the profile. Under the mutex of the ledger.
+  // So much of what it has given back as the runtime has free. With the mutex of the ledger and Exact.
+  uint64_t TakeBackLocked(uint64_t most) noexcept;
+  void RaiseLocked(uint64_t bytes) noexcept;
+  void EndIdleLocked() noexcept;
+  // Whether it counts in MemoryLedger::idle_results, and with how many bytes. Under that mutex.
+  bool idle_ = false;
+  uint64_t idle_bytes_ = 0;
   std::atomic<uint32_t> refused_{0};  // How often AskForMore got nothing since the last look.
   bool WaitForOthers() const noexcept;
   bool AnnouncedFits() const noexcept;
@@ -280,6 +297,12 @@ class QueryBudget {
   QueryBudget& operator=(const QueryBudget&) = delete;
   void Close() noexcept;
   bool RestrictRemaining(uint64_t additional_bytes);
+  // For an open result that nobody reads: it keeps what it uses and `additional_bytes`, and others can have the rest. None of its
+  // contexts runs until TakeBack() returns true. That takes back the whole, or nothing if that is not free. With `what_is_there`,
+  // it takes what there is, and the query goes on with less than it was promised. A claim then takes more as soon as it is free, or
+  // fails with an error that names the open results.
+  void GiveBack(uint64_t additional_bytes) noexcept;
+  bool TakeBack(bool what_is_there) noexcept;
   const std::shared_ptr<BudgetState>& state() const noexcept { return state_; }
  private:
   std::shared_ptr<BudgetState> state_;
