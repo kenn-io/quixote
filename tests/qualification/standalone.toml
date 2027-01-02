@@ -210,6 +210,7 @@ safe_expression_test = ["safe_expression"]
 scalar_function_test = ["scalar_function"]
 host_cancel_test = ["host_cancel"]
 aggregate_function_test = ["aggregate_function"]
+function_signatures_test = ["function_signatures"]
 parallel_test = ["parallel"]
 scan_test = ["scan"]
 grouping_test = [

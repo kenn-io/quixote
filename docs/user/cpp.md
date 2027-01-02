@@ -886,3 +886,12 @@ The program prints `home: visits=12, users=4` and `shop: visits=2, users=1`.
   256 times before that.
 - **Names.** The rules are those of `RegisterFunction`. One name cannot stand for a scalar
   function and an aggregate.
+
+## Inspect available functions
+
+`Session::ListFunctions()` (experimental) returns the signatures of all built-in SQL
+functions and any host scalar, aggregate, or table functions registered on that session,
+one `FunctionInfo` per overload, without invoking host callbacks. Attach optional
+`FunctionMetadata` (`description` and `examples`) to `ScalarFunction`, `Aggregate<State>`,
+or `TableFunction` before registering it. SQL queries can inspect the same catalog through
+`SELECT * FROM quixote_functions()`.

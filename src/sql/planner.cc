@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "sql/rewrite.h"
 #include "sql/cardinality.h"
+#include "sql/functions_catalog.h"
 #include "sql/information_schema.h"
 #include "sql/interval.h"
 #include "sql/join_order.h"
@@ -2424,6 +2425,7 @@ void RefuseArgumentNames(PlannerState& st, const TableRefAst& ref) {
   if (ref.arg_names.empty()) return;
   const auto fn = detail::FoldAscii(ref.name);
   if (fn == "read_parquet") return (void)OptionsOf(ref);
+  if (fn == "quixote_functions") Fail(ref.arg_names.back().pos, "table function 'quixote_functions' takes no arguments");
   if (fn != "range" && fn != "generate_series" && fn != "unnest" && !(fn.starts_with("read_") && KnownFileFormat(fn.substr(5))))
     FailUnknownTableFunction(st, ref);
   Fail(ref.arg_names.back().pos, "table function '" + fn + "' takes its arguments by position only", ErrorCode::NotImplemented);
@@ -2467,6 +2469,14 @@ Relation PlanSingleTableRef(PlannerState& st, const TableRefAst& ref) {
       const auto fn = detail::FoldAscii(ref.name);
       if (const auto host = FindTableFunction(st, fn)) return CallTableFunction(st, host->name, host->function, ref);
       RefuseArgumentNames(st, ref);
+      if (fn == "quixote_functions") {
+        if (!ref.func_args.empty()) Fail(ref.pos, "table function 'quixote_functions' takes no arguments");
+        std::vector<ColumnRef> cols;
+        const auto* aliases = ref.column_aliases.empty() ? nullptr : &ref.column_aliases;
+        Query scan = detail::QueryAccess::Make(st.session, std::make_shared<detail::Input>(MakeFunctionsScan(st.catalog)));
+        Query q = RenameToFresh(st, std::move(scan), ref.alias.empty() ? fn : ref.alias, cols, aliases);
+        return {std::move(q), std::move(cols)};
+      }
       if (auto series = PlanSeries(st, ref)) return std::move(*series);
       if (IsUnnest(ref)) return PlanUnnest(st, ref, PlanFromClause(st, nullptr), false);
       const auto format = fn.starts_with("read_") ? fn.substr(5) : std::string();
@@ -6595,6 +6605,10 @@ void CollectUnboundTableConstraints(PlannerState& st, const TableRefAst& ref) {
         break;
       }
       RefuseArgumentNames(st, ref);
+      if (fn == "quixote_functions") {
+        if (!ref.func_args.empty()) Fail(ref.pos, "table function 'quixote_functions' takes no arguments");
+        break;
+      }
       if (fn.starts_with("read_") && KnownFileFormat(fn.substr(5))) {
         for (const auto& arg : PathArguments(ref)) RecordParquetParamExpr(st, arg);
       } else if (IsUnnest(ref)) {
