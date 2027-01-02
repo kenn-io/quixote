@@ -541,7 +541,7 @@ void ColumnReader::FinishPage(Page page) {
         dictionary_lengths_ = std::move(lengths).Freeze();
         return;
       }
-      shared_dictionary_.reset();
+      shared_dictionary_.reset(), text_of_row_.reset();
       string_dictionary_ = DecodeDenseStrings(budget_, entries, page.num_values, true);
       dictionary_string_width_ = dictionary_size_ && StringOffset(string_dictionary_, 0) == 0
           ? StringOffset(string_dictionary_, 1) : 0;
@@ -1594,7 +1594,7 @@ void ColumnReader::FilterDictionary(std::span<const uint8_t> entries) {
   dictionary_matches_ = std::move(bits).Freeze();
   entries_rejected_ = skip_rejected_ && dictionary_size_ && std::all_of(set, set + words, [](auto word) { return !word; });
   dictionary_lengths_ = std::move(lengths).Freeze();
-  shared_dictionary_.reset();
+  shared_dictionary_.reset(), text_of_row_.reset();
   if (ends) string_dictionary_ = CopyPlainStrings<int32_t>(
       budget_, input, std::move(offsets), dictionary_size_, bytes, false);
 }
@@ -1759,16 +1759,31 @@ Column ColumnReader::GatherStrings(const Column& column, std::span<const uint32_
   return {std::move(bytes).Freeze(), {}, 0, 0, std::move(ends_buffer).Freeze()};
 }
 
+std::atomic<uint64_t>& DictionariesThatStay() {
+  static std::atomic<uint64_t> dictionaries{0};
+  return dictionaries;
+}
+
 // To pass on a dictionary pays if about two of the rows that are read share an entry. How many of the part's rows
 // that will be follows from this batch.
-bool ColumnReader::PaysCoded(uint32_t count, size_t rows) const {
+bool ColumnReader::PaysCoded(uint32_t count, size_t rows) {
   constexpr uint64_t kRowsPerEntry = 2;
-  return coded_rows_ && dictionary_indices_ && kRowsPerEntry * dictionary_size_ * count <= uint64_t(coded_rows_) * rows;
+  if (!coded_rows_ || !dictionary_indices_ || kRowsPerEntry * dictionary_size_ * count > uint64_t(coded_rows_) * rows) return false;
+  if (!coded_stay_ || !count) return true;
+  // The first rows that use the dictionary say how long the texts are. A few long entries that hardly any row has are not in most samples.
+  if (!text_of_row_) {
+    const auto sample = std::min<uint32_t>(count, 1024);
+    text_of_row_ = static_cast<double>(NextTextBytes(sample)) / sample;
+  }
+  const auto all = static_cast<double>(coded_rows_) * static_cast<double>(rows) / count;
+  return static_cast<double>(string_dictionary_.values.size() + string_dictionary_.offsets.size()) + all * sizeof(uint32_t) <= all * (*text_of_row_ + type_.offset_width());
 }
 
 Column ColumnReader::Coded(MutableBuffer numbers, MutableBuffer validity) {
-  if (!shared_dictionary_)
+  if (!shared_dictionary_) {
     shared_dictionary_ = NestedColumns::MakeDictionary(budget_, type_, dictionary_size_, string_dictionary_);
+    if (coded_stay_) DictionariesThatStay().fetch_add(1, std::memory_order_relaxed);
+  }
   Column coded(std::move(numbers).Freeze(), std::move(validity).Freeze());
   coded.children = shared_dictionary_;
   return coded;

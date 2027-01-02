@@ -4455,7 +4455,7 @@ ScanResult State::ReadNext(QueryState& query, std::size_t index, uint64_t max_ro
   // dictionary takes no room, and neither does one of which only the length is read.
   auto rows_with_room = [&](auto columns, uint32_t count) {
     if (std::isinf(work.room)) return count;
-    const auto reads_text = [&](const ColumnCursor& c) {
+    const auto reads_text = [&](ColumnCursor& c) {
       const size_t slot = &c - context.columns.data();
       if (deferred && slot < eager_columns_ && !c.reader.CanFilterStrings()) return true;
       // The output has numbers. If a filter leaves too few rows for that, their texts usually take less than twice the
