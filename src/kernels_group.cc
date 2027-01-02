@@ -582,6 +582,101 @@ void MapGroups(KernelScratch& scratch, const BoundPlan& plan, std::span<const Co
 }  // namespace
 
 
+namespace {
+// The ranks of the entries of `column`, or null if `rows` more rows are not yet enough for that, if it would take much of the memory that is left, or if
+// an entry that no row has leads out of the texts.
+const EntryRanks* RanksOf(const KernelScratch& kernels, GroupScratch& scratch, size_t place, const Column& column, size_t rows) {
+  // So many rows for each entry. Then the sort takes less than these rows did. MIN and MAX both count them, for each compares its texts.
+  constexpr uint64_t kWorthIt = 4;
+  const auto entries = column.children->length;
+  if (!entries || entries >= EntryRanks::kNull) return nullptr;
+  auto& all = scratch.ranks;
+  auto at = std::ranges::find(all, place, &EntryRanks::place);
+  if (at == all.end()) {
+    if (!HasMemoryTo([&] { all.emplace_back(all.get_allocator().resource(), place); })) return nullptr;
+    at = all.end() - 1;
+  }
+  auto& known = *at;
+  if (known.dictionary.owner_before(column.children) || column.children.owner_before(known.dictionary)) {
+    known.dictionary = column.children;
+    known.rows = 0;
+    known.given_up = false;
+    known.of_entry.clear();
+  }
+  if (!known.of_entry.empty()) return &known;
+  known.rows += rows;
+  if (known.given_up || known.rows < kWorthIt * entries) return nullptr;
+  known.given_up = true;
+  if (!TakesLittle(kernels, 5 * entries) || !EntriesAreValid(*column.children)) return nullptr;
+  const auto& texts = *Dictionary(column);
+  known.given_up = !HasMemoryTo([&] {
+    struct Entry { uint64_t start; uint16_t number; };  // Most texts differ in the first eight bytes.
+    std::pmr::vector<Entry> order(all.get_allocator().resource());
+    order.reserve(entries);
+    known.entry_of.resize(entries);
+    std::pmr::vector<uint16_t> ranks(entries, EntryRanks::kNull, all.get_allocator().resource());
+    for (uint64_t i = 0; i < entries; ++i) {
+      const auto text = StringAt(texts, i);
+      if (!text) continue;
+      uint64_t start = 0;
+      for (size_t b = 0; b < 8; ++b) start = start << 8 | (b < text->size() ? static_cast<uint8_t>((*text)[b]) : 0);
+      order.push_back({start, static_cast<uint16_t>(i)});
+    }
+    std::ranges::sort(order, [&](const Entry& a, const Entry& b) {
+      return a.start != b.start ? a.start < b.start : *StringAt(texts, a.number) < *StringAt(texts, b.number);
+    });
+    for (size_t r = 0; r < order.size(); ++r) {
+      ranks[order[r].number] = static_cast<uint16_t>(r);
+      known.entry_of[r] = order[r].number;
+    }
+    known.of_entry = std::move(ranks);
+  });
+  return known.given_up ? nullptr : &known;
+}
+
+// MIN or MAX of a text column whose rows are numbers of dictionary entries. To read and compare the text of each row goes all over the dictionary.
+// Where many rows share the entries, it is faster to put these in order once and to compare their ranks. Then one text for each group is left.
+// False if that is not worth it here, also because there are too many groups for that.
+bool ExtremesByRank(const KernelScratch& kernels, const BoundExpr& expr, const Vector& v, size_t rows, Selection selection, Accumulator* state,
+                    size_t aggregates, GroupState& groups) {
+  if ((expr.op != Op::Min && expr.op != Op::Max) || expr.left->op != Op::Column || !v.string_column || v.strings) return false;
+  const auto& column = *v.string_column;
+  if (!Dictionary(column) || groups.size() > rows / 4) return false;
+  auto& scratch = groups.scratch;
+  const auto* known = RanksOf(kernels, scratch, expr.left->column, column, rows);
+  if (!known) return false;
+  auto& best = scratch.best_ranks;
+  const bool least = expr.op == Op::Min;
+  // What stays here until the end must not be missing for the groups.
+  if (best.capacity() < groups.size() && !TakesLittle(kernels, groups.size() * (sizeof(best.front()) / sizeof(uint32_t)))) return false;
+  if (!HasMemoryTo([&] { best.assign(groups.size(), {least ? UINT32_MAX : 0, 0}); })) return false;
+  const auto* numbers = column.values.data();
+  const auto* ranks = known->of_entry.data();
+  const auto visit = [&](auto better) {
+    for (size_t r = 0; r < rows; ++r) {
+      const uint64_t at = v.offset + (selection ? (*selection)[r] : r);
+      if (v.validity && !bits::GetBit(v.validity, at)) continue;
+      uint32_t entry;
+      std::memcpy(&entry, numbers + at * sizeof(entry), sizeof(entry));
+      const uint32_t rank = ranks[entry];
+      if (rank == EntryRanks::kNull) continue;
+      auto& group = best[scratch.ids[r]];
+      group.rank = better(group.rank, rank);
+      ++group.rows;
+    }
+  };
+  if (least) visit([](uint32_t a, uint32_t b) { return std::min(a, b); });
+  else visit([](uint32_t a, uint32_t b) { return std::max(a, b); });
+  for (size_t id = 0; id < best.size(); ++id) {
+    if (!best[id].rows) continue;
+    auto& target = state[id * aggregates];
+    AccumulateExtended(expr, Vector{.string_literal = *StringAt(*Dictionary(column), known->entry_of[best[id].rank])}, 0, target, nullptr, groups.aggregate_storage);
+    target.count += best[id].rows - 1;
+  }
+  return true;
+}
+}  // namespace
+
 // Not inlined: what stands around so small a loop must not decide how it is compiled.
 [[gnu::noinline]] static void CountEachRow(std::span<const uint32_t> ids, Accumulator* states, size_t stride) {
   if (stride == 1) for (const auto id : ids) ++states[id].count;
@@ -639,6 +734,7 @@ void AccumulateGroups(KernelScratch& scratch, const BoundPlan& plan, std::span<c
       const bool wide = WideAggregate(expr);
       const auto [slots, width] = wide ? groups.DecimalSlots(c) : std::pair<DecimalSum*, size_t>{};
       if (AccumulateLanes(expr, v, rows, selection, {ids, state + c, aggregates, slots, width, groups.aggregate_storage})) continue;
+      if (ExtremesByRank(scratch, expr, v, rows, selection, state + c, aggregates, groups)) continue;
       const bool prefetch = StoresBytes(expr.op) && groups.size() >= kLargeGrouping;
       for (size_t r = 0; r < rows; ++r) {
         if (prefetch) PrefetchStored(state + c, aggregates, groups.aggregate_storage, {ids, rows}, r);
