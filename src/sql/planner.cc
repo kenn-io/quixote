@@ -6720,7 +6720,10 @@ static SqlExecutionResult ExecuteAs(const detail::ActiveStatement& active, Sessi
       detail::ThrowCancelled();
     }
     Table table = running.Finish();
-    if (stored) SettleEntries(table);
+    if (stored) {
+      SettleEntries(table);
+      table = detail::WithoutIdleBits(detail::RuntimeAccess::Ledger(detail::RuntimeAccess::Bind(session)), table);
+    }
     error_stands = false;
     run.held += running.HandedOver();
     return table;
