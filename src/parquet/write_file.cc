@@ -210,8 +210,6 @@ class LocalWriteFile final : public WriteFile {
     if (fd_ >= 0) return;
     // Only its owner could read a file of mkstemp(). A new file gets the usual permissions of the user, and one that replaces
     // another keeps those of the old one.
-    // Only its owner could read a file of mkstemp(). A new file gets the usual permissions of the user, and one that replaces
-    // another keeps those of the old one.
     const auto old = overwrite_ ? FileToReplace(path_) : std::nullopt;
     static std::atomic<uint64_t> counter{};
     int error = 0;

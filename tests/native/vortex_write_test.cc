@@ -37,8 +37,9 @@
 
 // Stands in for the one of the system, as if there were no hard links.
 static bool no_hard_links = false;
+static std::atomic<int> refused_links{0};
 extern "C" int linkat(int a, const char* from, int b, const char* to, int flags) {
-  if (no_hard_links) return errno = EPERM, -1;
+  if (no_hard_links) return ++refused_links, errno = EPERM, -1;
 #if defined(__APPLE__)
   return reinterpret_cast<decltype(&linkat)>(dlsym(RTLD_NEXT, "linkat"))(a, from, b, to, flags);
 #else
@@ -494,8 +495,9 @@ void WithoutHardLinks(const Session& session) {
   TempDir dir;
   const auto path = dir.File("new.vortex");
   no_hard_links = true;
+  refused_links = 0;
   WriteVortex(Ids(session, 16), path);
-  CHECK(no_hard_links && CountRows(ScanVortex(session, path)) == 16 && OnlyFile(dir, "new.vortex"));
+  CHECK(refused_links.exchange(0) == 1 && CountRows(ScanVortex(session, path)) == 16 && OnlyFile(dir, "new.vortex"));
   // Another writer was first. The check for an old file came before that.
   const auto target = dir.File("late.vortex");
   {
@@ -503,7 +505,7 @@ void WithoutHardLinks(const Session& session) {
     { std::ofstream out(target); out << "other"; }
     ExpectThrows([&] { staged.Publish(); }, ErrorCode::IO);
   }
-  CHECK(FileBytes(target) == "other");
+  CHECK(refused_links == 1 && FileBytes(target) == "other");
   no_hard_links = false;
 }
 
