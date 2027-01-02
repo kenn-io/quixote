@@ -19,11 +19,11 @@ class SharedDescriptor {
   SharedDescriptor(const SharedDescriptor&) = delete;
   SharedDescriptor& operator=(const SharedDescriptor&) = delete;
 
-  // Keeps the file open for a read.
+  // Keeps the file open for a read. Who may not wait for an open gets -1 if it is closed.
   class Use {
    public:
-    explicit Use(const SharedDescriptor& file) : file_(file), fd_(file.Begin()) {}
-    ~Use() { file_.word_.fetch_sub(1, std::memory_order_release); }
+    explicit Use(const SharedDescriptor& file, bool may_open = true) : file_(file), fd_(file.Begin(may_open)) {}
+    ~Use() { if (fd_ >= 0) file_.word_.fetch_sub(1, std::memory_order_release); }
     Use(const Use&) = delete;
     Use& operator=(const Use&) = delete;
     operator int() const { return fd_; }
@@ -43,7 +43,7 @@ class SharedDescriptor {
   static inline std::function<void()> before_taking;
 
  private:
-  int Begin() const;
+  int Begin(bool may_open) const;
   int OpenAgain() const;
   // Gives the descriptor to whoever closes it, or -1 if somebody uses it.
   int TakeIfIdle() const;
@@ -59,6 +59,7 @@ class SharedDescriptor {
   mutable std::atomic<uint64_t> word_;
   mutable std::atomic<bool> recent_{true};  // Used since MakeRoom() has last seen it.
   mutable std::mutex opening_;
+  const uint64_t epoch_;  // Of the process that has it in its list.
   size_t place_;  // Among all of them.
 };
 }  // namespace quixote::detail

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "open_files.h"
+#include "made_once.h"
 
 #if !defined(_WIN32)
 #include <algorithm>
@@ -18,11 +19,7 @@ struct AllFiles {
   size_t hand = 0;  // Where MakeRoom() goes on.
   std::atomic<size_t> open{0};
 };
-// It never goes, as a file can be closed while the process ends.
-AllFiles& All() {
-  static auto& all = *new AllFiles;
-  return all;
-}
+AllFiles& All() { return OfThisProcess<AllFiles>(); }
 
 // A quarter of what the process may open. The application has files too, and so have the queries that write to disk.
 size_t MostOpen() {
@@ -32,7 +29,7 @@ size_t MostOpen() {
 }
 }  // namespace
 
-SharedDescriptor::SharedDescriptor(int fd, std::function<int()> open) : open_(std::move(open)), word_(Word(fd, 0)) {
+SharedDescriptor::SharedDescriptor(int fd, std::function<int()> open) : open_(std::move(open)), word_(Word(fd, 0)), epoch_(CurrentForkEpoch()) {
   auto& all = All();
   {
     std::lock_guard lock(all.mutex);
@@ -43,17 +40,18 @@ SharedDescriptor::SharedDescriptor(int fd, std::function<int()> open) : open_(st
 }
 
 SharedDescriptor::~SharedDescriptor() {
-  auto& all = All();
-  {
+  const bool listed = epoch_ == CurrentForkEpoch();
+  if (listed) {
+    auto& all = All();
     std::lock_guard lock(all.mutex);
     all.files.back()->place_ = place_;
     all.files[place_] = all.files.back();
     all.files.pop_back();
   }
-  if (const int fd = Fd(word_.load(std::memory_order_acquire)); fd >= 0) {
-    ::close(fd);
-    all.open.fetch_sub(1, std::memory_order_relaxed);
-  }
+  const int fd = Fd(word_.load(std::memory_order_acquire));
+  if (fd < 0) return;
+  ::close(fd);  // A child has a copy of its own.
+  if (listed) All().open.fetch_sub(1, std::memory_order_relaxed);
 }
 
 void SharedDescriptor::MakeRoom() {
@@ -98,12 +96,14 @@ int SharedDescriptor::TakeIfIdle() const {
   return word_.compare_exchange_strong(word, Word(-1, 0), std::memory_order_acquire, std::memory_order_relaxed) ? fd : -1;
 }
 
-int SharedDescriptor::Begin() const {
+int SharedDescriptor::Begin(bool may_open) const {
   const auto before = word_.fetch_add(1, std::memory_order_acquire);
   if (!recent_.load(std::memory_order_relaxed)) recent_.store(true, std::memory_order_relaxed);
   if (const int fd = Fd(before); fd >= 0) return fd;
   try {
-    return OpenAgain();
+    if (may_open) return OpenAgain();
+    word_.fetch_sub(1, std::memory_order_release);
+    return -1;
   } catch (...) {
     word_.fetch_sub(1, std::memory_order_release);
     throw;

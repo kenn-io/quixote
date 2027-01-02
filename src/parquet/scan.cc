@@ -12,6 +12,7 @@
 #include "column.h"
 #include "common_columns.h"
 #include "compression.h"
+#include "made_once.h"
 #include "made_up_column.h"
 #include "kernels_output.h"
 #include "nested_reader.h"
@@ -210,9 +211,12 @@ class LocalFile final : public VectoredFile {
   }
   bool SameContent() const override {
     struct stat stat;
-    if (::fstat(Fd(*this), &stat) < 0) return false;
-    const auto current = Describe(stat);
-    return current.size == version_.size && current.written == version_.written;
+    // A compute thread asks this, which does not open a file.
+    const Fd fd(*this, false);
+    if ((fd >= 0 ? ::fstat(fd, &stat) : ::stat(path_.c_str(), &stat)) < 0) return false;
+    auto current = Describe(stat);
+    current.changed = version_.changed;
+    return current == version_;
   }
   ~LocalFile() override {
 #if defined(__APPLE__)
@@ -229,7 +233,8 @@ class LocalFile final : public VectoredFile {
     // One call on Linux reads no more than the read-ahead of the disk, which is often 128 KiB.
     constexpr int64_t step = 128 << 10;
     try {
-      const Fd fd(*this);
+      const Fd fd(*this, false);
+      if (fd < 0) return;
       for (int64_t size; bytes > 0; offset += size, bytes -= size) {
         size = std::min(step, bytes);
 #if defined(__APPLE__)
@@ -274,8 +279,10 @@ class LocalFile final : public VectoredFile {
   std::size_t ReadAvailable(int64_t offset, std::span<std::byte> bytes) const override {
 #if defined(__linux__)
     iovec range{bytes.data(), bytes.size()};
+    const Fd fd(*this, false);
+    if (fd < 0) return 0;  // An I/O thread opens it again.
     ProfileScope io(ProfileScope::Current(), "ParquetScan.IO", ProfilePhase::Read);
-    const auto got = ::preadv2(Fd(*this), &range, 1, offset, RWF_NOWAIT);
+    const auto got = ::preadv2(fd, &range, 1, offset, RWF_NOWAIT);
     if (got < 0) {
       if (errno == EAGAIN || errno == EINTR || errno == EOPNOTSUPP) return 0;
       IOError(path_);
@@ -289,10 +296,12 @@ class LocalFile final : public VectoredFile {
     // than to read it. All others are for the I/O threads, which copy while the rest decodes. With all reads here, a query with 4 threads
     // took up to a third longer, and with the first look at each column here, an I/O thread does not widen that to the whole column.
     if (bytes.size() > kSmallRead) return 0;
+    const Fd fd(*this, false);
+    if (fd < 0) return 0;  // An I/O thread opens it again.
     bytes = bytes.first(InMemory(offset, bytes.size()));
     if (bytes.empty()) return 0;
     ProfileScope io(ProfileScope::Current(), "ParquetScan.IO", ProfilePhase::Read);
-    const auto got = ::pread(Fd(*this), bytes.data(), bytes.size(), offset);
+    const auto got = ::pread(fd, bytes.data(), bytes.size(), offset);
     if (got < 0) {
       if (errno == EINTR) return 0;
       IOError(path_);
@@ -389,7 +398,7 @@ class LocalFile final : public VectoredFile {
   // The descriptor for one call.
   class Fd {
    public:
-    explicit Fd(const LocalFile& file) : fd_(file.fd_) { if (file.shared_) fd_ = use_.emplace(*file.shared_); }
+    explicit Fd(const LocalFile& file, bool may_open = true) : fd_(file.fd_) { if (file.shared_) fd_ = use_.emplace(*file.shared_, may_open); }
     operator int() const { return fd_; }
 
    private:
@@ -681,7 +690,7 @@ std::shared_ptr<LocalFile> OpenPart(const Partition& part) {
       return at != files.end() && at->second.version == version ? at->second.file.lock() : nullptr;
     }
   };
-  static auto& open = *new Files;  // It never goes, as a query can end while the process does.
+  auto& open = OfThisProcess<Files>();
   const auto now = LocalFile::VersionAt(part.path);
   {
     std::unique_lock lock(open.mutex);
@@ -691,8 +700,10 @@ std::shared_ptr<LocalFile> OpenPart(const Partition& part) {
     }
   }
   const auto same = [footer = part.layout.columns](const LocalFile& again, const LocalFile& before) { CheckFile(again, before.version(), *footer); };
-  const std::shared_ptr<LocalFile> mine(LocalFile::Shared(part.path, same).release(), [](LocalFile* file) {
+  const std::shared_ptr<LocalFile> mine(LocalFile::Shared(part.path, same).release(), [epoch = CurrentForkEpoch()](LocalFile* file) {
     const std::unique_ptr<LocalFile> closes_last(file);
+    if (epoch != CurrentForkEpoch()) return;
+    auto& open = OfThisProcess<Files>();
     std::lock_guard lock(open.mutex);
     const auto at = open.files.find(file->path());
     if (at != open.files.end() && at->second.file.expired()) open.files.erase(at);

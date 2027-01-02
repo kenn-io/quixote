@@ -3,6 +3,7 @@
 // the others need.
 #include <atomic>
 #include <cerrno>
+#include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <memory>
@@ -18,6 +19,7 @@
 #include <fcntl.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include "batch.h"
@@ -171,6 +173,50 @@ void AReaderComesWhileItsFileIsClosed(const std::filesystem::path& folder) {
   ::close(next);
 }
 
+// Who may not wait gets no file that is closed, and does not open it again.
+void SomeDoNotOpen(const std::filesystem::path& folder) {
+  const auto path = (folder / "closed").string();
+  std::ofstream(path) << "closed";
+  int opened = 0;
+  const detail::SharedDescriptor file(Open(path), [&] { return ++opened, Open(path); });
+  using Use = detail::SharedDescriptor::Use;
+  if (Use(file, false) < 0) throw std::runtime_error("an open file counts as closed");
+  CloseAll();
+  if (Use(file, false) >= 0 || opened) throw std::runtime_error("somebody who may not wait has opened a file");
+  if (const Use use(file); use < 0 || opened != 1 || Use(file, false) != use) throw std::runtime_error("the file is not open again");
+  CloseAll();
+  if (Use(file, false) >= 0) throw std::runtime_error("somebody still counts as a user");
+}
+
+// The process forks while a thread of it has the list of all files locked. That thread is not there in the child, which runs queries of its own and lets go
+// of what it has got from its parent.
+void AChildHasItsOwnFiles(Session& session, const std::filesystem::path& folder) {
+  const auto pattern = WriteFolder(session, folder / "fork", 5);
+  const auto path = (folder / "fork" / "0.parquet").string();
+  auto inherited = std::make_unique<detail::SharedDescriptor>(Open(path), [&] { return Open(path); });
+  pid_t child = -1;
+  detail::SharedDescriptor::before_taking = [&] {
+    if (child != -1) return;
+    child = ::fork();
+    if (child) return;
+    ::alarm(10);  // Only a child that waits for ever gets there.
+    int outcome = 1;
+    try {
+      inherited.reset();
+      Session own(Runtime::Make({1, 1, 1 << 30}), 4 << 20);
+      EnableParquetSql(own);
+      Reader(own.Sql("SELECT * FROM read_parquet('" + pattern + "')")).Finish(5);
+      outcome = 0;
+    } catch (const std::exception& error) { std::fprintf(stderr, "in the child: %s\n", error.what()); }
+    ::_exit(outcome);
+  };
+  CloseAll();
+  detail::SharedDescriptor::before_taking = nullptr;
+  int status = 1;
+  while (::waitpid(child, &status, 0) != child) {}
+  if (child < 0 || status) throw std::runtime_error("the child has not ended well: " + std::to_string(status));
+}
+
 // The process has no number left. Two threads want to open a file, and the first one is about to close those that nobody reads. There is enough for both.
 void TwoMakeRoomAtOnce(const std::filesystem::path& folder) {
   const auto path = (folder / "idle").string();
@@ -305,6 +351,8 @@ int main() {
   for (auto* each : {&session, &one_thread}) EnableParquetSql(*each);
   RUN(AReaderComesWhileItsFileIsClosed(folder));
   RUN(AReadFindsItsFile(folder));
+  RUN(SomeDoNotOpen(folder));
+  RUN(AChildHasItsOwnFiles(session, folder));
   RUN(TwoMakeRoomAtOnce(folder));
   RUN(QueriesShareTheirFiles(session, folder));
   // With a second thread a file can be opened for the first time at any moment, and that is another case.
