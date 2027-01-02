@@ -1166,6 +1166,8 @@ template <class Word>
 void SpreadValues(Word* values, size_t present, std::span<const int16_t> levels, std::byte* valid = nullptr) {
   using Part = std::conditional_t<sizeof(Word) == 1, uint8_t, std::conditional_t<sizeof(Word) == 2, uint16_t,
                std::conditional_t<sizeof(Word) == 4, uint32_t, uint64_t>>>;
+  // A NULL also reads the place behind the last value, which nobody has written yet.
+  if (present < levels.size()) values[present] = Word{};
   for (size_t end = levels.size(); end;) {
     const size_t begin = (end - 1) / 64 * 64, rows = end - begin;
     const auto bits = LevelBits(levels.data() + begin, rows);
@@ -1321,8 +1323,15 @@ Column ColumnReader::ReadSelectedTyped(uint32_t count, std::span<const uint32_t>
   // To read all rows and to leave some out takes less time than to look for the value of each row, unless most rows are left out. It
   // needs memory for all of them, which a query with little left can do without.
   const auto all_bytes = std::size_t(count) * sizeof(Word);
+  MutableBuffer all;
   if (has_nulls && !delta_active_ && selection.size() >= count / kReadAllRows && all_bytes <= budget_->state()->Room() / 8) {
-    auto all = MutableBuffer::Allocate(budget_, all_bytes);
+    try {
+      all = MutableBuffer::Allocate(budget_, all_bytes);
+    } catch (const EngineError& error) {
+      if (error.code() != ErrorCode::ResourceLimit) throw;  // Other queries can have what this one has left.
+    }
+  }
+  if (all.size()) {
     auto* const rows = reinterpret_cast<Word*>(all.data());
     ReadValues(rows, present);
     SpreadValues(rows, present, levels);
