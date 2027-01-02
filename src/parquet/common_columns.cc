@@ -12,6 +12,7 @@
 
 #include "batch.h"
 #include "sql/catalog.h"
+#include "sql/types.h"
 #include "temporal.h"
 
 namespace quixote::detail::parquet_scan {
@@ -72,21 +73,16 @@ std::vector<Column> MatchByName(std::span<const FileMetadata> files) {
 }
 
 bool IsNumber(const Type& type) { return type.integer_bits() || type.is_floating(); }
+bool IsDecimal(const Type& type) { return type.id() == TypeId::Decimal128; }
 
 // The type for the numbers and times of both, as UNION ALL has it. Nothing if a value could change on the way there, but for a
-// BIGINT in a DOUBLE and for a time in a finer unit. The reader checks each of those. Nothing either if the reader cannot do it.
+// BIGINT in a DOUBLE and for a time in a finer unit. The reader checks each of those. Few decimals are exactly a DOUBLE.
 std::optional<Type> CommonType(const Type& a, const Type& b) {
   if (auto type = TypeForBoth(a, b)) return type;
-  if (a.integer_bits() && b.integer_bits()) {
-    if (a.is_unsigned_integer() == b.is_unsigned_integer()) return a.integer_bits() > b.integer_bits() ? a : b;
-    const auto& with_sign = a.is_unsigned_integer() ? b : a;
-    const auto bits = (a.is_unsigned_integer() ? a : b).integer_bits();
-    for (const auto& type : {Type(Type::Int16), Type(Type::Int32), Type(Type::Int64)})
-      if (type.integer_bits() >= with_sign.integer_bits() && type.integer_bits() > bits) return type;
-    return {};
+  if ((IsNumber(a) || IsDecimal(a)) && (IsNumber(b) || IsDecimal(b))) {
+    if ((IsDecimal(a) && b.is_floating()) || (a.is_floating() && IsDecimal(b))) return {};
+    return sql::CommonNumberType(a, b);
   }
-  if (IsNumber(a) && IsNumber(b)) return Type::Float64;
-  if (a.id() == TypeId::Decimal128 && b.id() == TypeId::Decimal128 && a.scale() == b.scale()) return a.precision() > b.precision() ? a : b;
   if (a.id() == TypeId::Timestamp && b.id() == TypeId::Timestamp)
     return Type::Timestamp(FinerUnit(a.unit(), b.unit()), a.timezone().empty() ? b.timezone() : a.timezone());
   if (a.is_time() && b.is_time()) return Type::Time(FinerUnit(a.unit(), b.unit()));
@@ -111,9 +107,11 @@ std::optional<Type> CommonType(std::span<const Part> parts) {
   std::vector<Type> types;
   for (const auto& part : parts) if (!part.only_nulls) types.push_back(part.field->type);
   if (types.empty()) return parts.front().field->type;
-  // One DOUBLE makes all of them DOUBLE. Two integers alone can have no type.
+  // One DOUBLE makes all of them DOUBLE, and one DECIMAL all integers DECIMAL. Two integers alone can have a type that does not fit to it.
   if (std::ranges::all_of(types, IsNumber) && std::ranges::any_of(types, &Type::is_floating))
     for (auto& type : types) if (type.integer_bits()) type = Type::Float64;
+  if (std::ranges::any_of(types, IsDecimal))
+    for (auto& type : types) if (auto decimal = sql::IntegerAsDecimal(type)) type = *decimal;
   // Numbers that only some files note as lengths of time stay numbers, if those files agree about the unit. The same inside of others.
   const bool numbers = std::ranges::find(types, Type(Type::Int64)) != types.end();
   if (types.front().is_nested() || (numbers && std::ranges::any_of(types, &Type::is_duration))) return TypeOfAll(types);

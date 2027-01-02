@@ -8,6 +8,7 @@
 #include "group_probe.h"
 #include "string_ops_view.h"
 #include "kernels_visit.h"
+#include "simd_filter.h"
 #include "vendor/arrow/bit_util.h"
 #include "quixote/error.h"
 #include <algorithm>
@@ -1566,21 +1567,28 @@ void GroupState::AddDecimals(size_t aggregate, const Vector& v, std::span<const 
         ++counts[id];
       }
     };
-    auto visit = [&]<class T>() {
+    auto visit = [&]<class T, bool nullable>() {
       if constexpr (sizeof(T) <= 8) {
         // A block has at most 512 rows. Ten low bits hold its count,
         // leaving a signed 54-bit sum. Check the actual 64-bit inputs
         // before publishing anything; large values use the wide loop below.
-        if (!v.validity && ids.size() <= 512) {
+        if (ids.size() <= 512) {
           std::array<std::array<uint64_t, small_groups>, 4> partials{};
+          std::array<uint64_t, 512 / 64> valid;
+          if constexpr (nullable)
+            for (size_t i = 0; i < ids.size(); i += 64)
+              valid[i / 64] = ValidityMask(v.validity, v.offset + i, static_cast<unsigned>(std::min<size_t>(64, ids.size() - i)));
           const auto* data = v.values + v.offset * sizeof(T);
           uint64_t range = 0;
           auto add = [&](size_t i, size_t stripe) {
             T value;
             std::memcpy(&value, data + i * sizeof(T), sizeof(T));
             const auto bits = static_cast<uint64_t>(value);
-            if constexpr (sizeof(T) == 8) range |= bits + (uint64_t{1} << 44);
-            partials[stripe][ids[i]] += (bits << 10) | 1;
+            // All ones, or zero for a NULL, which adds nothing then. Any number can stand in its place.
+            uint64_t kept = UINT64_MAX;
+            if constexpr (nullable) kept = -(valid[i / 64] >> (i % 64) & 1);
+            if constexpr (sizeof(T) == 8) range |= (bits + (uint64_t{1} << 44)) & kept;
+            partials[stripe][ids[i]] += ((bits << 10) | 1) & kept;
           };
           size_t i = 0;
           for (; i + 4 <= ids.size(); i += 4) {
@@ -1602,12 +1610,15 @@ void GroupState::AddDecimals(size_t aggregate, const Vector& v, std::span<const 
           }
         }
       }
-      if (v.validity) accumulate.template operator()<T, true>();
-      else accumulate.template operator()<T, false>();
+      accumulate.template operator()<T, nullable>();
     };
-    if (v.kind == Vector::Decimal128) visit.template operator()<Int128>();
-    else if (v.kind == Vector::Decimal64) visit.template operator()<int64_t>();
-    else visit.template operator()<int32_t>();
+    auto visit_lanes = [&]<bool nullable>() {
+      if (v.kind == Vector::Decimal128) visit.template operator()<Int128, nullable>();
+      else if (v.kind == Vector::Decimal64) visit.template operator()<int64_t, nullable>();
+      else visit.template operator()<int32_t, nullable>();
+    };
+    if (v.validity) visit_lanes.template operator()<true>();
+    else visit_lanes.template operator()<false>();
     for (size_t id = 0; id < size(); ++id) {
       auto& count = accumulators_[id * aggregates + aggregate].count;
       if (counts[id] > UINT64_MAX - count) throw EngineError(ErrorCode::Invalid, "decimal sum row count overflow");
@@ -2520,7 +2531,7 @@ uint64_t GroupState::RadixKeyHash(size_t id, size_t first_keys) const {
   } else
   {
     key = Key(id);
-    valid = Valid(id);
+    if (!compact_sums_) valid = Valid(id);
   }
   uint64_t h = 0;
   for (size_t c = 0; c < std::min<size_t>(key_count_, first_keys); ++c) {

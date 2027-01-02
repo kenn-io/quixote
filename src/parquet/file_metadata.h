@@ -35,6 +35,10 @@ struct ValueEncoding {
   // whether they are days and those of the column ticks, and how often the unit of the column is a thousandth of theirs.
   bool integers : 1 = false, no_sign : 1 = false, days : 1 = false;
   uint8_t thousandths = 0;
+  // Whether the column is a DECIMAL and they are integers, or decimals with fewer digits behind the point: how many fewer, and whether
+  // their bytes begin with the highest one.
+  bool decimals : 1 = false, stored_big_endian : 1 = false;
+  uint8_t zeros = 0;
   // How many ticks of the column one of them is.
   int64_t factor() const {
     int64_t ticks = days ? 86400 : 1;
@@ -51,8 +55,8 @@ void WriteUuid(const std::byte* from, std::byte* to);
 // The width of an INT96, which only holds timestamps, of files from before there was a type for them.
 constexpr uint8_t kInt96Bytes = 12;
 // Turns the numbers of a file into those of a column of type `to_type`: integers into wider ones or DOUBLE, FLOAT into DOUBLE,
-// FLOAT16 into either of FLOAT and DOUBLE, INT96 into a timestamp, and days or ticks into those of a finer unit. False if a time does
-// not fit, or if a DOUBLE is not exactly the integer.
+// FLOAT16 into either of FLOAT and DOUBLE, INT96 into a timestamp, days or ticks into those of a finer unit, and integers or decimals
+// into decimals with more digits. False if a time or decimal does not fit, or if a DOUBLE is not exactly the integer.
 bool ConvertNumbers(Type to_type, const ValueEncoding&, std::span<const std::byte> from, std::byte* to);
 constexpr int32_t kLargestIndex = 16 << 20;  // Nobody reads a longer block.
 struct IndexBlock {
@@ -280,10 +284,12 @@ struct PageSelection {
 };
 bool ReadLocations(const File&, const ColumnRange&, const ColumnIndexes&, int64_t footer_start,
                    int64_t rows, std::pmr::vector<PageLocation>&);
-// `before_rest` runs if rows are left, before the pages of the columns behind the first `eager` ones are read.
+// `bounded` are the places in `columns` of those that the predicates, the filters and the hints ask about. `before_rest` runs if rows are
+// left, before the pages of the other columns are read.
 void SelectPages(const File&, const FileLayout&, const RowGroup&, std::span<const size_t> columns,
-                 size_t eager, std::span<const std::shared_ptr<const BoundExpr>> predicates,
-                 std::span<const ScanKeyFilter>, PageSelection&, int64_t begin, int64_t end,
+                 std::span<const size_t> bounded, std::span<const std::shared_ptr<const BoundExpr>> predicates,
+                 std::span<const ScanKeyFilter>, std::span<const std::shared_ptr<const BoundExpr>> hints, PageSelection&,
+                 int64_t begin, int64_t end,
                  const HiddenRows* hidden = nullptr,
                  const std::function<void()>& before_rest = {});
 bool ContradictoryRanges(const ScanProjection&);

@@ -36,6 +36,11 @@
 #include <utility>
 
 namespace quixote::detail {
+KeyTrialLimits& KeyTrials() {
+  static KeyTrialLimits limits;
+  return limits;
+}
+
 namespace {
 bool LeftOnly(JoinType type) {
   return type == JoinType::LeftSemi || type == JoinType::LeftAnti;
@@ -550,18 +555,47 @@ struct KeyRange {
   void Include(int64_t value) { low = std::min(low, value); high = std::max(high, value); }
 };
 
-bool IntegerKey(Type type) {
-  return type == Type::Int32 || type == Type::Date32 || type == Type::Int64;
+// Whether 64 bits hold each value of the type, so that two keys are equal if these are. Both sides of a join have the same
+// type. A UBIGINT from 2^63 on is a negative number then, on both sides.
+bool IntegerKey(const Type& type) {
+  return KeyLanes::Of(type) || type == Type::UInt64 || (type.id() == TypeId::Decimal128 && type.precision() <= 18);
 }
 
-void LoadKey(const Column& col, Type type, uint32_t start, uint32_t n, int64_t* dest) {
-  const auto offset = col.offset + start;
-  if (type == Type::Int64) {
-    std::memcpy(dest, col.values.data() + offset * 8, n * 8);
-  } else {
-    const auto* values = col.values.data() + offset * 4;
-    for (uint32_t i = 0; i < n; ++i) dest[i] = swiss_util::SafeLoadAs<int32_t>(values + 4 * i);
+// The bytes of each key, 4 or 8, if the column has them as signed numbers of that size. Otherwise zero.
+unsigned SignedLanes(const Column& col, const Type& type) {
+  if (type.id() == TypeId::Decimal128) return col.value_width;
+  if (type == Type::UInt64) return 8;
+  const auto lanes = *KeyLanes::Of(type);
+  return lanes.has_sign && lanes.width >= 4 ? lanes.width : 0;
+}
+
+void LoadKey(const Column& col, const Type& type, uint32_t start, uint32_t n, int64_t* dest) {
+  const auto load = [&]<class T>(T, size_t stride) {
+    const auto* values = col.values.data() + (col.offset + start) * stride;
+    for (uint32_t i = 0; i < n; ++i) dest[i] = swiss_util::SafeLoadAs<T>(values + i * stride);
+  };
+  switch (SignedLanes(col, type)) {
+    case 8: std::memcpy(dest, col.values.data() + (col.offset + start) * 8, n * 8); return;
+    case 4: return load(int32_t{}, 4);
+    default: break;
   }
+  if (type.id() == TypeId::Decimal128) {
+    // The lower half is the whole number, unless one from Arrow has more digits than its type. What is below a NULL does not count.
+    const auto* values = col.values.data() + (col.offset + start) * sizeof(Int128);
+    int64_t beyond = 0;
+    for (uint32_t i = 0; i < n; ++i) {
+      dest[i] = swiss_util::SafeLoadAs<int64_t>(values + i * sizeof(Int128));
+      beyond |= swiss_util::SafeLoadAs<int64_t>(values + i * sizeof(Int128) + sizeof(int64_t)) ^ (dest[i] >> 63);
+    }
+    if (beyond) [[unlikely]]
+      for (uint32_t i = 0; i < n; ++i)
+        if (Valid(col, start + i)) Lane64(swiss_util::SafeLoadAs<Int128>(values + i * sizeof(Int128)), type);
+    return;
+  }
+  const auto lanes = *KeyLanes::Of(type);
+  if (lanes.width == 4) return load(uint32_t{}, 4);
+  if (lanes.width == 2) return lanes.has_sign ? load(int16_t{}, 2) : load(uint16_t{}, 2);
+  return lanes.has_sign ? load(int8_t{}, 1) : load(uint8_t{}, 1);
 }
 
 // Validate the interior as well as the endpoints. The immutable batch can
@@ -1342,15 +1376,24 @@ class IntegerIndex {
   // that goes for the first one.
   bool ProbeSequence(const Batch& batch, const std::vector<std::size_t>& columns, uint32_t start, uint32_t count, Lookup& s) const {
     const auto& col = Columns(batch)[columns.front()];
-    const bool wide = batch.schema().fields[columns.front()].type == Type::Int64;
+    const auto& type = batch.schema().fields[columns.front()].type;
+    auto width = SignedLanes(col, type);
+    const auto* values = col.values.data() + (col.offset + start) * width;
+    std::optional<swiss_util::TempVectorHolder<IntegerLanes>> loaded;
+    if (!width) {
+      auto* const keys = loaded.emplace(&s.workspace, 1).mutable_data()->first.data();
+      LoadKey(col, type, start, count, keys);
+      values = reinterpret_cast<const std::byte*>(keys);
+      width = 8;
+    }
+    const bool wide = width == 8;
     const auto low = wide ? range_.low : std::max<int64_t>(range_.low, INT32_MIN);
     const auto high = wide ? range_.high : std::min<int64_t>(range_.high, INT32_MAX);
     if (low > high) return false;
-    const unsigned width = wide ? 8 : 4;
-    const RangeColumn keys{col.values.data() + col.offset * width,
-                           col.validity.size() ? reinterpret_cast<const uint8_t*>(col.validity.data()) : nullptr, col.offset, width, low, high};
+    const RangeColumn keys{values, col.validity.size() ? reinterpret_cast<const uint8_t*>(col.validity.data()) : nullptr,
+                           col.offset + start, width, low, high};
     uint64_t any = 0;
-    for (uint32_t i = 0; i < count; i += 64) any |= s.partners[i / 64] = RangeMask(keys, start + i, std::min(64u, count - i));
+    for (uint32_t i = 0; i < count; i += 64) any |= s.partners[i / 64] = RangeMask(keys, i, std::min(64u, count - i));
     if (!any) return false;
     const auto fill = [&]<class T>() {
       for (uint32_t i = 0; i < count; i += 64) {
@@ -1361,15 +1404,15 @@ class IntegerIndex {
           std::fill_n(groups, n, missing);
           continue;
         }
-        const auto* const values = keys.data + size_t(start + i) * sizeof(T);
         for (uint32_t j = 0; j < n; ++j) {
-          const auto place = uint64_t(int64_t(swiss_util::SafeLoadAs<T>(values + j * sizeof(T)))) - uint64_t(range_.low);
+          const auto place = uint64_t(int64_t(swiss_util::SafeLoadAs<T>(values + (i + j) * sizeof(T)))) - uint64_t(range_.low);
           groups[j] = mask >> j & 1 ? static_cast<uint32_t>(place) : missing;
         }
       }
     };
     if (wide) fill.template operator()<int64_t>();
     else fill.template operator()<int32_t>();
+    loaded.reset();
     if (paired_) {
       swiss_util::TempVectorHolder<IntegerLanes> storage(&s.workspace, 1);
       auto& lanes = *storage.mutable_data();
@@ -1384,12 +1427,13 @@ class IntegerIndex {
 
   bool ProbeSlots(const Batch& batch, std::size_t column, uint32_t start, uint32_t count, Lookup& s) const {
     const auto& col = Columns(batch)[column];
-    const auto type = batch.schema().fields[column].type;
+    const auto& type = batch.schema().fields[column].type;
     const auto find = [&](const int64_t* keys) { return LookupJoinSlots(slots_, range_.low, std::span(keys, count), s.groups.data()); };
     // Most columns can be read where they are.
-    const auto* values = col.values.data() + (col.offset + start) * 8;
+    const auto width = SignedLanes(col, type);
+    const auto* values = col.values.data() + (col.offset + start) * width;
     bool any;
-    if (type == Type::Int64 && reinterpret_cast<uintptr_t>(values) % alignof(int64_t) == 0) {
+    if (width == 8 && reinterpret_cast<uintptr_t>(values) % alignof(int64_t) == 0) {
       any = find(reinterpret_cast<const int64_t*>(values));
     } else {
       swiss_util::TempVectorHolder<IntegerLanes> storage(&s.workspace, 1);
@@ -1806,6 +1850,7 @@ class BuildStore {
     bitmap->SetPruningKeys(values);
     if (!filters.scan->NeedsRuntimeFilter(binding.source_column, *bitmap)) return false;
     binding.filter = std::move(bitmap);
+    filters.trial_rows.reset();
     return true;
   }
 
@@ -1933,6 +1978,62 @@ class BuildStore {
       bounds.source->keys[entry].high = range.high;
     }
     return true;
+  }
+
+  // A few texts are a list, and of more only the least and the greatest count. Nothing for a large table, where it takes longer and seldom
+  // excludes anything, or for long texts, which nobody accounts for here. Reads each of them, so not under a lock.
+  void TellTexts(JoinTextKeys& to) const {
+    constexpr size_t kMostRows = 32768, kMostTexts = 64, kLongest = 256;
+    // Whoever reads this drops all rows with other texts. So it has to know every one of them, also if the store has only the keys.
+    const auto stored = key_columns_.empty() ? batches_.size() : key_columns_.size() / plan_.right_keys.size();
+    if (rows_.size() > kMostRows || stored != rows_.batches()) return;
+    for (auto& key : to.keys) {
+      std::vector<std::string_view> texts;  // In their order, as long as there are few.
+      std::string_view least, greatest;
+      bool any = false, few = true, fits = true;
+      for (size_t batch = 0; batch < stored; ++batch) {
+        const auto& col = BuildKey(batch, key.key);
+        for (uint64_t row = 0; row < rows_.count(batch); ++row) {
+          if (!Valid(col, row)) continue;
+          const auto text = KeyText(col, row);
+          if (!std::exchange(any, true)) least = greatest = text;
+          else if (text < least) least = text;
+          else if (text > greatest) greatest = text;
+          fits &= text.size() <= kLongest;
+          if (!few) continue;
+          const auto at = std::ranges::lower_bound(texts, text);
+          if (at != texts.end() && *at == text) continue;
+          few = texts.size() < kMostTexts;
+          if (few) texts.insert(at, text);
+        }
+      }
+      if (!fits) continue;
+      auto column = std::make_shared<BoundExpr>();
+      column->op = Op::Column;
+      column->type = key.type;
+      column->column = key.source_column;
+      auto condition = std::make_shared<BoundExpr>();
+      condition->type = Type::Boolean;
+      condition->left = std::move(column);
+      if (few) {  // Or none: then no row has a partner.
+        auto list = std::make_shared<InList>();
+        list->strings.assign(texts.begin(), texts.end());
+        condition->op = Op::IsIn;
+        condition->membership = std::move(list);
+      } else {
+        const auto literal = [&](std::string_view text) {
+          auto value = std::make_shared<BoundExpr>();
+          value->op = Op::Literal;
+          value->type = key.type;
+          value->text = text;
+          return value;
+        };
+        condition->op = Op::Between;
+        condition->right = literal(least);
+        condition->otherwise = literal(greatest);
+      }
+      key.condition = std::move(condition);
+    }
   }
 
   void MakeFilters(JoinFilters& filters, const std::shared_ptr<BudgetResource>& resource,
@@ -5099,7 +5200,7 @@ class GraceJoin {
       const auto key_type = schema.fields[filter_key_].type;
       const auto key = [&](uint32_t i) -> int64_t {
         if (key_type == Type::Int64) return Read<int64_t>(col, i);
-        return IntegerKey(key_type) ? Read<int32_t>(col, i) : static_cast<int64_t>(KeyValue(key_type, col, i));
+        return static_cast<int64_t>(KeyValue(key_type, col, i));
       };
       std::array<int64_t, 256> values;
       size_t count = 0;
@@ -5828,8 +5929,11 @@ class JoinState {
           output.Hold(resource_, store_->OwnedBytes(*budget_));
           PrepareToTake(output);
           if (only_row_ && store_->row_count() == 1) only_row_->Set(plan_.right.plan->schema, store_->FirstRow());
-          // This reads each row, and the caller may have the lock. So it is a phase of its own, and the left side waits for that.
-          if (build_range_ && build_range_->Wants(store_->row_count())) build_phase_.store(BuildPhase::Range, std::memory_order_release);
+          // To look at each text takes as long as to join some rows, and often nothing comes of it. So the left side has to have many more.
+          tells_texts_ = left.text_keys && !left.text_keys->keys.empty() && (!known_probe_rows || store_->row_count() <= known_probe_rows / 32);
+          tells_range_ = build_range_ && build_range_->Wants(store_->row_count());
+          // These read each row, and the caller may have the lock. So it is a phase of its own, and the left side waits for that.
+          if (tells_texts_ || tells_range_) build_phase_.store(BuildPhase::Tell, std::memory_order_release);
           else open();
         }
       };
@@ -6098,10 +6202,11 @@ class JoinState {
           }
           wake = true;
         }
-      } else if (phase_state == BuildPhase::Range) {
-        if (range_taken_.exchange(true, std::memory_order_relaxed)) return InvokeResult::Waiting;
+      } else if (phase_state == BuildPhase::Tell) {
+        if (tell_taken_.exchange(true, std::memory_order_relaxed)) return InvokeResult::Waiting;
         ProfileScope phase(output.op, "HashJoin.Build", ProfilePhase::Build);
-        build_range_->Set(store_->batches(), query, budget_);
+        if (tells_texts_) store_->TellTexts(*left.text_keys);
+        if (tells_range_) build_range_->Set(store_->batches(), query, budget_);
         if (query.IsTerminal()) return InvokeResult::Cancelled;
         open();
         wake = true;
@@ -7407,7 +7512,7 @@ class JoinState {
   bool left_in_memory_ = false;
   bool tests_runs_ = false;  // whether the filter allows ExpandRuns in place of Expand
   enum class BuildPhase : uint8_t {
-    Ingest, Extract, MembershipZero, MembershipInsert, Build, Merge, FilterZero, FilterInsert, Range
+    Ingest, Extract, MembershipZero, MembershipInsert, Build, Merge, FilterZero, FilterInsert, Tell
   };
   std::atomic<bool> received_build_batch_{false};
   std::atomic<BuildPhase> build_phase_{BuildPhase::Ingest};
@@ -7425,7 +7530,8 @@ class JoinState {
   JoinBounds bounds_;
   std::shared_ptr<OnlyRow> only_row_;  // Who waits for the right side wants to know it.
   std::shared_ptr<BuildRange> build_range_;  // The same.
-  std::atomic<bool> range_taken_{false};  // by the context that computes it
+  bool tells_texts_ = false, tells_range_ = false;  // What the phase Tell says to the left side.
+  std::atomic<bool> tell_taken_{false};             // by the context that does it
   // Each range changes these under the lock. They are next to it, so that few
   // cache lines move to the next context.
   alignas(64) std::mutex mutex_;

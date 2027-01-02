@@ -616,7 +616,7 @@ void SpillSmallBatchesWithinQuota(bool narrow) {
   CHECK(mkdtemp(directory.data()));
   const Schema schema{{{"k", Type::Int64, false, {}}}, {}};
   auto runtime = MakeTestRuntime({8, 2, 32 << 20, std::filesystem::canonical(directory), 700 << 10});
-  Session session(runtime, 4 << 20);
+  Session session(runtime, narrow ? 2 << 20 : 4 << 20);  // The rows with narrow columns fit into 4 MiB.
   std::vector<Cell> keys(128);
   for (size_t i = 0; i < keys.size(); ++i) keys[i] = i;
   auto batch = FixtureBatch(schema, {keys});
