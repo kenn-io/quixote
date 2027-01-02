@@ -66,31 +66,6 @@ bool IsWindowOnlyName(std::string_view fn) {
          fn == "first_value" || fn == "last_value" || fn == "nth_value";
 }
 
-// Convert LIKE pattern with custom ESCAPE character into an anchored RE2 regex.
-std::string LikeToRegex(std::string_view pattern, char esc, bool case_insensitive) {
-  std::string out = case_insensitive ? "(?si)^" : "(?s)^";
-  for (size_t i = 0; i < pattern.size(); ++i) {
-    const char c = pattern[i];
-    if (esc != '\0' && c == esc) {
-      if (i + 1 >= pattern.size()) {
-        throw EngineError(ErrorCode::Invalid, "LIKE pattern ends with incomplete ESCAPE sequence");
-      }
-      const char next = pattern[++i];
-      if (std::string_view(".^$|()[]{}*+?\\").find(next) != std::string_view::npos) out.push_back('\\');
-      out.push_back(next);
-    } else if (c == '%') {
-      out += ".*";
-    } else if (c == '_') {
-      out.push_back('.');
-    } else {
-      if (std::string_view(".^$|()[]{}*+?\\").find(c) != std::string_view::npos) out.push_back('\\');
-      out.push_back(c);
-    }
-  }
-  out.push_back('$');
-  return out;
-}
-
 void RecordParamIndex(PlannerState& st, size_t idx, Type target, bool is_default) {
   if (!st.inferred_params || idx >= st.inferred_params->size()) return;
   if (is_default) {
@@ -189,6 +164,15 @@ bool IsNiladicCurrentTimestamp(const ExprAst& ast) {
   return ast.kind == ExprKind::Column && ast.qualifier.empty() && ast.physical.empty() && !ast.flag &&
          detail::FoldAscii(ast.text) == "current_timestamp";
 }
+
+// The same time without a zone. That of a session is always UTC.
+bool IsNiladicLocalTimestamp(const ExprAst& ast) {
+  return ast.kind == ExprKind::Column && ast.qualifier.empty() && ast.physical.empty() && !ast.flag &&
+         detail::FoldAscii(ast.text) == "localtimestamp";
+}
+
+// Other names of now().
+bool IsNow(std::string_view fn) { return fn == "now" || fn == "get_current_timestamp" || fn == "transaction_timestamp"; }
 
 std::string NormalizeIntervalUnit(std::string_view raw, Position pos, std::string_view what) {
   if (auto u = TryNormalizeIntervalUnit(raw)) return *u;
@@ -297,7 +281,7 @@ bool TryExtractConstDate(const PlannerState& st, const std::vector<ColumnRef>& c
     out = ParseIsoDate(ast.text, ast.pos);
     return true;
   }
-  if (IsNiladicCurrentDate(ast) && !ResolveColumn(cols, "", ast.text, ast.pos, true)) {
+  if (IsNiladicCurrentDate(ast) && !ScopeHas(cols, ast)) {
     out = st.StatementDate();
     return true;
   }
@@ -361,13 +345,21 @@ bool TryExtractConstTimestamp(const PlannerState& st, const std::vector<ColumnRe
     literal(ast.text, ast.pos, ast.flag, ast.flag2);
     return true;
   }
-  if (IsNiladicCurrentTimestamp(ast) && !ResolveColumn(cols, "", ast.text, ast.pos, true)) {
+  if (IsNiladicCurrentTimestamp(ast) && !ScopeHas(cols, ast)) {
     out = ConstTimestamp{TimestampValue{st.statement.time_us, true}};
     return true;
   }
-  if (ast.kind == ExprKind::Call && ast.args.empty() && detail::FoldAscii(ast.text) == "now") {
-    out = ConstTimestamp{TimestampValue{st.statement.time_us, true}};
+  if (IsNiladicLocalTimestamp(ast) && !ScopeHas(cols, ast)) {
+    out = ConstTimestamp{TimestampValue{st.statement.time_us, false}};
     return true;
+  }
+  if (ast.kind == ExprKind::Call && ast.args.empty()) {
+    const auto fn = detail::FoldAscii(ast.text);
+    const bool local = fn == "current_localtimestamp";
+    if (local || IsNow(fn)) {
+      out = ConstTimestamp{TimestampValue{st.statement.time_us, !local}};
+      return true;
+    }
   }
   if (ast.kind == ExprKind::Cast && !ast.flag && (ast.args.size() == 1 || ast.args.size() == 2) && !ast.resolved_type) {
     const auto tn = detail::FoldAscii(ast.text);
@@ -561,7 +553,7 @@ bool IsStrictNullRejectingConjunct(const ExprAst& conjunct, const ExprAst* sq_pt
 
 }  // namespace
 
-bool IsCurrentDateOrTimestamp(const ExprAst& ast) { return IsNiladicCurrentDate(ast) || IsNiladicCurrentTimestamp(ast); }
+bool IsCurrentDateOrTimestamp(const ExprAst& ast) { return IsNiladicCurrentDate(ast) || IsNiladicCurrentTimestamp(ast) || IsNiladicLocalTimestamp(ast); }
 
 bool ScopeHas(const std::vector<ColumnRef>& cols, const ExprAst& ast) {
   const auto fq = detail::FoldAscii(ast.qualifier);
@@ -608,8 +600,7 @@ bool NamesField(const std::vector<ColumnRef>& cols, const ExprAst& ast) {
 }
 
 // Fails for a name that the grouped query around a subquery has, but not its groups.
-static void RefuseUngroupedOuterRead(PlannerState& st, const PlannedSelect& around, const ExprAst& ast) {
-  if (!ScopeHas(around.from, ast)) return;
+[[noreturn]] static void RefuseUngroupedOuterRead(PlannerState& st, const PlannedSelect& around, const ExprAst& ast) {
   SelectAst sel = around.sel;
   sel.items = ExpandSelectStars(sel.items, around.from);
   ResolveItemAliases(sel.items, around.from);
@@ -677,17 +668,31 @@ void RefuseOuterAggregates(PlannerState& st, const ExprAst& ast, const std::vect
   ForEachPart(ast, [&](const ExprAst& part) { RefuseOuterAggregates(st, part, own); });
 }
 
+// Whether a subquery is in a key of GROUP BY ALL, which is any item without an aggregate. Then the groups have all that it reads.
+static bool InKeyOfAll(const SelectAst& sel, Position subquery) {
+  const auto has = [&](const auto& self, const ExprAst& part) -> bool {
+    detail::CheckStack(part.nesting);
+    bool found = part.subquery && part.subquery->pos.offset == subquery.offset;
+    if (!found) ForEachPart(part, [&](const ExprAst& inner) { found = found || self(self, inner); });
+    return found;
+  };
+  return sel.group_by_all && std::ranges::any_of(sel.items, [&](const auto& item) { return has(has, item.expr) && !ContainsAggregate(item.expr); });
+}
+
 void RefuseOuterRead(PlannerState& st, const ExprAst& ast, const std::vector<ColumnRef>& own) {
   if (ast.kind != ExprKind::Column || ScopeHasColumn(own, ast)) return;
   for (size_t i = st.outer_scopes.size(); i-- > 0;) {
     const auto& columns = st.outer_scopes[i].columns;
     const auto& reader = st.outer_scopes[i].reader;
+    const auto* select = st.outer_scopes[i].select;
+    const bool nearest = i + 1 == st.outer_scopes.size();
     if (!ScopeHasColumn(*columns, ast)) {
-      if (st.outer_scopes[i].select && ast.physical.empty()) RefuseUngroupedOuterRead(st, *st.outer_scopes[i].select, ast);
-      continue;
+      const bool grouped = select && ast.physical.empty() && ScopeHas(select->from, ast);
+      const bool key = grouped && (!reader.empty() || !nearest || st.outer_scopes[i].only_from) && InKeyOfAll(select->sel, st.outer_scopes[i].subquery);
+      if (grouped && !key) RefuseUngroupedOuterRead(st, *select, ast);
+      if (!key) continue;
     }
     // The clauses of the subquery itself are bound already, so this is another mistake.
-    const bool nearest = i + 1 == st.outer_scopes.size();
     if (reader.empty() && nearest && !st.outer_scopes[i].only_from) return;
     st.reads.outer = true;
     PlanAgain(st, st.reads.further_in, st.outer_scopes[i].subquery, st.outer_scopes[i].part_of);
@@ -939,7 +944,7 @@ void SettleOnNames(PlannerState& st, ExprAst& condition, const std::vector<Relat
       if (!columns.empty()) return BindOuterRefsToPhysical(e, {}, columns);
       // Without parentheses these look like a column, and a later step could take them for one.
       if (IsCurrentDateOrTimestamp(e)) {
-        e.text = IsNiladicCurrentDate(e) ? "current_date" : "now";
+        e.text = IsNiladicCurrentDate(e) ? "current_date" : IsNiladicCurrentTimestamp(e) ? "now" : "current_localtimestamp";
         e.kind = ExprKind::Call;
         return;
       }
@@ -1398,6 +1403,7 @@ bool IsFoldableScalar(const detail::ExprNode& n, size_t& seen, int64_t own = INT
     case Op::ParseBlob:
     case Op::FormatBlob:
     case Op::DecodeUtf8:
+    case Op::FormatNested:
       break;
     default:
       return false;
@@ -1845,7 +1851,9 @@ Expr CastUntyped(const Expr& expr, const Type& from, const std::shared_ptr<const
       return known == type ? value : cast(value);
     }
     case detail::Op::Coalesce: return Coalesce({child(node.left), child(node.right)});
-    case detail::Op::ListConcat: return detail::ExprAccess::ListConcat(child(node.left), child(node.right), node.value != 0);
+    case detail::Op::ListConcat:
+      if (!type.is_list()) return cast(CastUntyped(expr, from, untyped, ResolveUntyped(from, untyped, type), try_cast));
+      return detail::ExprAccess::ListConcat(child(node.left), child(node.right), node.value != 0);
     case detail::Op::Slice: {
       // The elements outside of the slice stay as they are. One of them may not fit the type.
       const auto known = ResolveUntyped(from, untyped, type);
@@ -1866,8 +1874,8 @@ Expr CastUntyped(const Expr& expr, const Type& from, const std::shared_ptr<const
       typed.right = detail::ExprAccess::Node(CastUntyped(detail::ExprAccess::Make(*node.right), from.value_field().type, PartOf(untyped, ""), type.value_field().type, try_cast));
       return cast(detail::ExprAccess::Make(std::move(typed)));
     }
-    case detail::Op::CastPart: {
-      // An element of a list that keeps its type. So its parts without a type are cast, though they are NULL.
+    case detail::Op::CastPart: case detail::Op::Column: {
+      // An element of a list that keeps its type, or a column that has one already. So its parts without a type are cast, though they are NULL.
       const auto known = ResolveUntyped(from, untyped, type);
       auto typed = detail::ExprAccess::Get(detail::ExprAccess::SqlCast(expr, known, try_cast));
       typed.value |= detail::kCastOnlyNulls;
@@ -2029,6 +2037,7 @@ namespace {
 // True when an untyped-null expression contains no conditions or operands that
 // could throw if discarded (e.g. bare NULL or COALESCE(NULL, NULL)).
 bool IsPureUntypedNullNode(const detail::ExprNode& node) {
+  detail::CheckStack();
   switch (node.op) {
     case detail::Op::TypedNull:
       return true;
@@ -2118,6 +2127,11 @@ bool IsPureUntypedNullExpr(const Expr& expr) {
   return IsPureUntypedNullNode(detail::ExprAccess::Get(expr));
 }
 
+Expr BareNullOf(const ColumnRef& c) {
+  if (c.plain_null) return LitNull(Type::Int32);
+  return IfElse(Col(c.physical).IsNull(), LitNull(Type::Int32), LitNull(Type::Int32));
+}
+
 // CAST, which can also do what SQL does not do on its own.
 BoundVal CastTo(PlannerState& st, BoundVal val, Type target, Position pos, bool try_cast) {
   RecordParamType(st, val, target);
@@ -2145,9 +2159,10 @@ BoundVal CastTo(PlannerState& st, BoundVal val, Type target, Position pos, bool 
 }
 
 BoundVal CoerceTo(PlannerState& st, BoundVal val, Type target, Position pos) {
-  // upper(b) must not change the letters in the \xAA of a BLOB. Only a quoted literal turns into one.
+  // upper(b) must not change the letters in the \xAA of a BLOB. Only a quoted literal turns into one. And nobody who gives a list to
+  // a function of texts means the brackets and commas that a CAST writes.
   const bool literal = val.literal_ast && val.literal_ast->kind == ExprKind::String;
-  if (!val.is_untyped_null && ((val.type.is_binary() && target.is_text()) || (val.type.is_text() && target.is_binary() && !literal)))
+  if (!val.is_untyped_null && ((val.type.is_binary() && target.is_text()) || detail::CastWritesNested(val.type, target) || (val.type.is_text() && target.is_binary() && !literal)))
     Fail(pos, "incompatible SQL types: " + val.type.ToString() + " and " + target.ToString() + "; use CAST", ErrorCode::Type);
   const auto* quoted = IsQuotedStringLiteral(val) && (target.integer_bits() || target.is_floating()) ? val.literal_ast : nullptr;
   auto converted = CastTo(st, std::move(val), target, pos, false);
@@ -2169,7 +2184,7 @@ bool HasUntypedParam(const BoundVal& val) {
 
 // For an argument that nothing else gives a type: a column that is a bare NULL has one of its own, INTEGER.
 void KeepColumnType(const PlannerState& st, BoundVal& val) {
-  if (!st.inferred_params && detail::ExprAccess::Get(val.expr).op == detail::Op::Column) val.is_untyped_null = false;
+  if (!st.inferred_params && val.null_column) val.is_untyped_null = false;
 }
 
 BoundVal DefaultUntypedNull(PlannerState& st, BoundVal val, Type fallback) {
@@ -3010,7 +3025,11 @@ std::optional<Type> UnifyComparisonList(PlannerState& st, BoundVal& probe, std::
 
 // The value of a constant integer expression, or nullopt for NULL.
 std::optional<int64_t> BindConstInt(PlannerState& st, const ExprAst& ast, const std::string& what) {
-  const auto value = CoerceTo(st, BindExpr(st, ast, {}, nullptr, nullptr, Type::Int64), Type::Int64, ast.pos);
+  auto given = BindExpr(st, ast, {}, nullptr, nullptr, Type::Int64);
+  if (!given.is_untyped_null && !given.has_param && !given.type.integer_bits() && !(given.type.id() == TypeId::Decimal128 && IsWhole(given.type, given.whole)) &&
+      !IsQuotedStringLiteral(given))
+    Fail(ast.pos, what + " must be an integer, not " + given.type.ToString(), ErrorCode::Type);
+  const auto value = CoerceTo(st, std::move(given), Type::Int64, ast.pos);
   if (st.inferred_params && st.params.empty() && value.has_param) return 1;
   const auto& node = detail::ExprAccess::Get(value.expr);
   if (node.op == detail::Op::TypedNull) return std::nullopt;
@@ -3101,6 +3120,8 @@ BoundVal BindWindowCall(PlannerState& st, const ExprAst& ast, const std::vector<
     }
     if (fn == "cume_dist") {
       if (!ast.args.empty()) Fail(ast.pos, "cume_dist takes no arguments");
+      // A frame changes nothing here, but what it says has to make sense.
+      if (ast.window->frame && ast.window->frame->unit != WindowFrame::Unit::Range) (void)BindWindowFrame(st, *ast.window, cols, std::nullopt);
       const std::string n_phys = push_win("count_rows", CountRows(), part_only_spec());
       if (ast.window->order_by.empty()) {
         return {Col(n_phys).Divide(Col(n_phys)), Type::Float64, false, nullptr};
@@ -3297,7 +3318,7 @@ BoundVal BindWindowCall(PlannerState& st, const ExprAst& ast, const std::vector<
       } else {
         defer_type = st.inferred_params && st.params.empty();
         if (defer_type) CollectUntypedParams(val, untyped_params);
-        val = DefaultUntypedNull(st, std::move(val), Type::Float64);
+        val = DefaultUntypedNull(st, std::move(val), Type::Int32);
       }
     }
     auto value = filtered(std::move(val));
@@ -3352,6 +3373,25 @@ BoundVal BindWindowCall(PlannerState& st, const ExprAst& ast, const std::vector<
   return value;
 }
 
+// A date at a time of the day.
+BoundVal AtTime(BoundVal date, BoundVal time, Position pos) {
+  // A DATE64 from outside can have a time of the day itself. Only its day counts here.
+  if (date.type != Type::Date32) date = {date.expr.Cast(Type::Date32), Type::Date32, false, nullptr};
+  const Type type = Type::Timestamp(time.type.unit() == TimeUnit::Nano ? TimeUnit::Nano : TimeUnit::Micro);
+  auto since_midnight = time.expr.Subtract(LitTicks(0, time.type));
+  return {SqlCast(std::move(date.expr), date.type, type, pos).Add(since_midnight.Cast(Type::Duration(type.unit()))), type, false, nullptr};
+}
+
+// current_date, current_timestamp and localtimestamp, which have no parentheses.
+// Not if there are columns of that name, also if it is not clear which one is meant.
+std::optional<BoundVal> StatementTime(const PlannerState& st, const ExprAst& ast, const std::vector<ColumnRef>& cols) {
+  if (ScopeHas(cols, ast)) return {};
+  if (IsNiladicCurrentDate(ast)) return BoundVal{Lit(st.StatementDate()), Type::Date32, false, nullptr};
+  if (!IsCurrentDateOrTimestamp(ast)) return {};
+  const Type type = IsNiladicLocalTimestamp(ast) ? Type::TimestampUs() : Type::TimestampUtc();
+  return BoundVal{LitTicks(st.statement.time_us, type), type, false, nullptr};
+}
+
 // One end of a frame as a signed literal offset, or unbounded.
 FrameBound BindFrameBound(PlannerState& st, const FrameBoundAst& ast, WindowFrame::Unit unit,
                           const std::vector<ColumnRef>& cols, std::optional<Type> order_type) {
@@ -3373,6 +3413,8 @@ FrameBound BindFrameBound(PlannerState& st, const FrameBoundAst& ast, WindowFram
                                           order_type->id() == TypeId::Decimal128);
   const Type expected = counts || !numeric_key ? Type(Type::Int64) : *order_type;
   auto offset = BindExpr(st, *ast.offset, cols, nullptr, nullptr, expected);
+  if (counts && !offset.is_untyped_null && !offset.has_param && !IsNumeric(offset.type) && !IsQuotedStringLiteral(offset))
+    Fail(pos, "the offset of a ROWS or GROUPS frame must be a number, not " + offset.type.ToString(), ErrorCode::Type);
   if (counts || offset.is_untyped_null) offset = CoerceTo(st, std::move(offset), expected, pos);
   if (st.inferred_params && st.params.empty() && offset.has_param) return 0;
   const auto& node = detail::ExprAccess::Get(offset.expr);
@@ -3455,7 +3497,9 @@ BoundVal BindColumnRef(PlannerState& st, const ColumnRef& c, std::optional<Type>
     return {Col(c.physical), c.type, true, nullptr, c.untyped_params, true};
   }
   // A column that is a bare NULL takes the type of what it meets, as the NULL itself does.
-  return {Col(c.physical), c.type, c.untyped_null, nullptr};
+  BoundVal value{c.untyped_null && !c.plain_null ? BareNullOf(c) : Col(c.physical), c.type, c.untyped_null, nullptr};
+  value.null_column = c.untyped_null;
+  return value;
 }
 
 BoundVal BindGroupKeyRef(PlannerState& st, const GroupEnv::GroupKeyEntry& gk, std::optional<Type> expected_type) {
@@ -3468,7 +3512,12 @@ BoundVal BindGroupKeyRef(PlannerState& st, const GroupEnv::GroupKeyEntry& gk, st
     }
     return {Col(gk.physical), gk.type, true, nullptr, gk.untyped_params, true};
   }
-  return {Col(gk.physical), gk.type, false, nullptr};
+  ColumnRef key;
+  key.physical = gk.physical;
+  key.type = gk.type;
+  key.untyped_null = gk.untyped_null;
+  key.whole = gk.whole;
+  return BindColumnRef(st, key, expected_type);
 }
 
 BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<ColumnRef>& cols,
@@ -3757,9 +3806,7 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
             }
           }
         } else {
-          if (IsNiladicCurrentDate(ast)) return {Lit(st.StatementDate()), Type::Date32, false, nullptr};
-          if (IsNiladicCurrentTimestamp(ast))
-            return {LitTicks(st.statement.time_us, Type::TimestampUtc()), Type::TimestampUtc(), false, nullptr};
+          if (auto time = StatementTime(st, ast, cols)) return std::move(*time);
         }
         FailUngrouped(st, ast, cols);
       }
@@ -3781,9 +3828,7 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         }
       }
       if (!c) {
-        if (IsNiladicCurrentDate(ast)) return {Lit(st.StatementDate()), Type::Date32, false, nullptr};
-        if (IsNiladicCurrentTimestamp(ast))
-          return {LitTicks(st.statement.time_us, Type::TimestampUtc()), Type::TimestampUtc(), false, nullptr};
+        if (auto time = StatementTime(st, ast, cols)) return std::move(*time);
         RefuseOuterRead(st, ast, cols);
         // Trigger exact diagnostic (ambiguous vs unknown).
         FailToResolve(cols, ast);
@@ -3959,6 +4004,12 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
           lists.push_back(std::move(r));
           return JoinLists(st, std::move(lists), at, op, false);
         }
+        // Two of them are neither, and the result has no type yet, as each of them. But a parameter is a text here.
+        if (l.is_untyped_null && r.is_untyped_null && !HasUntypedParam(l) && !HasUntypedParam(r)) {
+          auto null = Coalesce({std::move(l.expr), std::move(r.expr)});
+          if (expected_type) return {RewriteUntypedNullExpr(std::move(null), *expected_type), *expected_type, false, nullptr};
+          return {std::move(null), Type::Int32, true, nullptr};
+        }
         l = CoerceTo(st, std::move(l), Type::Utf8, ast.pos);
         r = CoerceTo(st, std::move(r), Type::Utf8, ast.pos);
         return {l.expr.Concat(r.expr), Type::Utf8, false, nullptr};
@@ -4112,6 +4163,7 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
           if (op == "-" && l.type.is_date() && r.type.is_date())
             return {l.expr.DateDiffDays(r.expr), Type::Int64, false, nullptr};
           const bool date_left = l.type.is_date();
+          if (op == "+" && (date_left ? r : l).type.is_time()) return AtTime(date_left ? std::move(l) : std::move(r), date_left ? std::move(r) : std::move(l), ast.pos);
           auto& date = date_left ? l : r;
           auto& days = date_left ? r : l;
           if (days.type.integer_bits() && (date_left || op == "+")) {
@@ -4313,8 +4365,10 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
       if (pat_node.op == detail::Op::Literal) {
         // Ignoring the case of other characters takes the folding table of the regex.
         const bool ascii = std::ranges::all_of(pat_node.name, [](char c) { return static_cast<unsigned char>(c) < 0x80; });
-        if (!ast.extra.empty() || (ast.flag2 && !ascii)) {
-          res = lhs.expr.RegexpLike(LikeToRegex(pat_node.name, ast.extra.empty() ? '\0' : ast.extra[0], ast.flag2));
+        const bool escapes = !ast.extra.empty() && pat_node.name.find(ast.extra[0]) != std::string::npos;
+        // One with ESCAPE has always been a regex, which can skip row groups by how the text begins if that is no letter.
+        if (escapes || (ast.flag2 && (!ascii || !ast.extra.empty()))) {
+          res = lhs.expr.RegexpLike(detail::LikeToRegex(pat_node.name, escapes ? ast.extra[0] : '\0', ast.flag2));
         } else {
           res = ast.flag2 ? lhs.expr.ILike(std::move(pat.expr)) : lhs.expr.Like(pat_node.name);
         }
@@ -4757,7 +4811,7 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         if (ast.args.size() != 1) Fail(ast.pos, fn + " requires 1 argument");
         auto v = BindExpr(st, ast.args[0], cols, group_env, windows, expected_type);
         KeepColumnType(st, v);
-        if (v.is_untyped_null) v = CoerceTo(st, std::move(v), Type::Float64, ast.pos);
+        if (v.is_untyped_null) v = CoerceTo(st, std::move(v), fn == "abs" ? Type(Type::Int64) : Type(Type::Float64), ast.pos);
         if (fn == "abs") return {v.expr.Abs(), v.type, false, nullptr};
         const Type out_t = (v.type.id() == TypeId::Decimal128) ? Type::Decimal128(v.type.precision(), 0) : v.type;
         if (fn == "floor") return {v.expr.Floor(), out_t, false, nullptr};
@@ -4849,9 +4903,10 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         if (!ast.args.empty()) Fail(ast.pos, fn + " takes no arguments");
         return {Lit(st.StatementDate()), Type::Date32, false, nullptr};
       }
-      if (fn == "now") {
+      if (const bool local = fn == "current_localtimestamp"; local || IsNow(fn)) {
         if (!ast.args.empty()) Fail(ast.pos, fn + " takes no arguments");
-        return {LitTicks(st.statement.time_us, Type::TimestampUtc()), Type::TimestampUtc(), false, nullptr};
+        const Type type = local ? Type::TimestampUs() : Type::TimestampUtc();
+        return {LitTicks(st.statement.time_us, type), type, false, nullptr};
       }
       if (fn == "year" || fn == "month" || fn == "day" || fn == "hour" || fn == "minute" || fn == "second")
         return [&]() QUIXOTE_OWN_FRAME -> BoundVal {
@@ -4898,7 +4953,7 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
             unit != "weekofyear" && unit != "day" && unit != "hour" && unit != "minute" &&
             unit != "second" && unit != "millisecond" && unit != "microsecond" && unit != "dow" &&
             unit != "dayofweek" && unit != "weekday" && unit != "isodow" && unit != "doy" &&
-            unit != "dayofyear" && unit != "epoch") {
+            unit != "dayofyear" && unit != "isoyear" && unit != "yearweek" && unit != "epoch") {
           Fail(ast.args[0].pos, "unsupported DATE_PART/EXTRACT unit: " + raw_unit);
         }
         ExprAst synthetic = ast;
@@ -5003,7 +5058,7 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         const auto arg = BindExpr(st, ast.args[0], cols, group_env, windows, Type::Utf8);
         const auto& arg_node = detail::ExprAccess::Get(arg.expr);
         if (arg.is_untyped_null || arg_node.op == detail::Op::TypedNull)
-          return {LitNull(Type::Binary()), Type::Binary(), false, nullptr};  // from_hex(NULL) is NULL
+          return {arg.is_untyped_null ? RewriteUntypedNullExpr(arg.expr, Type::Binary()) : LitNull(Type::Binary()), Type::Binary(), false, nullptr};  // from_hex(NULL) is NULL
         if (arg_node.op != detail::Op::Literal || !arg.type.is_text())
           Fail(ast.pos, "from_hex requires a constant string", ErrorCode::NotImplemented);
         const auto& hex = arg_node.name;
@@ -5879,6 +5934,7 @@ ExprAst DecorrelateOneScalar(PlannerState& st, Relation& rel, const ExprAst& sq_
     rel.query = rel.query.Join(sq_q, {}, {}, JoinType::Cross);
     rel.columns.push_back({"", "", phys, detail::FoldAscii(phys), phys, inner.columns[0].type, true, true,
                            inner.columns[0].untyped_null, inner.columns[0].whole, inner.columns[0].untyped_params});
+    rel.columns.back().untyped_parts = inner.columns[0].untyped_parts;
     return PhysicalColumn(phys, sq_ast.pos);
   }
 
@@ -6023,7 +6079,7 @@ ExprAst DecorrelateOneScalar(PlannerState& st, Relation& rel, const ExprAst& sq_
     // Bind post-agg expression where each aggregate resolves to its physical column in post_cols!
     // Reuse genv (its aggs vector already has the same aggregates).
     auto val_bv = BindExpr(st, post_expr_ast, post_cols, &genv);
-    const bool val_untyped = val_bv.is_untyped_null && st.inferred_params && st.params.empty();
+    const bool val_untyped = val_bv.is_untyped_null;
     std::vector<size_t> val_untyped_params;
     if (val_untyped) CollectUntypedParams(val_bv, val_untyped_params);
     if (val_bv.is_untyped_null) val_bv = DefaultUntypedNull(st, std::move(val_bv), Type::Int32);
@@ -6050,7 +6106,7 @@ ExprAst DecorrelateOneScalar(PlannerState& st, Relation& rel, const ExprAst& sq_
   auto outer_key_names = AppendProjectedCols(st, rel, outer_key_exprs);
   auto inner_key_names = AppendProjectedCols(st, inner, inner_key_exprs);
   auto val_bv = BindExpr(st, sel.items[0].expr, inner.columns);
-  const bool val_untyped = val_bv.is_untyped_null && st.inferred_params && st.params.empty();
+  const bool val_untyped = val_bv.is_untyped_null;
   std::vector<size_t> val_untyped_params;
   if (val_untyped) CollectUntypedParams(val_bv, val_untyped_params);
   if (val_bv.is_untyped_null) val_bv = DefaultUntypedNull(st, std::move(val_bv), Type::Int32);
@@ -6200,7 +6256,7 @@ ExprAst DecorrelateTupleInMark(PlannerState& st, Relation& rel, const ExprAst& i
       auto pb = BindExpr(st, probe_elems[j], rel.columns);
       BoundVal yb = BindColumnRef(st, inner.columns[j], std::nullopt);
       if (inner.columns[j].untyped_null) {
-        yb.expr = LitNull(inner.columns[j].type);
+        yb.expr = BareNullOf(inner.columns[j]);
         yb.is_untyped_null = true;
         yb.untyped_params = inner.columns[j].untyped_params;
       }
@@ -6430,7 +6486,7 @@ std::optional<ExprAst> DecorrelateInSubquery(PlannerState& st, Relation& rel, co
         auto pb = BindExpr(st, probe_elems[j], rel.columns);
         BoundVal yb = BindColumnRef(st, inner.columns[j], std::nullopt);
         if (inner.columns[j].untyped_null) {
-          yb.expr = LitNull(inner.columns[j].type);
+          yb.expr = BareNullOf(inner.columns[j]);
           yb.is_untyped_null = true;
           yb.untyped_params = inner.columns[j].untyped_params;
         }
@@ -6511,7 +6567,7 @@ std::optional<ExprAst> DecorrelateInSubquery(PlannerState& st, Relation& rel, co
     auto pb = BindExpr(st, probe_ast, rel.columns);
     BoundVal yb = BindColumnRef(st, inner.columns[0], std::nullopt);
     if (inner.columns[0].untyped_null) {
-      yb.expr = LitNull(inner.columns[0].type);
+      yb.expr = BareNullOf(inner.columns[0]);
       yb.is_untyped_null = true;
       yb.untyped_params = inner.columns[0].untyped_params;
     }
@@ -6806,7 +6862,7 @@ ExprAst DecorrelateInMark(PlannerState& st, Relation& rel, const ExprAst& in_ast
     auto pb = BindExpr(st, probe_ast, rel.columns);
     BoundVal yb = BindColumnRef(st, inner.columns[0], std::nullopt);
     if (inner.columns[0].untyped_null) {
-      yb.expr = LitNull(inner.columns[0].type);
+      yb.expr = BareNullOf(inner.columns[0]);
       yb.is_untyped_null = true;
       yb.untyped_params = inner.columns[0].untyped_params;
     }
@@ -7109,7 +7165,7 @@ ExprAst DecorrelateQuantifiedMark(PlannerState& st, Relation& rel, const ExprAst
     auto pb = BindExpr(st, probe_ast, rel.columns);
     BoundVal yb = BindColumnRef(st, inner.columns[0], std::nullopt);
     if (inner.columns[0].untyped_null) {
-      yb.expr = LitNull(inner.columns[0].type);
+      yb.expr = BareNullOf(inner.columns[0]);
       yb.is_untyped_null = true;
       yb.untyped_params = inner.columns[0].untyped_params;
     }
@@ -7467,7 +7523,7 @@ bool TryApplyUncorrelatedPositiveIn(PlannerState& st, Relation& rel, const ExprA
   auto pb = BindExpr(st, probe_ast, rel.columns);
   BoundVal yb = BindColumnRef(st, inner.columns[0], std::nullopt);
   if (inner.columns[0].untyped_null) {
-    yb.expr = LitNull(inner.columns[0].type);
+    yb.expr = BareNullOf(inner.columns[0]);
     yb.is_untyped_null = true;
     yb.untyped_params = inner.columns[0].untyped_params;
   }

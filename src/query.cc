@@ -97,6 +97,38 @@ struct StreamData {
     }
     query->CallerAsks(output->caller_waits);
   }
+  // While it lives, the caller takes rows or waits for some. In between, an open result can give memory back.
+  class Reading {
+   public:
+    explicit Reading(QueryState& query) noexcept : query_(query) { query_.BeginRead(); }
+    ~Reading() { query_.EndRead(took); }
+    Reading(const Reading&) = delete;
+    Reading& operator=(const Reading&) = delete;
+    bool took = false;
+
+   private:
+    QueryState& query_;
+  };
+  using Time = std::chrono::steady_clock::time_point;
+  // Waits until `done` holds, with the lock of the output, or until `end`. If the query has no memory to run with, nobody tells this
+  // thread when that may be different. So it looks now and then.
+  template <class Done>
+  bool WaitForOutput(std::unique_lock<std::mutex>& lock, std::optional<Time> end, Done done) const {
+    for (;;) {
+      if (!query->WaitsForMemory()) {
+        if (end) return output->changed.wait_until(lock, *end, done);
+        output->changed.wait(lock, done);
+        return true;
+      }
+      // Before it waits, since a caller can come for a few milliseconds at a time.
+      lock.unlock();
+      query->LookForMemory();
+      lock.lock();
+      const auto look = std::chrono::steady_clock::now() + query->LookTime();
+      if (output->changed.wait_until(lock, end ? std::min(look, *end) : look, done)) return true;
+      if (end && std::chrono::steady_clock::now() >= *end) return false;
+    }
+  }
   std::function<void()> Canceller() const {
     return [query = std::weak_ptr(query)] {
       if (const auto live = query.lock()) live->Cancel();
@@ -398,7 +430,7 @@ bool HasNoWorkForRows(const Input& input, const BoundPlan& plan) {
 }
 }  // namespace
 
-std::size_t InputContexts(const QueryData& data, ExecutionOptions options, bool collect) {
+std::size_t InputContexts(const QueryData& data, const ExecutionOptions& options, bool collect) {
   auto contexts = options.max_contexts.value_or(RuntimeAccess::CpuCapacity(data.binding));
   if (!contexts) throw EngineError(ErrorCode::Invalid, "max_contexts must be positive");
   // Tests want contexts that race, also those that find nothing to do.
@@ -471,7 +503,7 @@ struct Contexts {
   std::optional<double> seconds = {};
 };
 // What a sink does with the rows is not in the estimate. It has contexts of its own for that.
-Contexts QueryContexts(const QueryData& data, ExecutionOptions options, bool collect) {
+Contexts QueryContexts(const QueryData& data, const ExecutionOptions& options, bool collect) {
   auto usual = InputContexts(data, options, collect);
   std::optional<double> seconds;
   const bool can_take_fewer = usual > kFewestThreads && !options.max_contexts && RowsPerContext() == kRowsPerContext;
@@ -503,7 +535,7 @@ uint64_t MostMemory(const QueryData& data, const ExecutionOptions& options) {
   return most && !CallsApplication(data) ? most : 0;
 }
 
-std::unique_ptr<StreamData> StartExecution(const std::shared_ptr<const QueryData>& source, ExecutionOptions options,
+std::unique_ptr<StreamData> StartExecution(const std::shared_ptr<const QueryData>& source, const ExecutionOptions& options,
                                            bool collect, std::function<void()> on_stop = {}, bool stored = false) {
   const auto& data = *source;
   RuntimeAccess::CheckProcess(data.binding);
@@ -528,7 +560,7 @@ std::unique_ptr<StreamData> StartExecution(const std::shared_ptr<const QueryData
   };
   execution->query = RuntimeAccess::Start(data.binding, std::move(pipeline.invoke),
       options.memory_limit, std::move(cancel), contexts, pipeline.reservation, pipeline.serial_start, execution->profiler,
-      counts.usual, &execution->output->complete, collect ? MostMemory(data, options) : 0);
+      counts.usual, &execution->output->complete, collect ? MostMemory(data, options) : 0, !collect, options.tag);
   execution->cancel->query = execution->query;
   return execution;
 }
@@ -855,8 +887,13 @@ Query detail::QueryAccess::SetOperation(const Query& left, const Query& other, S
   bool nested = false;
   for (size_t i = 0; i < fields.size(); ++i) {
     auto& field = schema.fields[i];
+    if (field.type != fields[i].type && field.name != fields[i].name)
+      throw EngineError(ErrorCode::Invalid, "set operation column type mismatch at column " + std::to_string(i + 1) + ": '" + field.name + "' is " +
+          field.type.ToString() + " in the first query, and '" + fields[i].name + "' is " + fields[i].type.ToString() +
+          " in the second. Columns go together by their place, not by their name. Select them in the same order, or cast one of them");
     if (field.type != fields[i].type)
-      throw EngineError(ErrorCode::Invalid, "set operation column type mismatch at " + field.name);
+      throw EngineError(ErrorCode::Invalid, "set operation column type mismatch at " + field.name + ": " + field.type.ToString() +
+          " in the first query, and " + fields[i].type.ToString() + " in the second. Cast one of them");
     field.nullable |= fields[i].nullable;
     nested = nested || field.type.is_nested();
   }
@@ -1194,9 +1231,10 @@ bool ResultStream::WaitFor(std::chrono::milliseconds duration) {
   (void)data_->query->WaitFor(std::chrono::milliseconds{0});
   const auto deadline = std::chrono::steady_clock::now() + duration;
   auto& output = *data_->output;
+  const detail::StreamData::Reading reading(*data_->query);
   data_->AskForRows();
   std::unique_lock lock(output.mutex);
-  if (!output.changed.wait_until(lock, deadline, [&] { return data_->HasAnswer(); })) return false;
+  if (!data_->WaitForOutput(lock, deadline, [&] { return data_->HasAnswer(); })) return false;
   if (!output.failed && output.batch) return true;
   // Terminal pulls drain accepted work. Keep that wait inside the deadline so
   // callers can continue checking signals while a cancelled producer settles.
@@ -1211,10 +1249,11 @@ std::optional<Batch> ResultStream::Next() {
   try {
     auto& output = *data_->output;
     bool wake = true;
+    detail::StreamData::Reading reading(*data_->query);
     data_->AskForRows();
     {
       std::unique_lock lock(output.mutex);
-      output.changed.wait(lock, [&] { return data_->HasAnswer(); });
+      data_->WaitForOutput(lock, {}, [&] { return data_->HasAnswer(); });
       if (!output.failed && output.batch) {
         data_->query->TransferOutput(*output.batch);
         result = output.TakeBatch();
@@ -1223,6 +1262,7 @@ std::optional<Batch> ResultStream::Next() {
           wake = output.Count() <= output.max_buffered / 2 && std::exchange(output.producer_blocked, false);
       }
     }
+    reading.took = result.has_value();
     if (result) {
       data_->query->CallerGotRows();
       if (wake) data_->query->WakeBusy(true);
@@ -1244,6 +1284,9 @@ std::optional<QueryProfile> ResultStream::profile() const {
     if (auto result = completion->Get()) return *result;
   return {};
 }
+uint64_t ResultStream::execution_id() const noexcept {
+  return (data_ && data_->query) ? data_->query->execution_id() : 0;
+}
 std::shared_ptr<detail::ProfileCompletion> detail::QueryAccess::Completion(const ResultStream& stream) {
   return stream.data_ ? stream.data_->completion : nullptr;
 }
@@ -1251,11 +1294,11 @@ void ResultStream::Close() { if (data_) data_->Close(); }
 }  // namespace quixote
 
 namespace quixote::detail {
-Collection QueryAccess::StartCollect(const Query& query, ExecutionOptions options, bool stored) {
+Collection QueryAccess::StartCollect(const Query& query, const ExecutionOptions& options, bool stored) {
   RuntimeAccess::CheckExternal(query.data_->binding);
   return Collection(StartExecution(query.data_, options, true, {}, stored));
 }
-ResultStream QueryAccess::StartStream(const Query& query, ExecutionOptions options, std::function<void()> on_stop) {
+ResultStream QueryAccess::StartStream(const Query& query, const ExecutionOptions& options, std::function<void()> on_stop) {
   return ResultStream(StartExecution(query.data_, options, false, std::move(on_stop)));
 }
 void QueryAccess::End(ResultStream& stream) {
@@ -1273,7 +1316,7 @@ const QueryData& QueryAccess::Data(const Query& query) { return *query.data_; }
 const std::shared_ptr<const QueryData>& QueryAccess::Share(const Query& query) { return query.data_; }
 Query QueryAccess::Of(std::shared_ptr<const QueryData> data) { return Query(std::move(data)); }
 
-SinkExecution QueryAccess::StartSink(const Query& query, SinkFactory factory, std::size_t preparations, ExecutionOptions options,
+SinkExecution QueryAccess::StartSink(const Query& query, SinkFactory factory, std::size_t preparations, const ExecutionOptions& options,
                                      SinkOverlap overlap) {
   const auto& data = *query.data_;
   RuntimeAccess::CheckProcess(data.binding);
@@ -1345,7 +1388,7 @@ SinkExecution QueryAccess::StartSink(const Query& query, SinkFactory factory, st
         ProfileScope activity(writer);
         return index < producers + preparations ? sink->Prepare(state, *output, index - producers) : sink->Write(state, index);
       }, options.memory_limit, std::move(cancel), producers + preparations + 1, {}, false, execution->profiler,
-      counts.usual, nullptr, overlap.calls_application ? 0 : MostMemory(data, options));
+      counts.usual, nullptr, overlap.calls_application ? 0 : MostMemory(data, options), false, options.tag);
   return SinkExecution(std::move(execution));
 }
 
@@ -1385,7 +1428,7 @@ bool Collection::WaitFor(std::chrono::milliseconds duration) {
   const auto deadline = std::chrono::steady_clock::now() + duration;
   auto& output = *data_->output;
   std::unique_lock lock(output.mutex);
-  if (!output.changed.wait_until(lock, deadline, [&] { return output.failed || output.table.has_value(); })) return false;
+  if (!data_->WaitForOutput(lock, deadline, [&] { return output.failed || output.table.has_value(); })) return false;
   if (!output.failed) return true;
   lock.unlock();
   const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now());
@@ -1401,7 +1444,7 @@ Table Collection::Finish() {
     QUIXOTE_TRACE(task_trace::Record(task_trace::Kind::output_wait_begin, data_->query.get());)
     {
       std::unique_lock lock(output.mutex);
-      output.changed.wait(lock, [&] { return output.failed || output.table.has_value(); });
+      data_->WaitForOutput(lock, {}, [&] { return output.failed || output.table.has_value(); });
       QUIXOTE_TRACE(task_trace::Record(task_trace::Kind::output_wait_ready, data_->query.get());)
       if (!output.failed) {
         data_->handed_over = data_->query->TransferOutput(*output.table);

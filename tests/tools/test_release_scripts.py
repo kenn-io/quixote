@@ -81,6 +81,14 @@ def test_a_link_to_a_page_or_heading_that_is_not_there_is_found(sql_page, broken
     assert release_text.broken_links(release_text.release_text(CHANGELOG, "1.2.0"), "1.2.0", pages.get) == broken
 
 
+def test_a_link_to_a_person_or_the_downloads_is_asked_for_and_others_are_refused():
+    there = {"https://github.com/somebody", "https://github.com/kenn-io/quixote/releases/latest"}
+    links = [*sorted(there), "https://github.com/no-such-name", "https://github.com/kenn-io/quixote/issues", "https://example.com/"]
+    asked = []
+    broken = release_text.broken_links(" ".join(f"[x]({link})" for link in links), "1.2.0", {}.get, lambda url: asked.append(url) or url in there)
+    assert sorted(broken) == sorted(links[2:]) and sorted(asked) == sorted(links[:3])
+
+
 def test_a_heading_that_comes_twice_has_a_number_on_github():
     assert list(release_text.anchors("## Use `x`\n\n## Use x\n\n## Other: a, b\n").values()) == ["use-x", "use-x-1", "other-a-b"]
 

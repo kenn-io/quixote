@@ -70,7 +70,32 @@ struct Input {
   std::shared_ptr<SourceReplay> source_replay;
   size_t replay_reader = 0;
 };
+// A step that can take rows in the thread that has made them. Then nobody hands them over, for which each batch would need the locks of
+// both steps and of the channel between them. It can take some batches like this and others from the channel.
+class TakesRows {
+ public:
+  // Once it is, it stays so for as long as there are rows.
+  virtual bool Ready() const = 0;
+  // Only if it is ready. `index` is the context that runs.
+  virtual void Take(QueryState& query, std::size_t index, const Batch& batch) = 0;
+
+ protected:
+  ~TakesRows() = default;
+};
+// If a test sets this, so many batches go to the channel although the next step could take them, as if it was not ready yet.
+inline std::atomic<int> batches_for_channel{0};
 struct OutputState {
+  std::weak_ptr<TakesRows> taker;  // The next step, if it can be one of these. Set during planning, see LetTake.
+  size_t taken_by = 0;             // How many steps before this output can take rows from each other.
+  // Lets `next` take the rows that come here, whose own rows go to `output`. Each such step calls the next one, which takes 400 bytes of
+  // the stack and several times that without optimization. A query can have hundreds of joins in a row. If one of them cannot take rows,
+  // those before it cannot either, so a longer row goes the usual way as a whole.
+  void LetTake(const std::shared_ptr<TakesRows>& next, OutputState& output) {
+    constexpr size_t kMostSteps = 32;
+    if (taken_by == kMostSteps) return;
+    taker = next;
+    output.taken_by = taken_by + 1;
+  }
   // Set during planning. The query has no other stage, and the result goes to the caller.
   bool only_stage = false;
   std::shared_ptr<const SourceTexts> texts;  // of the query, which can be gone while it runs
@@ -213,6 +238,7 @@ struct OutputState {
   // reads it. Only behind a scan or a table.
   bool has_places = false;
   size_t consumer = SIZE_MAX;
+  size_t union_above = SIZE_MAX;  // The stage that takes the rows if it is a union whose branches run one after the other. They have no `consumer`.
   std::optional<Table> table;
   // All rows are in `table`, or were until somebody took it.
   std::atomic<bool> complete{false};

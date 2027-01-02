@@ -24,7 +24,7 @@ include(CTest)
 find_package(Threads REQUIRED)
 
 option(QUIXOTE_BUILD_PYTHON "Build the Python extension" OFF)
-option(QUIXOTE_START_TOGETHER "Lay the functions that a start of the Python package runs side by side, as the Linux wheels do" OFF)
+option(QUIXOTE_START_TOGETHER "Lay the functions that a start of the Python package or the program runs side by side, as the releases for Linux do" OFF)
 option(QUIXOTE_BUILD_ARROW_ADAPTER "Build the optional official Arrow C++ adapter" OFF)
 option(QUIXOTE_BUILD_TBB "Build the optional shared-oneTBB CPU executor" OFF)
 option(QUIXOTE_BUILD_PARQUET "Build the optional scheduled Parquet scan" OFF)
@@ -98,25 +98,25 @@ endif()
 # compiled for size. A file belongs here if simple queries never reach it, and if it has no loop over rows and uses no inline
 # function of ours that such loops elsewhere use. The linker keeps only one copy of that for all, and it could be the slow one.
 set(quixote_compiled_for_size
-  src/composed_reductions.cc src/struct_fields.cc src/late_overflow.cc src/semi_joins.cc src/join_conditions.cc
+  src/composed_reductions.cc src/struct_fields.cc src/entry_values.cc src/late_overflow.cc src/semi_joins.cc src/join_conditions.cc
   src/distinct_steps.cc src/distinct_join.cc src/profile_export.cc
   src/sql/merge.cc src/sql/unnest.cc src/sql/unnest_calls.cc src/sql/host_calls.cc
   src/sql/host_write.cc src/sql/lateral_conditions.cc src/sql/math_functions.cc
-  src/sql/date_functions.cc src/sql/text_functions.cc src/sql/interval.cc src/sql/source_text.cc
+  src/sql/date_functions.cc src/sql/text_functions.cc src/sql/interval.cc src/sql/source_text.cc src/sql/information_schema.cc
   src/sancho/syntax.cc src/sancho/values.cc src/sancho/functions.cc src/sancho/days.cc src/sancho/known.cc
   src/sancho/check.cc src/sancho/plan.cc src/sancho/session.cc)
-add_library(quixote_core STATIC src/error.cc src/value.cc src/stack_guard.cc src/memory.cc src/batch.cc src/list_column.cc src/nested.cc src/nested_key.cc src/nested_copy.cc src/decimal.cc src/host_defaults.cc src/runtime.cc
-  src/expression.cc src/profile.cc src/query.cc src/query_work.cc src/column_pruning.cc src/filter_pushdown.cc src/group_look.cc src/table_source.cc src/series.cc src/shared_subplan.cc src/known_totals.cc src/set_ops.cc src/pipeline.cc src/sort.cc src/merge_parts.cc src/run_writer.cc src/restored_order.cc src/spill.cc src/window.cc src/window_frame.cc src/quantile.cc src/collected.cc src/join.cc src/pair_filter.cc src/join_range.cc src/join_lookup.cc src/timeseries/series_index.cc src/timeseries/series_probe.cc src/timeseries/left_first.cc src/timeseries/asof_join.cc src/timeseries/window_join.cc src/timeseries/gaps.cc src/runtime_filter.cc src/swiss_table.cc
+add_library(quixote_core STATIC src/error.cc src/value.cc src/stack_guard.cc src/publish_file.cc src/memory.cc src/batch.cc src/list_column.cc src/nested.cc src/nested_key.cc src/nested_copy.cc src/decimal.cc src/host_defaults.cc src/runtime.cc
+  src/expression.cc src/profile.cc src/query.cc src/query_work.cc src/column_pruning.cc src/filter_pushdown.cc src/group_look.cc src/table_source.cc src/series.cc src/shared_subplan.cc src/known_totals.cc src/set_ops.cc src/pipeline.cc src/sort.cc src/merge_parts.cc src/run_writer.cc src/restored_order.cc src/spill.cc src/window.cc src/window_frame.cc src/quantile.cc src/collected.cc src/join.cc src/pair_filter.cc src/join_range.cc src/join_lookup.cc src/timeseries/series_index.cc src/timeseries/series_probe.cc src/timeseries/left_first.cc src/timeseries/piece_filter.cc src/timeseries/asof_join.cc src/timeseries/window_join.cc src/timeseries/gaps.cc src/runtime_filter.cc src/swiss_table.cc
   src/time_format.cc src/needed_parts.cc
   src/kernels.cc src/kernels_project.cc src/kernels_aggregate.cc src/kernels_group.cc src/key_runs.cc src/small_keys.cc src/stored_rows.cc
   src/timeseries/asof_spill.cc src/kernels_ext.cc src/number_ops.cc src/expr_ops.cc src/expression_reuse.cc src/regex_engine.cc src/string_ops.cc src/utf8_check.cc src/grouping.cc src/distinct_group.cc src/distinct_parts.cc src/group_hash.cc src/group_choice.cc src/radix_group.cc
   src/digest.cc src/one_row.cc src/build_range.cc
   src/iterate.cc src/date_ops.cc src/time_zone.cc src/date_lanes.cc src/format_ops.cc src/text_lengths.cc src/math_ops.cc src/range_selection.cc src/simd_filter.cc src/selection.cc src/decimal_reduce.cc src/decimal_lanes.cc
-  src/cast_text.cc src/host_aggregate.cc src/host_function.cc src/flat_lists.cc src/list_apply.cc src/list_join.cc src/list_order.cc src/list_reduce.cc src/list_search.cc src/list_series.cc src/list_unnest.cc src/map_pack.cc src/active_statement.cc src/cancel_token.cc
+  src/cast_text.cc src/host_aggregate.cc src/host_function.cc src/flat_lists.cc src/list_apply.cc src/list_join.cc src/list_order.cc src/list_reduce.cc src/list_search.cc src/list_series.cc src/list_unnest.cc src/map_pack.cc src/nested_text.cc src/active_statement.cc src/cancel_token.cc
   src/conditional_ops.cc src/filtered_collect.cc src/page_heap.cc src/masked_projection.cc src/masked_reduce.cc
   src/column_range.cc
   src/sql/catalog.cc src/sql/types.cc src/sql/parser.cc src/sql/cardinality.cc src/sql/join_order.cc
-  src/sql/select_names.cc src/sql/decorrelate.cc src/sql/planner.cc src/sql/rewrite.cc src/sql/series.cc src/sql/table_functions.cc
+  src/sql/select_names.cc src/sql/decorrelate.cc src/sql/planner.cc src/sql/rewrite.cc src/sql/series.cc src/sql/summarize.cc src/sql/table_functions.cc
   # Last, because most linkers keep the first copy.
   ${quixote_compiled_for_size})
 add_library(Quixote::core ALIAS quixote_core)
@@ -528,7 +528,7 @@ if(QUIXOTE_BUILD_PARQUET)
     set_tests_properties(parquet_write_choices PROPERTIES LABELS parquet TIMEOUT 120 PROCESSORS 2)
     add_executable(parquet_write_groups_test tests/native/parquet_write_groups_test.cc)
     target_include_directories(parquet_write_groups_test PRIVATE src tests/support)
-    target_link_libraries(parquet_write_groups_test PRIVATE Quixote::parquet)
+    target_link_libraries(parquet_write_groups_test PRIVATE Quixote::parquet ${CMAKE_DL_LIBS})
     add_test(NAME parquet_write_groups COMMAND parquet_write_groups_test)
     set_tests_properties(parquet_write_groups PROPERTIES LABELS parquet TIMEOUT 120)
     add_executable(parquet_write_publish_test tests/native/parquet_write_publish_test.cc)
@@ -543,7 +543,7 @@ if(QUIXOTE_BUILD_PARQUET)
     set_tests_properties(parquet_narrow_decimals PROPERTIES LABELS parquet TIMEOUT 60)
     # These make their files page by page.
     foreach(name changed_files many_files strings find_pages layouts filters encodings levels extremes text_lengths unread_pages read_ahead
-        row_filters entry_filters settled_conditions distinct_counts several_distinct_counts group_look fixed_bytes binary_as_string types unread_columns utf8 damaged_dictionary long_texts little_memory)
+        row_filters entry_filters settled_conditions distinct_counts several_distinct_counts group_look fixed_bytes binary_as_string filename types unread_columns utf8 damaged_dictionary long_texts little_memory)
       add_executable(parquet_${name}_test tests/native/parquet_${name}_test.cc)
       target_include_directories(parquet_${name}_test PRIVATE src tests/support third_party/zstd/lib)
       target_link_libraries(parquet_${name}_test PRIVATE Quixote::parquet)
@@ -697,6 +697,17 @@ if(QUIXOTE_BUILD_VORTEX)
   include(cmake/Vortex.cmake)
 endif()
 
+# Links the target twice. In between it runs a few queries with it, to see which functions they need. `package` is the folder of the Python
+# files, or - for a program.
+function(quixote_start_together target package)
+  if(QUIXOTE_START_TOGETHER)
+    find_package(Python 3.11 REQUIRED COMPONENTS Interpreter)
+    set(script "${CMAKE_CURRENT_SOURCE_DIR}/scripts/link_start_first.py")
+    set_property(TARGET ${target} PROPERTY CXX_LINKER_LAUNCHER "${Python_EXECUTABLE}" "${script}" "${CMAKE_OBJCOPY}" "${CMAKE_OBJDUMP}" "${package}")
+    set_property(TARGET ${target} APPEND PROPERTY LINK_DEPENDS "${script}")
+  endif()
+endfunction()
+
 # What the program quixote does, for the program itself and for the Python module, whose command runs the same code.
 function(quixote_add_command target)
   target_sources(${target} PRIVATE src/command/command.cc src/command/cells.cc src/command/interrupt.cc src/command/print.cc)
@@ -723,6 +734,7 @@ if(QUIXOTE_BUILD_COMMAND)
   elseif(NOT APPLE AND NOT CMAKE_CXX_FLAGS MATCHES "-fsanitize")
     # A small container can lack the C++ library of GCC. And the names of its functions are a sixth of the program.
     target_link_options(quixote_command PRIVATE -static-libstdc++ -static-libgcc "LINKER:$<IF:$<CONFIG:Release>,--strip-all,--as-needed>")
+    quixote_start_together(quixote_command -)
   endif()
 endif()
 
@@ -910,13 +922,7 @@ if(QUIXOTE_BUILD_PYTHON)
     target_compile_definitions(_native PRIVATE QUIXOTE_WITH_TBB=1)
   endif()
   target_compile_definitions(_native PRIVATE QUIXOTE_VERSION="${quixote_python_version}")
-  if(QUIXOTE_START_TOGETHER)
-    # This links twice. In between it runs a few queries with the library, to see which functions they need.
-    set(quixote_start_first "${CMAKE_CURRENT_SOURCE_DIR}/scripts/link_start_first.py")
-    set_property(TARGET _native PROPERTY CXX_LINKER_LAUNCHER "${Python_EXECUTABLE}" "${quixote_start_first}"
-      "${CMAKE_OBJCOPY}" "${CMAKE_OBJDUMP}" "${CMAKE_CURRENT_SOURCE_DIR}/python/quixote")
-    set_property(TARGET _native APPEND PROPERTY LINK_DEPENDS "${quixote_start_first}")
-  endif()
+  quixote_start_together(_native "${CMAKE_CURRENT_SOURCE_DIR}/python/quixote")
   if(BUILD_TESTING)
     # The same domain as _native, which translates the engine's errors for it.
     nanobind_add_module(_quixote_test NB_STATIC NB_DOMAIN quixote tests/support/python_test_bindings.cc)
@@ -982,6 +988,14 @@ if(BUILD_TESTING)
   target_include_directories(join_range_test PRIVATE src tests/support)
   target_link_libraries(join_range_test PRIVATE Quixote::core)
   add_test(NAME join_range COMMAND join_range_test)
+  add_executable(join_in_one_thread_test tests/native/join_in_one_thread_test.cc)
+  target_include_directories(join_in_one_thread_test PRIVATE src tests/support)
+  target_link_libraries(join_in_one_thread_test PRIVATE Quixote::core)
+  if(QUIXOTE_BUILD_PARQUET)
+    target_link_libraries(join_in_one_thread_test PRIVATE Quixote::parquet)
+    target_compile_definitions(join_in_one_thread_test PRIVATE QUIXOTE_TEST_PARQUET=1)
+  endif()
+  add_test(NAME join_in_one_thread COMMAND join_in_one_thread_test)
   quixote_ends_if_stuck(join_end 30)
   add_executable(end_if_stuck_test tests/native/end_if_stuck_test.cc)
   target_include_directories(end_if_stuck_test PRIVATE src tests/support)
@@ -1282,6 +1296,12 @@ if(BUILD_TESTING)
   target_link_libraries(small_batches_test PRIVATE Quixote::interchange)
   add_test(NAME small_batches COMMAND small_batches_test)
   set_tests_properties(small_batches PROPERTIES LABELS interchange TIMEOUT 60)
+  add_executable(entry_values_test tests/native/entry_values_test.cc)
+  target_include_directories(entry_values_test PRIVATE src tests/support third_party/nanoarrow/include)
+  target_compile_definitions(entry_values_test PRIVATE NANOARROW_DLL=)
+  target_link_libraries(entry_values_test PRIVATE Quixote::interchange)
+  add_test(NAME entry_values COMMAND entry_values_test)
+  set_tests_properties(entry_values PROPERTIES LABELS interchange TIMEOUT 60)
   add_executable(dictionary_rows_test tests/native/dictionary_rows_test.cc)
   target_include_directories(dictionary_rows_test PRIVATE src tests/support third_party/nanoarrow/include)
   target_compile_definitions(dictionary_rows_test PRIVATE NANOARROW_DLL=)
@@ -1362,6 +1382,11 @@ if(BUILD_TESTING)
   target_link_libraries(counted_pairs_test PRIVATE Quixote::core)
   add_test(NAME counted_pairs COMMAND counted_pairs_test)
   set_tests_properties(counted_pairs PROPERTIES LABELS core)
+  add_executable(most_values_test tests/native/most_values_test.cc)
+  target_include_directories(most_values_test PRIVATE src tests/support)
+  target_link_libraries(most_values_test PRIVATE Quixote::core)
+  add_test(NAME most_values COMMAND most_values_test)
+  set_tests_properties(most_values PROPERTIES LABELS core)
   add_executable(spill_order_test tests/native/spill_order_test.cc)
   target_include_directories(spill_order_test PRIVATE src tests/support)
   target_link_libraries(spill_order_test PRIVATE Quixote::core)
@@ -1379,6 +1404,11 @@ if(BUILD_TESTING)
   target_link_libraries(shared_subplan_test PRIVATE Quixote::core)
   add_test(NAME shared_subplan COMMAND shared_subplan_test)
   set_tests_properties(shared_subplan PROPERTIES LABELS core TIMEOUT 20)
+  add_executable(execution_snapshots_test tests/native/execution_snapshots_test.cc)
+  target_include_directories(execution_snapshots_test PRIVATE src tests/support)
+  target_link_libraries(execution_snapshots_test PRIVATE Quixote::core)
+  add_test(NAME execution_snapshots COMMAND execution_snapshots_test)
+  set_tests_properties(execution_snapshots PROPERTIES LABELS core TIMEOUT 60)
   add_executable(catalog_snapshot_test tests/native/catalog_snapshot_test.cc)
   target_include_directories(catalog_snapshot_test PRIVATE src tests/support)
   target_link_libraries(catalog_snapshot_test PRIVATE Quixote::core)
@@ -1503,6 +1533,11 @@ if(BUILD_TESTING)
   target_link_libraries(sort_many_batches_test PRIVATE Quixote::core)
   add_test(NAME sort_many_batches COMMAND sort_many_batches_test)
   set_tests_properties(sort_many_batches PROPERTIES LABELS core)
+  add_executable(open_results_test tests/native/open_results_test.cc)
+  target_include_directories(open_results_test PRIVATE src tests/support)
+  target_link_libraries(open_results_test PRIVATE Quixote::core)
+  add_test(NAME open_results COMMAND open_results_test)
+  set_tests_properties(open_results PROPERTIES LABELS core TIMEOUT 60 PROCESSORS 4)
   add_executable(query_alone_test tests/native/query_alone_test.cc)
   target_include_directories(query_alone_test PRIVATE src tests/support)
   target_link_libraries(query_alone_test PRIVATE Quixote::core)
@@ -1518,6 +1553,11 @@ if(BUILD_TESTING)
   target_link_libraries(early_partition_test PRIVATE Quixote::core)
   add_test(NAME early_partition COMMAND early_partition_test)
   set_tests_properties(early_partition PROPERTIES LABELS core TIMEOUT 20)
+  add_executable(own_tables_test tests/native/own_tables_test.cc)
+  target_include_directories(own_tables_test PRIVATE src tests/support)
+  target_link_libraries(own_tables_test PRIVATE Quixote::core)
+  add_test(NAME own_tables COMMAND own_tables_test)
+  set_tests_properties(own_tables PROPERTIES LABELS core TIMEOUT 20)
   add_executable(group_merge_test tests/native/group_merge_test.cc)
   target_include_directories(group_merge_test PRIVATE src tests/support)
   target_link_libraries(group_merge_test PRIVATE Quixote::core)

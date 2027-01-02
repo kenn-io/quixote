@@ -1,0 +1,261 @@
+# A NULL without a type takes the type of what it meets, also if it comes out of a CASE, a || or an aggregate.
+statement ok
+CREATE TABLE t (a INTEGER, b INTEGER)
+
+statement count 3
+INSERT INTO t VALUES (1, 10), (2, 20), (2, 5)
+
+query rowsort
+SELECT DATE '2024-01-01' AS d UNION ALL SELECT CASE WHEN a > 1 THEN NULL END FROM t
+----
+d date32
+2024-01-01
+NULL
+NULL
+NULL
+
+query rowsort
+SELECT 'x' AS s UNION ALL SELECT CASE WHEN a IN (1, 7) OR b IS NULL THEN NULL ELSE CASE WHEN NOT (b > 5) THEN NULL END END FROM t WHERE a = 1
+----
+s utf8
+x
+NULL
+
+query rowsort
+SELECT [1, 2] AS l UNION ALL SELECT n FROM (SELECT CASE WHEN true THEN NULL END AS n)
+----
+l list<item: int64>
+[1, 2]
+NULL
+
+# One arm with a type is enough to keep it.
+statement error Type
+SELECT DATE '2024-01-01' UNION ALL SELECT CASE WHEN a > 1 THEN NULL ELSE a END FROM t
+----
+incompatible SQL types: date32 and int32
+
+query
+SELECT 1 IN (NULL || NULL, 2) AS i, (NULL || NULL || 'x')::VARCHAR AS s, CASE WHEN a = 1 THEN 1 ELSE NULL || NULL END AS n, 1 + (NULL || NULL) AS p FROM t WHERE a = 1
+----
+i boolean  s utf8  n int64  p int64
+NULL       NULL    1        NULL
+
+query
+SELECT coalesce(NULL || NULL, 3) AS n, coalesce(NULL || NULL, 'x') AS s, coalesce(NULL || NULL, DATE '2024-01-01') AS d
+----
+n int64  s utf8  d date32
+3        x       2024-01-01
+
+query rowsort
+SELECT 'x' AS s UNION ALL SELECT CASE WHEN a IN (b, 7) OR CAST(b AS VARCHAR) = '5' THEN NULL END FROM t WHERE a = 1
+----
+s utf8
+x
+NULL
+
+# What gives it a type still computes the condition, and so a condition that fails is not passed over.
+statement error Invalid
+SELECT DATE '2024-01-01' UNION ALL SELECT CASE WHEN a % (a - 1) = 0 THEN NULL END FROM t
+----
+division by zero
+
+# DuckDB does not compute this one.
+skipif duckdb
+statement error Invalid
+SELECT coalesce(n, DATE '2024-01-01') FROM (SELECT CASE WHEN a % (a - 1) = 0 THEN NULL END AS n FROM t) s
+----
+division by zero
+
+statement error Invalid
+WITH s AS (SELECT CASE WHEN a % (a - 1) = 0 THEN NULL END AS n FROM t) SELECT n FROM s UNION ALL SELECT NULL UNION ALL SELECT 'x'
+----
+division by zero
+
+statement error Invalid
+SELECT n FROM (SELECT CASE WHEN a % (a - 1) = 0 THEN NULL END AS n FROM t) s JOIN (SELECT 'x' AS n) u USING (n)
+----
+division by zero
+
+# In the rows of a subquery, whether it reads the query around it or not.
+statement error Invalid
+SELECT 1 IN (SELECT CASE WHEN a % (a - 1) = 0 THEN NULL END FROM t)
+----
+division by zero
+
+statement error Invalid
+SELECT 'x' = ANY (SELECT CASE WHEN t.a % (t.a - t.a) = 0 THEN NULL END FROM t WHERE t.a >= o.a) FROM t o
+----
+division by zero
+
+# A subquery that gives one value for each row of the query around it has no type either, with and without an aggregate.
+query
+SELECT o.b, coalesce((SELECT CASE WHEN u.b > 1 THEN NULL END FROM t u WHERE u.b = o.b), DATE '2024-01-01') AS d, coalesce((SELECT CASE WHEN count(*) > 9 THEN NULL END FROM t u WHERE u.b < o.b), 'none') AS s FROM t o ORDER BY o.b
+----
+b int32  d date32    s utf8
+5        2024-01-01  none
+10       2024-01-01  none
+20       2024-01-01  none
+
+query
+SELECT typeof(NULL || NULL) = typeof(NULL) AS same, typeof(from_hex(NULL)) AS hex
+----
+same boolean  hex utf8
+true          BLOB
+
+# In both parts of a recursion.
+statement error Invalid
+WITH RECURSIVE r AS (SELECT CASE WHEN a % (a - a) = 0 THEN NULL END AS x, 1 AS n FROM t UNION ALL SELECT 'x', n + 1 FROM r WHERE n < 2) SELECT * FROM r
+----
+division by zero
+
+statement error Invalid
+WITH RECURSIVE r AS (SELECT 'x' AS x, 1 AS n UNION ALL SELECT CASE WHEN n % (n - n) = 0 THEN NULL END, n + 1 FROM r WHERE n < 2) SELECT * FROM r
+----
+division by zero
+
+# A key of a grouping has no type either.
+query rowsort
+SELECT CASE WHEN a > 1 THEN NULL END AS x, count(*) AS n FROM t GROUP BY x UNION ALL SELECT 'x', 1 UNION ALL SELECT NULL || NULL AS x, count(*) FROM t GROUP BY x
+----
+x utf8  n int64
+NULL    3
+NULL    3
+x       1
+
+query rowsort
+SELECT NULL AS x FROM t GROUP BY ROLLUP (x) UNION ALL SELECT DATE '2024-01-01'
+----
+x date32
+2024-01-01
+NULL
+NULL
+
+# In the VALUES of another type, and for a row that no condition drops.
+statement error Invalid
+SELECT x FROM (VALUES (CASE WHEN 1 % 0 = 0 THEN NULL END), (NULL)) v(x) UNION ALL SELECT DATE '2024-01-01'
+----
+division by zero
+
+# The absolute value of a NULL is a whole number, and so // stays a division of whole numbers.
+query
+SELECT 7 // coalesce(abs(NULL), 3) AS a, 7 // coalesce(abs(NULL::DOUBLE), 3) AS d
+----
+a int64  d float64
+2        2.3333333333333335
+
+# An aggregate has the same type with OVER as without.
+query
+SELECT typeof(min(NULL) OVER ()) = typeof(min(NULL)) AS low, typeof(max(NULL) OVER ()) = typeof(max(NULL)) AS high
+----
+low boolean  high boolean
+true         true
+
+# An aggregate of the query around a subquery has one value there, so the subquery can group by it.
+query
+SELECT a, count(*) AS n FROM t o GROUP BY a HAVING 15 < (SELECT max(o.b) FROM t WHERE t.a = 1 GROUP BY 1) ORDER BY a
+----
+a int32  n int64
+2        2
+
+statement error Invalid
+SELECT max(b) FROM t GROUP BY 1
+----
+GROUP BY cannot reference an aggregate or window expression
+
+# Without anything that gives them a type, they are an INTEGER, like NULL itself. DuckDB has a type of its own for them.
+skipif duckdb
+query
+SELECT NULL AS a, NULL || NULL AS b, CASE WHEN a > 9 THEN NULL END AS c FROM t WHERE a = 1
+----
+a int32  b int32  c int32
+NULL     NULL     NULL
+
+# A column of bare NULLs is an INTEGER where nothing else gives it a type, whatever computes it. abs() makes a BIGINT of it in DuckDB.
+skipif duckdb
+query
+SELECT typeof(sum(n)) = typeof(sum(i)) AS s, typeof(min(abs(n))) = typeof(min(abs(i))) AS a, typeof(min(n)) = typeof(min(i)) AS m, typeof(median(n)) = typeof(median(i)) AS d
+FROM (SELECT CASE WHEN a > 1 THEN NULL END AS n, NULL::INTEGER AS i FROM t) s
+----
+s boolean  a boolean  m boolean  d boolean
+true       true       true       true
+
+# As the key of a join, also where only the rows without a partner are left.
+query
+SELECT k::VARCHAR AS k, a FROM (SELECT CASE WHEN a > 0 THEN NULL END AS k, a FROM t) l LEFT JOIN (SELECT 'x' AS k, 1 AS other) r USING (k) WHERE other IS NULL ORDER BY a
+----
+k utf8  a int32
+NULL    1
+NULL    2
+NULL    2
+
+query
+SELECT k, a FROM (SELECT 1::INTEGER AS k, a FROM t) l LEFT JOIN (SELECT CASE WHEN b > 0 THEN NULL END AS k, 1 AS other FROM t) r USING (k) WHERE other IS NULL ORDER BY a
+----
+k int32  a int32
+1        1
+1        2
+1        2
+
+# A column that stays a bare NULL in all rounds of a recursion has no type outside of it either.
+query
+WITH RECURSIVE r AS (SELECT 1 AS n, NULL AS x, NULL AS y UNION ALL SELECT n + 1, x, NULL FROM r WHERE n < 2)
+SELECT x, y FROM r UNION ALL SELECT DATE '2024-01-01', 'text' ORDER BY x NULLS FIRST
+----
+x date32    y utf8
+NULL        NULL
+NULL        NULL
+2024-01-01  text
+
+statement error Invalid
+WITH RECURSIVE r AS (SELECT 1 AS n, NULL AS x UNION ALL SELECT n + 1, CASE WHEN n // (n - 2) > 99 THEN x END FROM r WHERE n < 4) SELECT x FROM r UNION ALL SELECT 'a'
+----
+division by zero
+
+# A text in quotes takes every type that x could have, and is a value all the same. The NULL of x goes on to y one round later. DuckDB has
+# no such column to put a value into.
+skipif duckdb
+query
+WITH RECURSIVE r AS (SELECT 1 AS n, NULL AS x, NULL AS y, NULL AS z UNION ALL SELECT n + 1, coalesce(x, '7'), x, z FROM r WHERE n < 3) SELECT x, y, z FROM r UNION ALL SELECT 8, 9, DATE '2024-01-01' ORDER BY x NULLS FIRST, y NULLS FIRST
+----
+x int64  y int64  z date32
+NULL     NULL     NULL
+7        NULL     NULL
+7        7        NULL
+8        9        2024-01-01
+
+# Columns that take the NULL of each other, in both directions and in a circle.
+query
+WITH RECURSIVE r AS (SELECT 1 AS n, NULL AS a, NULL AS b, NULL AS c, NULL AS d UNION ALL SELECT n + 1, b, NULL, d, c FROM r WHERE n < 3)
+SELECT a, b, c, d FROM r UNION ALL SELECT DATE '2024-01-01', 'text', true, 0.5::DOUBLE ORDER BY a NULLS FIRST
+----
+a date32    b utf8  c boolean  d float64
+NULL        NULL    NULL       NULL
+NULL        NULL    NULL       NULL
+NULL        NULL    NULL       NULL
+2024-01-01  text    true       0.5
+
+# Only a DATE fits to y, so later types for it are errors. That says nothing about x.
+skipif duckdb
+query
+WITH RECURSIVE r AS (SELECT 1 AS n, NULL AS x, NULL AS y UNION ALL SELECT n + 1, x, coalesce(y, DATE '2024-01-01' + 1) FROM r WHERE n < 3)
+SELECT x, y FROM r UNION ALL SELECT 'text', NULL ORDER BY x NULLS FIRST, y NULLS FIRST
+----
+x utf8  y date32
+NULL    NULL
+NULL    2024-01-02
+NULL    2024-01-02
+text    NULL
+
+# The rounds can need another type for such a column. Outside of them it is a NULL like any other.
+query
+WITH RECURSIVE r AS (SELECT 1 AS n, NULL AS x UNION ALL SELECT n + 1, x || NULL FROM r WHERE n < 2) SELECT n, coalesce(abs(x), 3) AS a FROM r ORDER BY n
+----
+n int64  a int64
+1        3
+2        3
+
+# One that a round gives a value has the type of that.
+statement error Type
+WITH RECURSIVE r AS (SELECT 1 AS n, NULL AS x UNION ALL SELECT n + 1, coalesce(x, n) FROM r WHERE n < 2) SELECT x FROM r UNION ALL SELECT DATE '2024-01-01'
+----
+incompatible SQL types

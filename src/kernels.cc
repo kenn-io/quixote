@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: MIT
 #include "cast_text.h"
-#include "growth_room.h"
 #include "kernels_visit.h"
 #include "expression_reuse.h"
 #include "list_apply.h"
 #include "list_join.h"
 #include "list_order.h"
 #include "list_reduce.h"
+#include "nested_text.h"
 #include "list_search.h"
 #include "list_series.h"
 #include "map_pack.h"
@@ -99,28 +99,12 @@ int64_t StringPool::Insert(std::string_view text, size_t hash, size_t slot) {
 }
 
 size_t StringPool::GrowthBytes(size_t count) const {
-  if (!count) return 0;
   // Pages and blocks never move, but the lists of them and the slots do. What
   // doubles more than once ends beside the last one it replaced.
-  const auto need_pages = (size_ + count + kPageSize - 1) / kPageSize;
-  size_t bytes = 0;
-  if (pages_.size() <= 1) {
-    const size_t cap = pages_.empty() ? 0 : pages_[0].capacity();
-    const size_t first_need = std::min<size_t>(size_ + count, kPageSize);
-    if (first_need > cap) {
-      const auto [last, before] = GrowVector(cap, first_need);
-      bytes += (last + before - cap) * sizeof(Entry);
-    }
-  }
-  const auto extra_pages = need_pages > std::max<size_t>(1, pages_.size())
-      ? need_pages - std::max<size_t>(1, pages_.size())
-      : 0;
-  bytes += extra_pages * kPageSize * sizeof(Entry);
-  if (need_pages > pages_.capacity()) bytes += 3 * need_pages * sizeof(pages_[0]);
-  if (blocks_.size() + count > blocks_.capacity()) bytes += 3 * (blocks_.size() + count) * sizeof(blocks_[0]);
+  const auto pages = count / kPageSize + 2;
+  size_t bytes = pages * kPageSize * sizeof(Entry);
+  bytes += 3 * (pages_.size() + pages) * sizeof(pages_[0]) + 3 * (blocks_.size() + count) * sizeof(blocks_[0]);
   if (indexed_ + count >= slots_.size() / 8 * 5) bytes += 6 * (indexed_ + count) * sizeof(slots_[0]);
-  // Copy() rounds a new shared block up to double the last block (capped at kLastBlock).
-  bytes += blocks_.empty() ? kFirstBlock : std::min(kLastBlock, 2 * blocks_.back().size());
   return bytes;
 }
 
@@ -223,6 +207,7 @@ std::string FailureMessage(const BoundExpr& expr) {
   if (expr.op == Op::Replace) return "replacement text exceeds the output offset limit";
   if (expr.op == Op::ListReduce)
     return expr.type.integer_bits() || expr.type.is_duration() ? kIntegerSumOverflow : expr.type.has_byte_offsets() ? "joined text exceeds the output offset limit" : "decimal sum overflow";
+  if (expr.op == Op::FormatNested) return "the text of a nested value exceeds the output offset limit";
   if (expr.op == Op::Cast) return "cast overflow: a value does not fit " + expr.type.ToString();
   if (expr.op == Op::ParseInteger || expr.op == Op::ParseFloat32 || expr.op == Op::ParseTemporal ||
       expr.op == Op::ParseDecimal || expr.op == Op::ParseBoolean)
@@ -293,7 +278,7 @@ void ThrowFailure(KernelScratch& scratch, const BoundExpr& expr, std::span<const
     // Without a single cause, as when two operands that are both used fail, name the first.
     if (!first) {
       if (failed->op == Op::MapPack) ThrowAt(*place, ErrorCode::Invalid, MapFailure(scratch, *failed, batch, begin, count, row));
-      const bool too_long = failed->op == Op::Concat || failed->op == Op::Replace || (failed->op == Op::ListReduce && failed->type.has_byte_offsets());
+      const bool too_long = failed->op == Op::Concat || failed->op == Op::Replace || failed->op == Op::FormatNested || (failed->op == Op::ListReduce && failed->type.has_byte_offsets());
       ThrowAt(*place, too_long ? ErrorCode::ResourceLimit : ErrorCode::Invalid, FailureMessage(*failed));
     }
     failed = cause ? cause : first;
@@ -640,6 +625,7 @@ Vector Compute(KernelScratch& scratch, const BoundExpr& expr, std::span<const Co
   // A map is stored as the list of its entries.
   if (expr.op == Op::MapEntries) return Evaluate(scratch, *expr.left, batch, begin, count, selection);
   if (expr.op == Op::ListReduce) return ReduceLists(scratch, slot, expr, batch, begin, count, selection);
+  if (expr.op == Op::FormatNested) return FormatNested(scratch, slot, expr, batch, begin, count, selection);
   if (expr.op == Op::ListPosition || expr.op == Op::ListAny) return SearchLists(scratch, slot, expr, batch, begin, count, selection);
   if (expr.op >= Op::StructPack || expr.type.is_nested() ||
       ComparesNested(expr))

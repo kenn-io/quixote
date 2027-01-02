@@ -621,6 +621,17 @@ def test_insert_parameters_take_destination_types(conn):
         schema_handle = stmt.execute_schema()
         assert pa.Schema._import_from_c(schema_handle.address).names == ["Count"]
         assert stmt.execute_update() == 1
+def test_a_parameter_inside_of_a_value_takes_its_type_from_the_other_query_of_a_union():
+    with qadbc.connect() as connection, connection.cursor() as cur:
+        for sql, kind, value, rows in (
+                ("SELECT [?] AS l UNION ALL SELECT ['x']", pa.string(), "p", [(["p"],), (["x"],)]),
+                ("SELECT {'a': 1.5::DOUBLE} AS r UNION ALL SELECT r FROM (SELECT {'a': ?} AS r) q", pa.float64(), 2.0, [({"a": 1.5},), ({"a": 2.0},)]),
+                ("SELECT [?] AS l UNION ALL SELECT [NULL]", pa.int32(), 3, [([3],), ([None],)])):
+            assert cur.adbc_prepare(sql).types == [kind], sql
+            cur.execute(sql, (value,))
+            assert cur.fetchall() == rows, sql
+
+
 def test_parameter_inference_with_folded_constants_and_case_unions(conn):
     with conn.cursor() as cur:
         # Unresolved CASE/VALUES parameter branches keep their untyped status during
@@ -637,6 +648,17 @@ def test_parameter_inference_with_folded_constants_and_case_unions(conn):
             assert unbound_schema == pa.schema([("a", pa.string())])
             cur.execute(sql, pa.record_batch([pa.array(["hi"])], names=["p"]))
             assert cur.fetchall() == [("hi",), ("ok",)]
+
+        # Two bare NULLs beside || have no type, also if the statement has a parameter elsewhere. A parameter there is a text.
+        for sql, types, value in (("SELECT coalesce(NULL || NULL, 3) AS a, CAST($1 AS INTEGER) AS b", [pa.int64(), pa.int32()], 7),
+                                  ("SELECT $1 || NULL AS a, coalesce($1 || NULL, 'x') AS b", [pa.string(), pa.string()], None)):
+            stmt = cur.adbc_statement
+            stmt.set_sql_query(sql)
+            schema_handle = stmt.execute_schema()
+            assert [f.type for f in pa.Schema._import_from_c(schema_handle.address)] == types
+            assert cur.adbc_prepare(sql).field(0).type == (pa.string() if value is None else pa.int32())
+            cur.execute(sql, pa.record_batch([pa.array([value], pa.string() if value is None else pa.int32())], names=["p"]))
+            assert [f.type for f in cur.fetch_arrow_table().schema] == types
 
         # Parameter-free constants still fold during inference so unbound schemas
         # match bound execution, while parameter-dependent expressions stay unfolded.

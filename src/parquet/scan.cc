@@ -750,6 +750,20 @@ struct Context {
   uint64_t starting = 0;
   ReaderNeeds needs;
   std::optional<uint32_t> rests;
+  bool ended = false;
+  // Nothing more comes from here. A sort or a join further up can need the memory long before the query ends.
+  void LetGo(const std::shared_ptr<QueryBudget>& budget) {
+    const auto empty = [](auto&... lists) { (std::remove_reference_t<decltype(lists)>(lists.get_allocator()).swap(lists), ...); };
+    decoder = ZstdDecoder(budget);
+    empty(columns, chunks, needed_all, levels, indices, position_matches, mask, answers, entry_pauses, new_entries, passing_entries, unused_mask,
+          candidates, filters, output, entries, tellable, summary.extremes, summary.present);
+    key = key_values = {};
+    selection.reset();
+    located.reset();
+#if defined(__APPLE__)
+    group_buffer = {};
+#endif
+  }
 #if defined(__APPLE__)
   bool initial_prepare = true, range_read = false, has_body = false;
   MutableBuffer group_buffer;
@@ -962,6 +976,7 @@ class State final : public ScanState {
     return !counted_.empty() && column.null_count == 0 ? counted_[slot].get() : nullptr;
   }
   uint32_t settled_rows_ = 0;  // The largest batch.
+  std::atomic<size_t> ended_{0};  // How many contexts have let go.
   size_t SelectEntries(Context&, size_t filter, size_t active, ScanWork&);
   SelectedPrefix SelectWithEntries(Context&, uint32_t count, SelectedPrefix, ScanWork&);
   bool errors_wait_ = false;  // Whether a predicate that can fail has others behind it.
@@ -1127,9 +1142,13 @@ struct BoundMetadata {
     std::vector<TableFile> table_files;
     for (size_t f = 0; f < files.size(); ++f)
       table_files.push_back(table ? TableFile{files[f].first, &inputs[f].values, inputs[f].field_ids.get(), f} : TableFile{files[f].first});
+    const auto& filename = options.filename_column;
     const auto decode = [&](std::vector<Footer> some, std::optional<std::vector<std::string>> names, const TableColumns* as,
                             bool each_whole = false) {
-      return DecodeFooters(std::move(some), std::move(names), ledger, share, as, table_files, options.binary_as_string, each_whole);
+      const bool named = !filename.empty() && !each_whole;
+      for (size_t f = 0; f < files.size(); ++f) table_files[f].path = named ? &inputs[f].path : nullptr;
+      return DecodeFooters(std::move(some), std::move(names), ledger, share, as, table_files, options.binary_as_string, each_whole,
+                           named ? filename : std::string{});
     };
     std::vector<FileMetadata> decoded;
     // The types and rules for NULL of all files. False if a column has none for all. `noted` has the same types, but lengths of time
@@ -1137,9 +1156,29 @@ struct BoundMetadata {
     const auto join = [&](const TableColumns* as) {
       data.schema = as ? as->schema() : decoded.front().schema;
       data.unread = as ? nullptr : decoded.front().unread;
+      if (as && !filename.empty()) data.schema.fields.push_back(decoded.front().schema.fields.back());
       std::vector<Type> noted;
       for (const auto& field : data.schema.fields) noted.push_back(field.type);
-      for (const auto& file : decoded)
+      std::shared_ptr<UnreadColumns> merged_unread;
+      for (const auto& file : decoded) {
+        if (!as) {
+          if (bool(data.unread) != bool(file.unread)) return false;
+          if (data.unread) {
+            if (data.unread->size() != file.unread->size()) return false;
+            for (size_t u = 0; u < data.unread->size(); ++u) {
+              const auto& cur = (*data.unread)[u];
+              const auto& other = (*file.unread)[u];
+              if (cur.place != other.place || cur.name != other.name || cur.type != other.type) return false;
+              if (!cur.nullable && other.nullable) {
+                if (!merged_unread) {
+                  merged_unread = std::make_shared<UnreadColumns>(*data.unread);
+                  data.unread = merged_unread;
+                }
+                (*merged_unread)[u].nullable = true;
+              }
+            }
+          }
+        }
         for (size_t c = 0; c < data.schema.fields.size(); ++c) {
           auto& field = data.schema.fields[c];
           const auto& other = file.schema.fields[c];
@@ -1150,6 +1189,7 @@ struct BoundMetadata {
           field.type = std::move(*type);
           noted[c] = std::move(*length);
         }
+      }
       return true;
     };
     std::exception_ptr differs;
@@ -1172,6 +1212,15 @@ struct BoundMetadata {
       decoded = decode(std::move(footers), std::move(names), all ? &*all : nullptr);
       if (!join(all ? &*all : nullptr)) throw EngineError(ErrorCode::Internal, "Parquet files have other types than before");
       data.unread = columns || common.left_out.empty() ? nullptr : std::make_shared<const UnreadColumns>(std::move(common.left_out));
+    }
+    if (!filename.empty()) {
+      const auto check = [&](const std::string& column) {
+        if (FoldAscii(column) == FoldAscii(filename))
+          throw EngineError(ErrorCode::Invalid, "the column for the names of the files cannot be '" + filename + "', because the files have a column '" +
+                                                    column + "'. Give it another name, as in filename => 'path'");
+      };
+      for (size_t c = 0; c + 1 < data.schema.fields.size(); ++c) check(data.schema.fields[c].name);
+      if (data.unread) for (const auto& column : *data.unread) check(column.name);
     }
     parts.reserve(inputs.size());
     uint64_t ordinal = 0;
@@ -3998,7 +4047,14 @@ ScanResult State::ReadNext(QueryState& query, std::size_t index, uint64_t max_ro
         if (part->range && caller_may_stop_) query.BeginsPart();
         if (part->range && !NextPart(false).range) query.Wake();  // Those that are too many can finish now.
       }
-      if (!part->range) return {ScanStatus::Finished, {}, 0};
+      if (!part->range) {
+        if (!std::exchange(context.ended, true)) {
+          context.LetGo(budget_);
+          // All contexts have the same of these. Whoever has ended does not look at them any more.
+          if (ended_.fetch_add(1, std::memory_order_acq_rel) + 1 == contexts_.size()) settled_.clear();
+        }
+        return {ScanStatus::Finished, {}, 0};
+      }
     } while (!context.end);
     if (context.located && (context.located != context.group || !context.split)) {
       context.located.reset();
@@ -5648,7 +5704,7 @@ std::shared_ptr<ScanPlan> MakeScan(const std::vector<ScanFile>& files, std::shar
   if (!(table && table->by_id()) && std::ranges::any_of(files, [](const auto& f) { return f.field_ids != nullptr; }))
     throw EngineError(ErrorCode::Invalid, "ParquetFile::field_ids needs ParquetColumn::field_ids in ParquetScanOptions");
   // A single file gives the scan its schema otherwise.
-  const auto plan = files.size() > 1 || table ? std::make_shared<Plan>(files, ledger, std::move(columns), share, table, options) :
+  const auto plan = files.size() > 1 || table || !options.filename_column.empty() ? std::make_shared<Plan>(files, ledger, std::move(columns), share, table, options) :
       std::make_shared<Plan>(file ? file : OpenFile(path), ledger, columns, share, options.binary_as_string);
   plan->range_rows = range_rows;
   size_t ranges = 0;
@@ -5783,8 +5839,9 @@ void RegisterExpandedParquet(Session& session, std::string name, std::vector<std
   if (expanded.empty()) throw EngineError(ErrorCode::Invalid, "RegisterParquet requires at least one path");
   EnableParquetSql(session);
   // First what can fail without harm. Once the name reads the new files, this must not throw.
-  const auto schema = OpenAndKeepParquet(session, expanded)->schema();
-  detail::CatalogAccess::RegisterFileEntry(session, "parquet", std::move(name), std::move(expanded), schema, false, primary_key);
+  const auto scan = OpenAndKeepParquet(session, expanded);
+  detail::CatalogAccess::RegisterFileEntry(session, "parquet", std::move(name), std::move(expanded), scan->schema(),
+                                           false, primary_key, scan->unread());
 }
 
 }  // namespace

@@ -72,7 +72,9 @@ with SQL, returning two rows: west with 200 and east with 120.
   write succeeds. `sink_vortex` and its alias `write_vortex` refuse to replace an
   existing file unless you pass `overwrite=True`. In SQL,
   `COPY (SELECT * FROM sales) TO 'out.vortex' (FORMAT VORTEX)` replaces it, unless you add
-  `OVERWRITE false`. Vortex chooses its own encodings. `COPY` rejects a `COMPRESSION` option.
+  `OVERWRITE false`. The file has the permissions that a
+  [Parquet file](parquet.md) would have: the usual ones if it is new, and those of the old
+  file if it replaces one. Vortex chooses its own encodings. `COPY` rejects a `COMPRESSION` option.
 
 ## What the scan can skip
 

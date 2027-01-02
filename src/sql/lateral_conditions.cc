@@ -85,7 +85,7 @@ void WriteInside(PlannerState& st, Output& output, const ExprAst& item, const st
       const auto value = BindExpr(st, item, {});
       column.type = value.type;
       column.whole = value.whole;
-      column.untyped_null = value.is_untyped_null && IsPureUntypedNullExpr(value.expr);
+      column.untyped_null = value.is_untyped_null;
     } catch (const EngineError&) {  // comes again when the subquery is planned
       return;
     }

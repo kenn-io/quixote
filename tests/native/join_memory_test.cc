@@ -353,12 +353,13 @@ void MoreMemoryNeverFails(const std::filesystem::path& disk) {
   }
 }
 
-// The memory of a query that says no to one large request, and until the step ends to all others that are not smaller.
+// The memory of a query that says no to one large request, and until the step ends to all others that are not smaller, or to this one only.
 struct Refusing final : BudgetState {
   using BudgetState::BudgetState;
   std::optional<uint64_t> Reserve(uint64_t bytes, bool optional) override {
-    if (bytes >= 20'000 && ++asked == refused) too_much = bytes;
-    if (bytes >= too_much) {
+    const bool now = bytes >= least && ++asked == refused;
+    if (now && !once) too_much = bytes;
+    if (now || bytes >= too_much) {
       if (++times > 100) throw std::logic_error("the step asks for as much again and again");
       if (optional) return {};
       throw EngineError(ErrorCode::ResourceLimit, "refused by the test");
@@ -366,7 +367,57 @@ struct Refusing final : BudgetState {
     return BudgetState::Reserve(bytes, optional);
   }
   size_t asked = 0, refused = 0, times = 0;
-  uint64_t too_much = UINT64_MAX;
+  uint64_t least = 20'000, too_much = UINT64_MAX;
+  bool once = false;
+};
+
+// What a query over tables "a" and "b" gives, in a chosen order of its steps, if its memory says no to large request number `refused`.
+using MakeQuery = std::function<Query(Session&)>;
+struct Refusals {
+  Table a, b;
+  uint64_t limit = 64 << 20, least = 20'000;  // From how many bytes on a request is large.
+  bool once = false;
+  std::filesystem::path disk = {};
+  struct Result {
+    std::vector<std::string> rows = {};
+    size_t asked = 0;
+    bool failed = false;
+  };
+  Result Run(const std::string& sql, size_t refused = 0) const { return Run([&](Session& session) { return session.Sql(sql); }, refused); }
+  Result Run(const MakeQuery& make, size_t refused = 0) const {
+    Result out;
+    const auto [runtime, order] = ChosenOrder::Make({3, 1, 256 << 20, disk});
+    {
+      Session session(runtime, 64 << 20);
+      session.RegisterTable("a", a);
+      session.RegisterTable("b", b);
+      const auto output = std::make_shared<OutputState>();
+      auto invoke = PrepareQuery(QueryAccess::Data(make(session)), output, true, 3, limit).invoke;
+      std::shared_ptr<Refusing> state;
+      const auto query = RuntimeAccess::Start(session, [&, invoke = std::move(invoke)](QueryState& query, size_t index) mutable {
+        if (output->table) return InvokeResult::Finished;
+        if (!state) {
+          auto& own = const_cast<std::shared_ptr<BudgetState>&>(query.budget()->state());
+          state = std::make_shared<Refusing>(own->ledger, limit, own->reservation.load());
+          state->refused = refused, state->least = least, state->once = once;
+          own = state;
+        }
+        const auto result = invoke(query, index);
+        state->too_much = UINT64_MAX;
+        if (!output->table) return result;
+        query.Wake();
+        return InvokeResult::Finished;
+      }, limit, [output] { output->Fail(); }, 3);
+      order->RunAll();
+      try { query->Wait(); } catch (const EngineError& error) { out.failed = error.code() == ErrorCode::ResourceLimit; CHECK(out.failed); }
+      out.asked = state->asked;
+      if (output->table) for (const auto& batch : output->table->batches()) for (uint64_t row = 0; row < batch.num_rows(); ++row) out.rows.push_back(ShowRow(batch, row));
+      output->table.reset();
+    }
+    CHECK(runtime->stats().working_live_bytes == 0);
+    std::ranges::sort(out.rows);
+    return out;
+  }
 };
 
 // A join plans how many rows its next batch has by what is free when it begins with a range. Another stage can take that before the
@@ -375,53 +426,107 @@ void FewerRowsIfMemoryIsRefused() {
   Session tables(MakeTestRuntime({1, 1, 256 << 20}), 64 << 20);
   const auto left = tables.Sql("SELECT range AS i, range % 500 AS k, repeat('left ', 20) || range AS t FROM range(6000)").Collect();
   const auto right = tables.Sql("SELECT range AS k, range * 3 AS n, repeat('right ', 10) || range AS u FROM range(500)").Collect();
-  const auto run = [&](const std::string& sql, size_t refused, size_t& asked, bool& failed) {
-    const auto [runtime, order] = ChosenOrder::Make({3, 1, 256 << 20});
-    std::vector<std::string> rows;
-    {
-      Session session(runtime, 64 << 20);
-      session.RegisterTable("a", left);
-      session.RegisterTable("b", right);
-      const auto output = std::make_shared<OutputState>();
-      auto invoke = PrepareQuery(QueryAccess::Data(session.Sql(sql)), output, true, 3, 64 << 20).invoke;
-      std::shared_ptr<Refusing> state;
-      const auto query = RuntimeAccess::Start(session, [&, invoke = std::move(invoke)](QueryState& query, size_t index) mutable {
-        if (output->table) return InvokeResult::Finished;
-        if (!state) {
-          auto& own = const_cast<std::shared_ptr<BudgetState>&>(query.budget()->state());
-          state = std::make_shared<Refusing>(own->ledger, 64 << 20, own->reservation.load());
-          state->refused = refused;
-          own = state;
-        }
-        const auto result = invoke(query, index);
-        state->too_much = UINT64_MAX;
-        if (!output->table) return result;
-        query.Wake();
-        return InvokeResult::Finished;
-      }, {}, [output] { output->Fail(); }, 3);
-      order->RunAll();
-      try { query->Wait(); } catch (const EngineError& error) { failed = error.code() == ErrorCode::ResourceLimit; CHECK(failed); }
-      asked = state->asked;
-      if (output->table) for (const auto& batch : output->table->batches()) for (uint64_t row = 0; row < batch.num_rows(); ++row) rows.push_back(ShowRow(batch, row));
-      output->table.reset();
-    }
-    CHECK(runtime->stats().working_live_bytes == 0);
-    std::ranges::sort(rows);
-    return rows;
-  };
+  const Refusals join{left, right};
   // The condition needs columns of both sides, so the join copies them for each pair, and again for its result.
   const std::string sql = "SELECT a.i, a.t, b.u FROM a LEFT JOIN b ON a.k = b.k AND a.i > b.n";
-  size_t asked = 0, again = 0, failures = 0;
-  bool failed = false;
-  const auto usual = run(sql, 0, asked, failed);
-  CHECK(!failed && usual.size() == 6000 && asked > 6);
-  for (size_t refused = 1; refused <= asked; ++refused) {
-    bool ended = false;
-    const auto rows = run(sql, refused, again, ended);
-    CHECK(ended || rows == usual);
-    failures += ended;
+  const auto usual = join.Run(sql);
+  CHECK(!usual.failed && usual.rows.size() == 6000 && usual.asked > 6);
+  size_t failures = 0;
+  for (size_t refused = 1; refused <= usual.asked; ++refused) {
+    const auto got = join.Run(sql, refused);
+    CHECK(got.failed || got.rows == usual.rows);
+    failures += got.failed;
   }
-  CHECK(failures <= asked / 3);  // The index of the build side, for example, is needed as a whole.
+  CHECK(failures <= usual.asked / 3);  // The index of the build side, for example, is needed as a whole.
+}
+
+// With little memory, a join writes its rows to disk in many small pieces. It reads as many of them at once as make a batch of a useful
+// size, and not each one with a read that is much larger than the piece.
+void ReadsManySmallPieces(const std::filesystem::path& disk) {
+  Session tables(MakeTestRuntime({1, 1, 256 << 20}), 64 << 20);
+  const std::string text = " CASE WHEN range % 11 > 0 THEN 'text ' || range % 977 END AS ";
+  const Refusals join{.a = tables.Sql("SELECT range AS i, CASE WHEN range % 13 > 0 THEN range * 7919 % 5003 END AS k," + text + "t FROM range(30000)").Collect(),
+                      .b = tables.Sql("SELECT range * 3 AS k," + text + "u FROM range(12000)").Collect(), .limit = 800 << 10, .least = 1000, .once = true, .disk = disk};
+  const auto runtime = MakeTestRuntime({1, 1, 256 << 20, disk});
+  Session session(runtime, join.limit);
+  session.RegisterTable("a", join.a);
+  session.RegisterTable("b", join.b);
+  // The rows would take memory of their own.
+  const auto sums = [](const std::string& type) {
+    return "SELECT count(*), sum(i), count(t), sum(length(t)), count(u), sum(length(u)), sum(i * length(u)) FROM (SELECT a.i, a.t, b.u FROM a " + type + " b ON a.k = b.k) AS j";
+  };
+  for (const std::string type : {"JOIN", "LEFT JOIN", "RIGHT JOIN", "FULL JOIN"}) {
+    const auto result = session.Sql(sums(type)).Collect({.memory_limit = join.limit, .profile = true});
+    const auto in_memory = session.Sql(sums(type)).Collect({.memory_limit = 64 << 20});
+    CHECK(ShowRow(result.batches()[0], 0) == ShowRow(in_memory.batches()[0], 0));
+    uint64_t written = 0, read = 0;
+    const auto profile = *result.profile();
+    for (const auto& step : profile.operators) written += step.spill_bytes_written, read += step.spill_bytes_read;
+    std::cout << "  " << type << ": " << written << " bytes written, " << read << " read" << std::endl;
+    // One by one, it would be 15 times as much as it has written. The pieces of the build side still are read like that.
+    CHECK(written > 300'000 && read < 5 * written);
+  }
+}
+// If the build side does not fit, a join reads its left rows several times, and keeps notes of those that have a partner. With a limit it
+// stops behind the last row that anybody wants. If there is no memory to join the pieces that a read has found, it goes back and takes only
+// one. So it can stop in another place each time.
+void StopsInAnotherPlace(const std::filesystem::path& disk) {
+  Session tables(MakeTestRuntime({1, 1, 256 << 20}), 64 << 20);
+  // With so few keys, the build side cannot be divided.
+  const auto left = tables.Sql("SELECT range AS i, range % 3 AS k, 'text ' || range % 977 AS t FROM range(1500)").Collect();
+  const auto right = tables.Sql("SELECT range % 3 AS k, CASE WHEN range % 50 = 0 THEN range * 7919 % 1511 ELSE 100000 END AS n, 'text ' || range AS u FROM range(18000)").Collect();
+  static std::minstd_rand random;
+  struct Steps {
+    Steps() { join_replay_steps.refuses = [] { return random() % 3 == 0; }; }
+    ~Steps() { join_replay_steps.refuses = nullptr; }
+  } const steps;
+  for (const auto type : {JoinType::Left, JoinType::LeftSemi, JoinType::LeftAnti}) {
+    const MakeQuery make = [&](Session& session) {
+      const auto same = Col("n").Subtract(Col("i")).Modulo(Lit(int64_t{64})).Equal(Lit(int64_t{0}));
+      return QueryAccess::KeepOrder(session.FromTable(left).Join(session.FromTable(right), {"k"}, {"k"}, type, same)).Limit(100);
+    };
+    const auto expected = Refusals{.a = left, .b = right}.Run(make).rows;
+    CHECK(expected.size() == 100);
+    for (int turn = 0; turn < 2; ++turn) {
+      random.seed(unsigned(turn + 1));
+      const auto got = Refusals{.a = left, .b = right, .limit = 420 << 10, .disk = disk}.Run(make);
+      CHECK(!got.failed && got.rows == expected);
+    }
+  }
+}
+// To read many pieces at once may not take memory that the join needs. So it works with about as little as if each were read alone.
+void JoinedPiecesNeedNoMoreMemory(const std::filesystem::path& disk) {
+  Session tables(MakeTestRuntime({1, 1, 256 << 20}), 64 << 20);
+  std::string wide;
+  for (int c = 0; c < 24; ++c) wide += ", range AS w" + std::to_string(c);
+  const struct { const char* name; std::string left, right; } cases[]{
+      // Most rows have no key, and each of them gets an empty value for each of the wide columns.
+      {"no key", "SELECT CASE WHEN range % 50 = 0 THEN range % 7 END::INTEGER AS k FROM range(60000)", "SELECT (range + 7)::INTEGER AS k" + wide + " FROM range(3000)"},
+      // Eight rows have a byte on disk, and each row two bytes for the notes of whether it has a partner.
+      {"Booleans", "SELECT range % 5000 > 0 AS k FROM range(200000)", "SELECT range < 0 AS k, repeat('text ', 20) || range AS u FROM range(6000)"}};
+  for (const auto& [name, left, right] : cases) {
+    const auto a = tables.Sql(left).Collect(), b = tables.Sql(right).Collect();
+    const auto least = [&, &left = a, &right = b](bool alone) {
+      const MakeQuery make = [&](Session& session) {
+        // Nobody fills a column that is not read.
+        std::vector<Expr> reads{CountRows()};
+        for (const auto& field : right.schema().fields)
+          if (field.name != "k") reads.push_back(Col(field.name).Count().Alias(field.name));
+        return session.FromTable(left).Join(session.FromTable(right), {"k"}, {"k"}, JoinType::Left).GroupBy({Lit(int64_t{1}).Alias("one")}, reads);
+      };
+      join_replay_steps.always = true, join_replay_steps.refuses = alone ? +[] { return true; } : nullptr;
+      uint64_t less = 64 << 10, enough = 16 << 20;
+      while (enough - less > enough / 50) {
+        const auto middle = (less + enough) / 2;
+        (Refusals{.a = left, .b = right, .limit = middle, .disk = disk}.Run(make).failed ? less : enough) = middle;
+      }
+      join_replay_steps.always = false, join_replay_steps.refuses = nullptr;
+      return enough;
+    };
+    const auto one = least(true), many = least(false);
+    std::cout << "  " << name << ": " << one << " bytes with one piece at a time, " << many << " with many" << std::endl;
+    CHECK(many < one + one / 10);
+  }
 }
 }  // namespace
 
@@ -438,6 +543,9 @@ int main() {
     RUN(TheIndexTakesWhatWasSaid(disk));
     RUN(RoomOfOthersIsNotForTables(disk));
     RUN(MoreMemoryNeverFails(disk));
+    RUN(ReadsManySmallPieces(disk));
+    RUN(StopsInAnotherPlace(disk));
+    RUN(JoinedPiecesNeedNoMoreMemory(disk));
   } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';
     return 1;
