@@ -87,20 +87,27 @@ bool NumberedTexts::Grow(uint64_t more_bytes) {
 }
 
 NumberedTexts::Added NumberedTexts::Add(std::span<const New> texts, uint32_t* numbers) {
-  std::lock_guard lock(mutex_);
-  for (size_t i = 0; i < texts.size(); ++i) {
-    const auto& [text, hash] = texts[i];
-    auto number = store_ ? store_->Find(text, hash) : kNone;
-    if (number == kNone) {
+  std::fill_n(numbers, texts.size(), kNone);
+  for (;;) {
+    // At the start of a query all threads find the same texts. The first one adds them, and the others find them without the lock.
+    const auto [store, count] = known();
+    size_t missing = 0;
+    for (size_t i = 0; i < texts.size(); ++i)
+      if (numbers[i] == kNone && (!store || (numbers[i] = store->Find(texts[i].text, texts[i].hash)) == kNone)) ++missing;
+    if (!missing) return Added::All;
+    std::lock_guard lock(mutex_);
+    if (texts_ != count) continue;
+    for (size_t i = 0; i < texts.size(); ++i) {
+      if (numbers[i] != kNone) continue;
+      const auto& [text, hash] = texts[i];
       if (texts_ == most_texts_ || bytes_ + text.size() > most_bytes_) return Added::TooMany;
       if (closed_) return Added::NoMemory;
       if ((!store_ || texts_ == store_->most_texts_ || bytes_ + text.size() > store_->most_bytes_) && !Grow(text.size())) return Added::NoMemory;
-      store_->Add(text, hash, number = texts_++);
+      store_->Add(text, hash, numbers[i] = texts_++);
       bytes_ += text.size();
     }
-    numbers[i] = number;
+    return Added::All;
   }
-  return Added::All;
 }
 
 void NumberedTexts::GiveBack() noexcept {

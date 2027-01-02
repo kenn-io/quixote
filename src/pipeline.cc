@@ -815,6 +815,15 @@ static std::vector<size_t> TextsAsNumbers(const BoundPlan& plan, size_t columns,
   return std::move(texts.coded_text);
 }
 
+// Which columns are worth it to make numbers for. A key is found faster by them, and so are the least and the greatest text of a table. Within a
+// group these take as long as with the texts.
+static std::vector<bool> TextsFasterAsNumbers(const BoundPlan& plan, size_t columns) {
+  std::vector<bool> faster(columns, !plan.aggregate || plan.keys.empty());
+  if (columns) for (const auto& key : plan.keys) VisitColumnRefs(*key, [&](size_t c) { faster[c] = true; });
+  if (columns) for (const auto& value : plan.values) if (value->op == Op::CountDistinct) VisitColumnRefs(*value, [&](size_t c) { faster[c] = true; });
+  return faster;
+}
+
 class Pipeline final : public std::enable_shared_from_this<Pipeline>, public ScanOwner {
  public:
   // The rebound allocate_shared object must fit this checked envelope.
@@ -883,11 +892,13 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       };
       reads_numbers_ = has_numbers(Needed::AsNumbers);
       // A joined batch has the texts alone. The numbers save more than that.
-      numbered_.resize(needed_columns_.size());
       bool numbered = false;
+      // Not for a step that writes the texts out again, such as the last one of a new table.
+      if (plan->aggregate || output_->keeps_numbers) numbered_.resize(needed_columns_.size());
+      const auto save_time = TextsFasterAsNumbers(*plan, numbered_.size());
       // A filter can leave few rows. Then it is faster to read only their texts.
       for (size_t c = 0; c < numbered_.size(); ++c)
-        if (needed_columns_[c] == Needed::AsNumbers && (numbered_[c] = ColumnNumbers::Of(*input_->table, c, budget_, contexts, plan_->predicates.empty() && !filters)))
+        if (needed_columns_[c] == Needed::AsNumbers && (numbered_[c] = ColumnNumbers::Of(*input_->table, c, budget_, contexts, save_time[c] && plan_->predicates.empty() && !filters)))
           numbered = numbered || numbered_[c]->AreThere();
       if (HandsOn() && !reads_numbers_ && !numbered && !has_numbers(Needed::AsStored)) ChooseJoins();
       if (joined_rows_) numbered_.clear();
