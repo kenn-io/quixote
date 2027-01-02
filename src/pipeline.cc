@@ -1125,7 +1125,12 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
   }
 
   InvokeResult Invoke(QueryState& query, std::size_t index) {
-    return spill_ ? InvokeInput<true>(query, index) : InvokeInput<false>(query, index);
+    const auto result = spill_ ? InvokeInput<true>(query, index) : InvokeInput<false>(query, index);
+    if (input_->poll_source && output_->input_stopped.load(std::memory_order_acquire)) {
+      if (input_->source_replay) input_->source_replay->StopReader(*input_);
+      else CancelPoll();
+    }
+    return result;
   }
 
   // Whether the steps before this one can add rows to the sums of their own context, or compute the columns of this step, without a lock.
@@ -1151,7 +1156,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     std::shared_ptr<PollLease> lease;
     {
       std::lock_guard lock(mutex_);
-      if (poll_) lease = poll_->lease;
+      if (poll_) lease = std::exchange(poll_->lease, nullptr);
     }
     RetirePollLease(lease);
   }
@@ -3679,7 +3684,8 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       polled = input_->poll_source->PollNext(PollLease::MakeWake(lease));
     } catch (const EngineError& e) {
       lease->state.store(PollLease::kDone, std::memory_order_release);
-      const bool cancelled_stop = e.code() == ErrorCode::Cancelled && output_->stopped;
+      const bool cancelled_stop =
+          e.code() == ErrorCode::Cancelled && (output_->stopped || output_->input_stopped);
       {
         StateLock lock(*this);
         poll_->lease.reset();
@@ -3755,13 +3761,16 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     uint8_t expected = PollLease::kInPoll;
     if (lease->state.compare_exchange_strong(expected, PollLease::kWaiting, std::memory_order_acq_rel,
                                              std::memory_order_acquire)) {
-      std::shared_ptr<PollLease> to_retire;
+      bool retire = false;
       {
         StateLock lock(*this);
         poll_->active = false;
-        if (output_->stopped) to_retire = std::move(poll_->lease);
+        if (output_->stopped || eof_) {
+          poll_->lease.reset();
+          retire = true;
+        }
       }
-      if (to_retire) RetirePollLease(to_retire);
+      if (retire) RetirePollLease(lease);
       return InvokeResult::Waiting;
     }
     query.EndExternalWait();
@@ -4540,12 +4549,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
                                          : MakeBatch(budget_, batch->schema(), rows, columns);
         }
         emitted_rows_ += rows;
-        if (emitted_rows_ == *plan_->row_limit) {
-          eof_ = true;
-          current_.reset();
-          if (source_) source_->received.clear();
-          enough_ = output_->limit_reached = true;
-        }
+        if (emitted_rows_ == *plan_->row_limit) StopInput();
       }
       output_->CountOutput(batch->num_rows());
       if (collect_) collected_.push_back(std::move(*batch));
@@ -4559,13 +4563,14 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     return drained;
   }
 
-  // Ends the input with rows left to read: the groups of one context are
-  // enough. Called with mutex_ held.
+  // Ends the input with rows left to read: the groups of one context or a
+  // row limit are enough. Called with mutex_ held.
   void StopInput() {
     eof_ = true;
     current_.reset();
     if (source_) source_->received.clear();
     enough_ = output_->limit_reached = true;
+    output_->input_stopped.store(true, std::memory_order_release);
   }
 
   std::optional<Batch> KeepGroups(Batch groups) const {
@@ -7552,12 +7557,14 @@ void StopStages(std::span<Stage> stages) {
       previous.output->next_returned = 0;
       previous.output->has_batch.store(false, std::memory_order_release);
     }
-    if (previous.cancel && !finished) previous.cancel();
+    if (previous.cancel && (!finished || (previous.source_input && previous.source_input->poll_source)))
+      previous.cancel();
     if (auto source = previous.source_input) {
       const auto replay = source->source_replay;
       if (replay) {
         replay->StopReader(*source);
-      } else if (previous.output->source_claimed && !finished) {
+      } else if (previous.output->source_claimed &&
+                 (!finished || (source->poll_source && previous.output->input_stopped.load(std::memory_order_acquire)))) {
         source->CancelSource();
       }
     }

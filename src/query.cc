@@ -420,7 +420,7 @@ bool IsReady(const Field& field, bool in_table) {
 // Whether a query only hands on columns of a table or a stream, without a look at any row. Then a step takes a few
 // microseconds, however many rows it has, and to wake a second thread for the next one takes longer.
 bool HasNoWorkForRows(const Input& input, const BoundPlan& plan) {
-  if (!input.table && !input.source && !input.open) return false;
+  if (!input.table && !input.HasSource() && !input.open) return false;
   for (auto stage = &plan; stage; stage = stage->upstream.get())
     if (!PassesOn(*stage)) return false;
   // A stream is checked as a whole, also the columns that the query leaves out.
@@ -1105,7 +1105,7 @@ class PlanText {
       return names[static_cast<unsigned>(input.join->type)];
     }
     if (input.iterate) return input.iterate->distinct ? "recursive union" : "recursive union all";
-    return input.table ? "table" : input.scan ? "scan" : input.source || input.open ? "stream" : "working table";
+    return input.table ? "table" : input.scan ? "scan" : input.HasSource() || input.open ? "stream" : "working table";
   }
   void Visit(const detail::Input& input) {
     detail::CheckStack();

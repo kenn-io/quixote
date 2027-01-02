@@ -187,7 +187,10 @@ void SourceReplay::Claim(Input& input, const std::shared_ptr<QueryBudget>& budge
 }
 
 bool SourceReplay::Stopped() const {
-  return std::ranges::all_of(readers_, [](const Reader& r) { return r.output->stopped.load(); });
+  return std::ranges::all_of(readers_, [](const Reader& r) {
+    return r.output->stopped.load(std::memory_order_acquire) ||
+           r.output->input_stopped.load(std::memory_order_acquire);
+  });
 }
 
 void SourceReplay::Cancel(Input& input) {
@@ -195,7 +198,7 @@ void SourceReplay::Cancel(Input& input) {
     std::shared_ptr<PollLease> lease;
     {
       std::lock_guard lock(mutex_);
-      lease = poll_lease_;
+      lease = std::exchange(poll_lease_, nullptr);
     }
     RetirePollLease(lease);
   }
@@ -213,7 +216,7 @@ void SourceReplay::StopReader(Input& input) {
 
 bool SourceReplay::Consumed(size_t ordinal) const {
   return std::ranges::all_of(readers_, [ordinal](const Reader& r) {
-    return r.output->stopped || r.position > ordinal;
+    return r.output->stopped || r.output->input_stopped || r.position > ordinal;
   });
 }
 
@@ -228,7 +231,7 @@ bool SourceReplay::Pull(QueryState& query, const std::shared_ptr<Input>& input, 
                         bool& run_poll) {
   std::unique_lock lock(mutex_);
   auto& reader = readers_[input->replay_reader];
-  if (reader.output->stopped) return false;
+  if (reader.output->stopped || reader.output->input_stopped) return false;
   const auto ordinal = reader.position;
   if (ordinal - begin_ < batches_->size()) {
     batch = (*batches_)[ordinal - begin_];
@@ -393,13 +396,16 @@ InvokeResult SourceReplay::RunPoll(QueryState& query, const std::shared_ptr<Inpu
   uint8_t expected = PollLease::kInPoll;
   if (lease->state.compare_exchange_strong(expected, PollLease::kWaiting, std::memory_order_acq_rel,
                                            std::memory_order_acquire)) {
-    std::shared_ptr<PollLease> to_retire;
+    bool retire = false;
     {
       std::lock_guard guard(mutex_);
       reading_ = false;
-      if (Stopped()) to_retire = std::move(poll_lease_);
+      if (Stopped()) {
+        poll_lease_.reset();
+        retire = true;
+      }
     }
-    if (to_retire) RetirePollLease(to_retire);
+    if (retire) RetirePollLease(lease);
     return InvokeResult::Waiting;
   }
   query.EndExternalWait();

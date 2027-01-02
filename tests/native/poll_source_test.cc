@@ -1042,6 +1042,123 @@ void TestConcurrentWakeAndNoRepollAfterFailure() {
   CHECK(rt->stats().held_bytes == 0);
 }
 
+void TestPollSourceContextReduction() {
+  auto rt = MakeTestRuntime({8, 1, 256ULL << 20});
+  const uint64_t saved_rows = detail::RowsPerContext().exchange(detail::kRowsPerContext);
+  struct Restore {
+    uint64_t saved;
+    ~Restore() { detail::RowsPerContext().store(saved); }
+  } restore{saved_rows};
+  Session session(rt, 64ULL << 20);
+  const auto contexts = [&](const Query& q, bool collect = true) {
+    return detail::InputContexts(detail::QueryAccess::Data(q), {}, collect);
+  };
+
+  auto fixed_src = std::make_shared<ScriptedPollSource>(Int64Schema());
+  auto fixed = session.FromSource(fixed_src);
+  CHECK(contexts(fixed, true) == 1);
+  CHECK(contexts(fixed, false) == 2);
+  CHECK(contexts(fixed.Select({Col("x").Alias("y")}), true) == 1);
+  CHECK(contexts(fixed.Select({Col("x").Alias("y")}), false) == 2);
+  CHECK(contexts(fixed.Filter(Col("x").Greater(Lit(int64_t{0}))), true) == 8);
+
+  const Schema with_text{{{"x", Type::Int64, false, {}}, {"s", Type::Utf8, true, {}}}, {}};
+  auto text_src = std::make_shared<ScriptedPollSource>(with_text);
+  auto text = session.FromSource(text_src);
+  CHECK(contexts(text, true) == 8);
+  CHECK(contexts(text, false) == 8);
+  CHECK(contexts(text.Select({Col("x")}), true) == 8);
+}
+
+void TestGroupedLimitStopsParkedPollWait() {
+  // 1. Grouped poll-source + LIMIT 1 with StartPublish must retire any parked sibling poll wait
+  // without needing another wake (both direct GroupBy+Limit and multi-stage GroupBy -> downstream Limit).
+  {
+    auto [rt, order] = ChosenOrder::Make({4, 1, 256ULL << 20}, ChosenOrder::Calls::AreSteps);
+    Session session(rt, 64ULL << 20);
+    order->RunByItself(*rt);
+    auto b1 = MakeInt64Batch(session, {1, 2});
+    order->Rest();
+
+    for (bool two_stage : {false, true}) {
+      for (uint64_t seed = 0; seed < 8; ++seed) {
+        order->Seed(300 + seed + (two_stage ? 50 : 0));
+        auto src = std::make_shared<ScriptedPollSource>(Int64Schema());
+        src->PushBatch(b1);  // No BatchEnd: sibling poll context parks on BatchPending{} forever.
+        auto grouped = session.FromSource(src).GroupBy({Col("x")}, {});
+        auto q = two_stage ? grouped.Select({Col("x").Add(Lit(int64_t{1})).Alias("y")}).Limit(1)
+                           : grouped.Limit(1);
+        const auto output = std::make_shared<detail::OutputState>();
+        auto plan = detail::PrepareQuery(detail::QueryAccess::Data(q), output, true, 4, 64ULL << 20);
+        std::atomic<bool> publish_started{false};
+        std::atomic<int> published{0};
+        const auto state = detail::RuntimeAccess::Start(
+            session,
+            [output, invoke = std::move(plan.invoke), &publish_started, &published](
+                detail::QueryState& qs, size_t idx) mutable {
+              if (published.load(std::memory_order_acquire) > 0) return detail::InvokeResult::Finished;
+              const auto result = output->table ? detail::InvokeResult::Waiting : invoke(qs, idx);
+              if (output->table) {
+                if (!publish_started.exchange(true, std::memory_order_acq_rel)) {
+                  qs.StartPublish(0, [&] {
+                    published.fetch_add(1, std::memory_order_release);
+                    qs.Wake();
+                  });
+                }
+                return published.load(std::memory_order_acquire) > 0
+                           ? detail::InvokeResult::Finished
+                           : detail::InvokeResult::Waiting;
+              }
+              return result;
+            },
+            64ULL << 20,
+            [output, cancel = std::move(plan.cancel_sources)] {
+              if (cancel) cancel();
+              output->Fail();
+            },
+            4);
+        // Must reach completion and run the publish callback without ever waking src's parked SourceWake.
+        order->RunToEnd(*state);
+        CHECK(output->table.has_value());
+        if (output->table) CHECK(output->table->num_rows() == 1);
+        CHECK(published.load() == 1);
+        // Dropping any retained wake after completion must be a safe no-op.
+        (void)src->TakeWake();
+      }
+    }
+  }
+
+  // 2. Shared SourceReplay: one reader stopping input on grouped LIMIT 1 must keep the shared
+  // poll wait alive for another reader that still needs rows.
+  {
+    auto rt = MakeTestRuntime({4, 1, 256ULL << 20});
+    {
+      Session session(rt, 64ULL << 20);
+      auto b1 = MakeInt64Batch(session, {10, 20});
+      auto b2 = MakeInt64Batch(session, {30});
+      auto src = std::make_shared<ScriptedPollSource>(Int64Schema());
+      src->PushBatch(b1);
+      auto base = session.FromSource(src);
+      auto q = base.GroupBy({Col("x")}, {}).Limit(1).UnionAll(base);
+      ExecutionOptions exec;
+      exec.max_contexts = 4;
+
+      std::optional<Table> result;
+      std::thread runner([&] { result = q.Collect(exec); });
+      src->WaitUntilParked();
+      CHECK(src->HasWake());
+      src->PushBatch(b2);
+      src->PushEnd();
+      runner.join();
+      CHECK(result.has_value());
+      if (result) {
+        CHECK(result->num_rows() == 4);
+      }
+    }
+    CHECK(rt->stats().held_bytes == 0);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -1052,6 +1169,8 @@ int main() {
   TestConcurrentStress();
   TestReservationAndWakeContracts();
   TestConcurrentWakeAndNoRepollAfterFailure();
+  TestPollSourceContextReduction();
+  TestGroupedLimitStopsParkedPollWait();
   if (g_failures) {
     std::cerr << g_failures << " failure(s)\n";
     return 1;

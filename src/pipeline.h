@@ -297,7 +297,7 @@ struct OutputState {
   std::atomic<bool> finished{false}, failed{false};
   std::atomic<bool> source_claimed{false};
   std::atomic<bool> sink_wake{false};
-  std::atomic<bool> stopped{false}, limit_reached{false};
+  std::atomic<bool> stopped{false}, limit_reached{false}, input_stopped{false};
   // Set during planning if not every context comes to the stage before this one: how many have joined it so far. It is done
   // when all of these are.
   std::shared_ptr<const std::atomic<size_t>> joined;
