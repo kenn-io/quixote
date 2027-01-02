@@ -304,7 +304,8 @@ void BackToManyGroups() {
   const struct { size_t threads, once, twice; } cases[]{{4, 16, 45}, {16, 7, 28}};
   for (const auto& c : cases) {
     size_t once = 0, anew = 0, twice = 0;
-    for (uint64_t seed = 0; seed < (all ? 20 : 1); ++seed) {
+    // Which of the three ways a refusal leads to depends on the sizes of a system. Hardly any order lacks one of them.
+    for (uint64_t seed = 0; seed < 20 && (all || !(once && anew && twice)); ++seed) {
       const auto usual = Write(sql, write(c.threads, seed, {}));
       CHECK(!usual.error && usual.groups > 3 && usual.alone < 4);
       for (const size_t times : {1, 3}) for (const size_t later : {0, 60, 70, 80, 300, 400, 500}) {
