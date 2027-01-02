@@ -3,35 +3,15 @@ if(NOT DEFINED CMAKE_CXX_SCAN_FOR_MODULES)
   set(CMAKE_CXX_SCAN_FOR_MODULES OFF)
 endif()
 
-# In git worktrees, reuse shared local prefix/{ccache,mold} from the primary checkout.
-set(quixote_tool_roots "${CMAKE_CURRENT_SOURCE_DIR}")
-if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/.git" AND NOT IS_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/.git")
-  execute_process(
-    COMMAND git -C "${CMAKE_CURRENT_SOURCE_DIR}" rev-parse --path-format=absolute --git-common-dir
-    OUTPUT_VARIABLE quixote_git_common_dir
-    OUTPUT_STRIP_TRAILING_WHITESPACE
-    ERROR_QUIET
-    RESULT_VARIABLE quixote_git_rc)
-  if(quixote_git_rc EQUAL 0 AND quixote_git_common_dir)
-    cmake_path(GET quixote_git_common_dir PARENT_PATH quixote_primary_checkout)
-    list(APPEND quixote_tool_roots "${quixote_primary_checkout}")
-  endif()
-endif()
-set(quixote_ccache_hints)
-set(quixote_mold_hints)
-foreach(root IN LISTS quixote_tool_roots)
-  list(APPEND quixote_ccache_hints "${root}/prefix/ccache")
-  list(APPEND quixote_mold_hints "${root}/prefix/mold/bin")
-endforeach()
-
 option(QUIXOTE_DEVELOPER_MODE "Check local build storage before development builds" OFF)
 
 # Cache compilation without changing optimization flags or debug paths.
-find_program(QUIXOTE_CCACHE NAMES ccache
-  HINTS ${quixote_ccache_hints})
+find_program(QUIXOTE_CCACHE NAMES ccache)
 if(QUIXOTE_CCACHE)
   set(quixote_ccache_max_size 8GiB)
-  if("$ENV{GITHUB_ACTIONS}" STREQUAL "true")
+  if(NOT "$ENV{CCACHE_MAXSIZE}" STREQUAL "")  # What the launcher says below counts more than the environment.
+    set(quixote_ccache_max_size "$ENV{CCACHE_MAXSIZE}")
+  elseif("$ENV{GITHUB_ACTIONS}" STREQUAL "true")
     set(quixote_ccache_max_size 2GiB)
   endif()
   set(quixote_ccache_launcher
@@ -58,8 +38,7 @@ if(QUIXOTE_DEVELOPER_MODE)
   if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND
      CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang" AND
      NOT DEFINED CMAKE_LINKER_TYPE)
-    find_program(QUIXOTE_MOLD NAMES ld.mold
-      HINTS ${quixote_mold_hints} REQUIRED)
+    find_program(QUIXOTE_MOLD NAMES ld.mold REQUIRED)
     cmake_path(GET QUIXOTE_MOLD PARENT_PATH quixote_mold_directory)
     add_link_options("-B${quixote_mold_directory}" "-fuse-ld=mold")
   endif()

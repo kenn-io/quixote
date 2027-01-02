@@ -16,6 +16,13 @@
 #include "group_look.h"
 #include "quixote/query.h"
 
+// The first 64 columns as a mask.
+inline uint64_t ColumnMask(const std::vector<bool>& columns) {
+  uint64_t mask = 0;
+  for (size_t c = 0; c < std::min<size_t>(64, columns.size()); ++c) mask |= uint64_t{columns[c]} << c;
+  return mask;
+}
+
 namespace quixote::detail {
 struct JoinPlan;
 struct SetPlan;
@@ -30,6 +37,7 @@ struct Input {
   explicit Input(Schema value, std::optional<double> rows = {}) : schema(std::move(value)), expected_rows(rows) {}
   explicit Input(Table value) : schema(value.schema()), table(std::move(value)) {}
   explicit Input(std::shared_ptr<BatchSource> value) : schema(value->schema()), source(std::move(value)) {}
+  explicit Input(std::shared_ptr<PollBatchSource> value) : schema(value->schema()), poll_source(std::move(value)) {}
   explicit Input(std::shared_ptr<ScanPlan> value) : schema(value->schema()), scan(std::move(value)) {}
   Input(Schema value, std::shared_ptr<const OpenSource> factory)
       : schema(std::move(value)), open(std::move(factory)) {}
@@ -46,11 +54,21 @@ struct Input {
   std::shared_ptr<SharedResult> shared;
   TreePtr<const JoinPlan> join;
   static bool Claim(BatchSource& value) { return !value.used_.exchange(true); }
-  bool ClaimSource() { return Claim(*source); }
+  static bool Claim(PollBatchSource& value) { return !value.used_.exchange(true); }
+  bool HasSource() const noexcept { return source || poll_source; }
+  const void* SourceKey() const noexcept {
+    return source ? static_cast<const void*>(source.get()) : static_cast<const void*>(poll_source.get());
+  }
+  bool ClaimSource() { return source ? Claim(*source) : Claim(*poll_source); }
+  void CancelSource() noexcept {
+    if (source) source->RequestCancel();
+    else if (poll_source) poll_source->RequestCancel();
+  }
   Schema schema;
   std::optional<double> expected_rows;
   std::optional<Table> table;
   std::shared_ptr<BatchSource> source;
+  std::shared_ptr<PollBatchSource> poll_source;
   // A host's table. PruneColumns gives each execution a `source` in its place.
   std::shared_ptr<const OpenSource> open;
   std::optional<uint64_t> estimated_rows;  // what the host says about that table
@@ -63,8 +81,37 @@ struct Input {
   std::shared_ptr<SourceReplay> source_replay;
   size_t replay_reader = 0;
 };
+// A step that can take rows in the thread that has made them. Then nobody hands them over, for which each batch would need the locks of
+// both steps and of the channel between them. It can take some batches like this and others from the channel.
+class TakesRows {
+ public:
+  // Once it is, it stays so for as long as there are rows.
+  virtual bool Ready() const = 0;
+  // Only if it is ready. `index` is the context that runs.
+  virtual void Take(QueryState& query, std::size_t index, const Batch& batch) = 0;
+
+ protected:
+  ~TakesRows() = default;
+};
+// If a test sets this, so many batches go to the channel although the next step could take them, as if it was not ready yet.
+inline std::atomic<int> batches_for_channel{0};
+struct JoinTextKeys;
 struct OutputState {
+  std::weak_ptr<TakesRows> taker;  // The next step, if it can be one of these. Set during planning, see LetTake.
+  size_t taken_by = 0;             // How many steps before this output can take rows from each other.
+  // Lets `next` take the rows that come here, whose own rows go to `output`. Each such step calls the next one, which takes 400 bytes of
+  // the stack and several times that without optimization. A query can have hundreds of joins in a row. If one of them cannot take rows,
+  // those before it cannot either, so a longer row goes the usual way as a whole.
+  void LetTake(const std::shared_ptr<TakesRows>& next, OutputState& output) {
+    constexpr size_t kMostSteps = 32;
+    if (taken_by == kMostSteps) return;
+    taker = next;
+    output.taken_by = taken_by + 1;
+  }
+  // Set during planning. The query has no other stage, and the result goes to the caller.
+  bool only_stage = false;
   std::shared_ptr<const SourceTexts> texts;  // of the query, which can be gone while it runs
+  std::shared_ptr<JoinTextKeys> text_keys;   // of the join that reads this on its left side, and of those above
   QueryProfiler* profiler = nullptr;
   ProfileSlot* op = nullptr;
   ProfileSlot* op_above = nullptr;  // The step after this one, if that is known before `op`.
@@ -114,6 +161,12 @@ struct OutputState {
   }
   std::optional<Batch> TakeBatch(bool* wake_producer = nullptr, uint64_t* ordinal = nullptr) {
     std::optional<Batch> first;
+    if (next_returned < returned.size()) {
+      first.emplace(std::move(returned[next_returned++]));
+      if (next_returned == returned.size()) returned.clear(), next_returned = 0;
+      has_batch.store(batch.has_value() || !returned.empty(), std::memory_order_release);
+      return first;
+    }
     first.swap(batch);
     if (ordinal) *ordinal = batch_ordinal;
     if (first) buffered_rows = buffered_rows > first->num_rows() ? buffered_rows - first->num_rows() : 0;
@@ -128,6 +181,12 @@ struct OutputState {
     if (wake_producer && first && 2 * Count() <= max_buffered && (!max_buffered_rows || 2 * buffered_rows <= max_buffered_rows))
       *wake_producer |= std::exchange(producer_blocked, false);
     return first;
+  }
+  // For a consumer that has looked at some batches first. It gets them again, before all others. They take none of the producer's room.
+  // They have no place number any more: TakeBatch() leaves `ordinal` as it is. So this is only for a consumer that does not ask for one.
+  void GiveBack(std::pmr::vector<Batch> batches) {
+    returned = std::move(batches);
+    if (!returned.empty()) has_batch.store(true, std::memory_order_release);
   }
   // A grouping that gives out its groups, and a join with a complete build side, hold their memory whether or not the
   // next stage takes rows. The stage before this one calls Hold() once it has got that far. `batches` is what it holds
@@ -161,6 +220,8 @@ struct OutputState {
   std::vector<std::optional<Batch>> extra;
   std::vector<uint64_t> extra_ordinals;
   size_t extra_head = 0, extra_count = 0;
+  std::pmr::vector<Batch> returned;
+  size_t next_returned = 0;
   std::atomic<bool> has_batch{false};
   std::atomic<bool> caller_waits{false};  // The caller of a stream has asked for rows, and there are none yet.
   size_t max_buffered = 1;
@@ -173,19 +234,35 @@ struct OutputState {
   // may combine batches. Off unless the consumer says so: a sort places batches
   // by their ordinals and would return combined ones in the wrong order.
   bool accepts_gathered = false;
-  // Bitmask of output key columns that the consumer can read as dictionary-encoded text.
+  // Bitmask of output columns that the consumer can read as dictionary-encoded
+  // text. Codes may be build-row or entry numbers, so equal texts can have
+  // different codes and must never be compared in place of the texts.
   uint64_t accepts_coded_text = 0;
-  // Bitmask of output key columns with texts that the consumer does not read, except for whether they are NULL.
+  // The texts that the consumer only hands on, for the rows that it keeps. Then it takes the numbers of dictionary entries, too, and
+  // writes the texts of these rows out. Empty if there are none.
+  std::vector<bool> gathers_text;
+  // Whether these go to a sort that keeps all of its rows. Then a file can give their numbers, too: each part of it has a dictionary of
+  // its own, and that stays for as long as one of its rows does. With a limit, a few rows could keep them all.
+  bool sorts_all = false;
+  // Set during planning. The consumer never writes out the texts of a whole batch that come as numbers: a sort or a grouping, or a join that
+  // hands them on to such a step. Then such a text counts as the number that it is.
+  bool keeps_numbers = false;
+  // Bitmask of output columns with texts that the consumer does not read,
+  // except for whether they are NULL.
   uint64_t counted_text = 0;
   // The ordinal of a batch is the place of its first row among all rows that the stage reads, and the consumer
   // reads it. Only behind a scan or a table.
   bool has_places = false;
   size_t consumer = SIZE_MAX;
+  size_t union_above = SIZE_MAX;  // The stage that takes the rows if it is a union whose branches run one after the other. They have no `consumer`.
   std::optional<Table> table;
   // All rows are in `table`, or were until somebody took it.
   std::atomic<bool> complete{false};
   // Fixed before execution; private sink storage is never handed to a caller.
   bool internal_sink = false;
+  // Set during planning. Rows can wait here for those before them, also if the query has little memory: all steps hand them on as they
+  // come until the caller takes them, or a join that keeps them all.
+  bool can_wait = false;
   // The next stage keeps all batches, in the memory of the query `kept_for`. `uncounted` is set for good once a batch
   // comes that does not count against its limit. Then the batches cannot wait here until memory is short, since nothing
   // would show that. OwnIfRoom copies them where that is possible. It counts in `copying` the bytes that contexts copy now.
@@ -195,21 +272,29 @@ struct OutputState {
   std::atomic<bool> uncounted{false};
   // That stage sets this with the lock held once memory is short. From then on a batch in here only takes memory.
   bool one_at_a_time = false;
+  // Set during planning, if the rows come straight from a table in memory: how many such tables the query has whose rows can stay in the
+  // next stages. Copies of them share the memory, see CopiesFit.
+  uint32_t kept_tables = 0;
+  // The rows become a stored table, which later queries group by its columns: see TextEntries. Null for other results.
+  std::shared_ptr<StoredNumbers> stored;
   // Internal set counts materialize one group per distinct input row.
   bool set_counts = false;
   // Set during planning, before any task can release a private output slot.
   uint64_t retained_rows = 0;
+  // The same. What a sink needs to work on a half of them, beside a copy.
+  uint64_t sink_bytes = 0;
   // Set during planning. The consumer stops after this many rows, and takes them in order.
+  uint64_t all_rows = 0;  // How many rows there will be in all, or zero if nobody knows. Set for a sort.
+  uint64_t most_rows = 0;  // The same, or more if a filter leaves some out.
   uint64_t wanted_rows = UINT64_MAX;
-  // Set before execution. How much a scan may read ahead for this consumer, if it does not leave that to the scan.
-  uint64_t ahead_bytes = UINT64_MAX;
+  // Set before execution. What the consumer needs for a batch beside what a sort leaves for every one.
+  uint64_t reader_bytes = 0;
   // Set during planning. All rows from here stay in memory, because they are the result. So reading ahead takes none for longer.
   bool rows_stay = false;
   // Set during planning. Who can end the query before all of these rows are read, if anybody: a limit further up, or a
   // caller that takes the rows as they come.
   enum Stops : uint8_t { kLimit = 1, kCaller = 2 };
   uint8_t may_stop = 0;
-  std::optional<SinkProducerBound> producer_bound;
   // Set during planning on a channel from a scan to a top-K.
   std::shared_ptr<TopKCutoff> cutoff;
   // Set during planning on a channel from a sort to a window that wants the totals of all rows.
@@ -217,7 +302,7 @@ struct OutputState {
   std::atomic<bool> finished{false}, failed{false};
   std::atomic<bool> source_claimed{false};
   std::atomic<bool> sink_wake{false};
-  std::atomic<bool> stopped{false}, limit_reached{false};
+  std::atomic<bool> stopped{false}, limit_reached{false}, input_stopped{false};
   // Set during planning if not every context comes to the stage before this one: how many have joined it so far. It is done
   // when all of these are.
   std::shared_ptr<const std::atomic<size_t>> joined;
@@ -235,10 +320,11 @@ struct OutputState {
 struct ReadAheadLimits {
   // The source rows that contexts may read ahead of a consumer that has not waited for any yet.
   std::atomic<uint64_t> first_rows{4 * 32768};
-  // The memory for each context that batches can take which wait for their turn. With large row groups,
-  // more would be faster but take much more memory.
+  // The memory for each context that batches can take which wait for their turn, but all together at most a quarter of the limit.
+  // With large row groups, more would be faster but take much more memory.
   std::atomic<uint64_t> ahead_bytes{16 << 20};
-  // A query with less memory for each context does not read ahead. It needs all of it to get by.
+  // A query with less memory for each context needs all of it to get by. So it reads ahead only for the caller, and the branches of a
+  // union and the parts of a row group wait for each other.
   std::atomic<uint64_t> query_bytes{64 << 20};
   // A row group that several contexts share has parts of 65,536 rows, or smaller ones if each of them still has
   // this many bytes in the file, without compression. With 2 MiB, queries over long strings were as fast but took
@@ -249,6 +335,10 @@ struct ReadAheadLimits {
   std::atomic<uint64_t> step_rows{32768};
   // If a test sets this, it counts the batches of tables that steps bind themselves, so without the lock of the stage.
   std::atomic<std::atomic<uint64_t>*> bound_by_steps{nullptr};
+  // If a test sets this, InvokeDirectScanAgg calls it after observing !scan_eof_ and before reading per-context state.
+  std::atomic<void (*)(std::size_t)> on_direct_scan_agg_enter{nullptr};
+  // If a test sets this, Pipeline::InvokeBatch calls it after observing an empty upstream channel without the lock and before returning Waiting.
+  std::atomic<void (*)(std::size_t)> on_empty_channel_skip{nullptr};
   // How many rows of a source may wait for the steps, about as many as one step takes.
   std::atomic<uint64_t> source_rows{32768};
   // A thread makes the next call of a source itself if the last one took fewer nanoseconds.
@@ -262,8 +352,16 @@ ReadAheadLimits& ReadAheadSettings();
 std::size_t RunningContext(std::size_t index);
 // Whether this thread runs a step of a query now. A read that is done runs on another one.
 bool RunsAStep();
+// For a step that leaves work which any context can do, and wakes nobody since this one comes back and does it itself. Other stages
+// come first then, and one of them can stop it, for example because its own rows wait for room. Then the loop over the stages wakes
+// the others, see MakePipeline.
+void OweWake();
+// Whether a step on this thread has called that since somebody last asked.
+bool TakeOwedWake();
 // What an ordered scan may read ahead, in bytes.
 uint64_t MaxReadAhead(size_t contexts, uint64_t limit);
+// Whether a query has memory for more than it needs to get by. See ReadAheadLimits::query_bytes.
+bool HasPlenty(size_t contexts, uint64_t limit);
 
 // Per execution. The output mutex guards publication and the readers.
 struct StoredRows;
@@ -330,6 +428,10 @@ class OrderedBatches {
     return total.bytes();
   }
   bool available(std::size_t slot) const { return !At(slot).reserved; }
+  // How many of the first `contexts` slots are free. Each context can fill its own at any time.
+  std::size_t FreeFirstSlots(std::size_t contexts) const {
+    return static_cast<std::size_t>(std::count_if(slots_.begin(), slots_.begin() + static_cast<std::ptrdiff_t>(contexts), [](const Slot& slot) { return !slot.reserved; }));
+  }
   // A slot `context` may fill next, or SIZE_MAX. Its first slot is always
   // eligible. Another one is while fewer than `ahead_rows` rows are waiting.
   std::size_t FreeSlot(std::size_t context, uint64_t ahead_rows) const {
@@ -406,6 +508,7 @@ class OrderedBatches {
   }
   bool front_ready() const { return Front() != SIZE_MAX; }
   uint64_t waiting_bytes() const { return ahead_ ? ahead_->waiting_bytes : 0; }
+  uint64_t waiting_rows() const { return ahead_ ? ahead_->waiting_rows : 0; }
   bool ordered() const { return ordered_; }
   uint64_t next() const { return next_; }
   // The rows from next() on went out without a slot.

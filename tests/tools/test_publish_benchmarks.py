@@ -4,6 +4,7 @@ from __future__ import annotations
 import dataclasses
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import shutil
@@ -325,6 +326,30 @@ def test_an_engine_can_be_left_out_of_the_tables_and_still_has_to_be_complete(da
         publish.collect(data)
 
 
+def test_a_set_can_lack_an_engine_that_only_a_text_names(data: Path):
+    toml = (data / "published.toml").read_text()
+    for path in (data / "set").rglob("suite.json"):
+        change(path.parent, lambda suite: suite.update(runs=[run for run in suite["runs"] if run["engine"] != "chdb"]))
+        for result in path.parent.glob("chdb-*.json"):
+            result.unlink()
+    with pytest.raises(ValueError, match="chdb at 64 threads has 0 of 3 rounds"):
+        publish.collect(data)
+    (data / "published.toml").write_text('not_in_tables = ["chdb"]\n' + toml)
+    summary = publish.collect(data)
+    assert "chDB" not in publish.render(f"threads {WARM}", summary)
+    with pytest.raises(ValueError, match="there is no result for chdb"):
+        publish.render(f"time {WARM}/v1 64 chdb", summary)
+    # An engine of the last release counts by itself: one round of it is not enough, also if main has none.
+    (data / "published.toml").write_text('not_in_tables = ["chdb", "quixote"]\n' + toml)
+    for path in (data / "set").rglob("suite.json"):
+        if path.parent.name != "release-round-1":
+            change(path.parent, lambda suite: suite.update(runs=[run for run in suite["runs"] if run["engine"] != "quixote"]))
+            for result in path.parent.glob("quixote-[0-9]*.json"):
+                result.unlink()
+    with pytest.raises(ValueError, match=r"quixote \(release\) at 64 threads has 1 of 3 rounds"):
+        publish.collect(data)
+
+
 def test_a_page_can_begin_with_some_of_the_machines(data: Path, monkeypatch):
     mini = whole_set.Machine("ryzen-ai-9-hx-370", "AMD Ryzen AI 9 HX 370", (12,), ("tpch-100",), 0.5)
     monkeypatch.setattr(publish, "MACHINES", {**publish.MACHINES, ("mini", 24): mini})
@@ -345,6 +370,97 @@ def test_a_page_can_begin_with_some_of_the_machines(data: Path, monkeypatch):
     # The machines that it names have to be complete all the same.
     shutil.rmtree(round_of(data, number=3))
     with pytest.raises(ValueError, match="epyc-7763: tpch-100 v1 warm-session: polars at 64 threads has 2 of 3 rounds"):
+        publish.collect(data)
+
+
+def test_a_page_can_begin_with_the_highest_thread_count(data: Path):
+    later = '[[later]]\nmachine = "epyc-7763"\nthreads = [8]\n'
+    describe(data, extra=later)
+    with pytest.raises(ValueError, match="a \\[\\[later\\]\\] for epyc-7763, but results at 8 threads are there"):
+        publish.collect(data)
+    for path in (data / "set").rglob("suite.json"):
+        change(path.parent, lambda suite: suite.update(runs=[run for run in suite["runs"] if run["threads"] != 8]))
+        for result in path.parent.glob("*-8t-*.json"):
+            result.unlink()
+    summary = publish.collect(data)
+    assert "| Engine | Files | 64 threads |\n" in publish.render(f"threads {WARM}", summary)
+    assert publish.render("not_ready", summary) == "Not here yet, because their results are not complete: AMD EPYC 7763 with 8 threads."
+    # Without the entry they are missing, and one for all thread counts would hide a machine.
+    describe(data)
+    with pytest.raises(ValueError, match="at 8 threads has 0 of 2 rounds"):
+        publish.collect(data)
+    describe(data, extra=later.replace("[8]", "[64, 8]"))
+    with pytest.raises(ValueError, match="results at 64 threads are there"):
+        publish.collect(data)
+    describe(data, extra=later.replace("[8]", "[7]"))
+    with pytest.raises(ValueError, match="has to name some thread counts of a machine of this set"):
+        publish.collect(data)
+
+
+def test_a_machine_can_keep_its_results_of_the_set_before_and_everything_says_so(data: Path, monkeypatch):
+    laptop, before = whole_set.Machine("m5max", "Apple M5 Max", (18,), ("tpch-100",), 0.5), "c" * 40
+    monkeypatch.setattr(publish, "MACHINES", {**publish.MACHINES, ("arm", 18): laptop})
+    monkeypatch.setattr(publish, "same_engine", lambda commit, other: commit == {"v0.5.1": BASELINE}.get(other, other))
+    for cell in whole_set.cells(laptop):
+        if cell.part != whole_set.RELEASE:
+            for number in range(1, cell.rounds + 1):
+                write_suite(whole_set.directory(data / "old" / cell.engine, cell, number), {(cell.engine, 18): 100.0 + number}, condition=cell.condition, commit=before,
+                            version="1.0" if has_client(cell.engine) else "0.9", clients={}, host={**HOST, "cpu_model": "arm", "visible_cpus": 18}, **(V2 if cell.files == "v2" else {}))
+    current = (data / "published.toml").read_text().replace('release = "0.5.1"\n', 'version = "0.7.0"\n').replace('["set"]', '["set/warm-session", "set/first-run", "old"]')
+    for release in (data / "set").glob("*/*/release-round-*"):
+        shutil.rmtree(release)
+    (data / "published.toml").write_text(current)
+    # Without a word about it, the other commit is a mistake.
+    with pytest.raises(ValueError, match="No version changes within a set"):
+        publish.collect(data)
+    earlier = f'[[earlier]]\nmachine = "m5max"\nmain = "{before}"\nversion = "0.6.0"\n'
+    (data / "published.toml").write_text(current + earlier + 'data = ["clickbench"]\n')
+    with pytest.raises(ValueError, match="No version changes within a set"):
+        publish.collect(data)
+    (data / "published.toml").write_text(current + earlier)
+    summary, there = publish.collect(data), "tpch-100/m5max/warm-session"
+    old, new = (publish.render(f"threads {place}", summary) for place in (there, WARM))
+    assert "with Quixote 0.6.0." in old and "| Quixote SQL 0.6.0 | v1 |" in old and "| ClickHouse local 0.9 | v1 |" in old and "0.7.0" not in old
+    assert "0.6.0" not in new and "| Quixote SQL 0.7.0 | v1 |" in new and "| ClickHouse local 1.0 | v1 |" in new
+    assert publish.render("commit", summary) == "[`aaaaaaaa`](https://github.com/kenn-io/quixote/commit/" + MAIN + "), and [`cccccccc`](https://github.com/kenn-io/quixote/commit/" + before + ") for Apple M5 Max"
+    # A chart with both names the versions of each.
+    summary["charts"] = [{"name": "both", "kind": "against", "title": "T", "subtitle": "S", "engines": [OPENED, "clickhouse-local"], "files": "v1", "at": [[WARM, 64], [there, 18]]}]
+    summary["tables"][f"{there}/v1"]["engines"][OPENED]["threads"]["18"]["total_s"] = 1.0
+    text = " ".join(_texts(publish.charts_of(summary)["both-light.svg"]))
+    assert re.search(r"Medians of all runs\. Laptop, TPC-H SF 100: Quixote SQL 0\.6\.0, ClickHouse local 0\.9\. Server, TPC-H SF 100: Quixote SQL 0\.7\.0, ClickHouse local 1\.0\.", text)
+    # One with a single set does not repeat where each version ran, also if that set is the earlier one.
+    summary["charts"][0]["at"] = [[there, 18]]
+    text = " ".join(_texts(publish.charts_of(summary)["both-light.svg"]))
+    assert re.search(r"Medians of all runs\. Quixote SQL 0\.6\.0, ClickHouse local 0\.9\.", text)
+    # An entry that fits nothing is a mistake too.
+    (data / "published.toml").write_text(current.replace(', "old"', "") + 'machines = ["epyc-7763"]\n' + earlier)
+    with pytest.raises(ValueError, match="an \\[\\[earlier\\]\\] for m5max, but none of its results are there"):
+        publish.collect(data)
+
+
+def test_the_first_runs_of_a_machine_can_be_older_than_its_warm_sessions(data: Path):
+    before, first = "c" * 40, WARM.replace(WARM_SESSION, FIRST_RUN)
+    # The new part compares two versions. The older one was the set of a single release.
+    for release in (data / "set" / FIRST_RUN).glob("*/release-round-*"):
+        shutil.rmtree(release)
+    for path in (data / "set" / FIRST_RUN).rglob("suite.json"):
+        change(path.parent, lambda suite: suite["source"].update(commit=before))
+    # The new part has no chDB any more, and the older one still does.
+    for path in (data / "set" / WARM_SESSION).rglob("suite.json"):
+        change(path.parent, lambda suite: suite.update(runs=[run for run in suite["runs"] if run["engine"] != "chdb"]))
+        for result in path.parent.glob("chdb-*.json"):
+            result.unlink()
+    toml = 'not_in_tables = ["chdb"]\n' + (data / "published.toml").read_text() + 'version = "0.7.0"\n'
+    earlier = f'[[earlier]]\nmachine = "epyc-7763"\nmain = "{before}"\nversion = "0.6.0"\n'
+    (data / "published.toml").write_text(toml + earlier + f'condition = "{FIRST_RUN}"\n')
+    summary = publish.collect(data)
+    old, new = (publish.render(f"threads {place}", summary) for place in (first, WARM))
+    assert "with Quixote 0.6.0." in old and "| Quixote SQL 0.6.0 | v1 |" in old and "0.5.1" not in old
+    assert "| Quixote SQL 0.7.0 | v1 |" in new and "| Quixote SQL 0.5.1 | v1 |" in new and "0.6.0" not in new
+    assert f"/commit/{before}) for first runs on AMD EPYC 7763" in publish.render("commit", summary)
+    # The older part has to be complete too.
+    shutil.rmtree(round_of(data, FIRST_RUN, number=3))
+    with pytest.raises(ValueError, match="tpch-100 v1 first-run: chdb at 64 threads has 2 of 3 rounds"):
         publish.collect(data)
 
 
@@ -970,7 +1086,12 @@ at = [["{WARM}", 8], ["{WARM}", 64]]
     engines = summary["tables"][f"{WARM}/{files}"]["engines"]
     engines[CACHED]["threads"]["64"].update(total_s=10.0, rounds_s=[9.8, 10.2])
     engines["clickhouse-local"]["threads"]["64"].update(total_s=10.4, rounds_s=[10.4, 10.4])
-    with pytest.raises(ValueError, match=f"{CACHED} and clickhouse-local take about as long in {WARM}/{files} at 64 threads"):
+    tie = publish.charts_of(summary)["two-dark.svg"]
+    assert [_texts(tie).count(text) for text in (saved, "about the same")] == [1, 1]
+    assert len([node for node in ET.fromstring(tie).iter(f"{SVG}path") if node.get("fill")]) == 1
+    engines[CACHED]["threads"]["8"].update(total_s=20.0, rounds_s=[20.0, 20.0])
+    engines["clickhouse-local"]["threads"]["8"].update(total_s=20.1, rounds_s=[20.1, 20.1])
+    with pytest.raises(ValueError, match=f"{CACHED} and clickhouse-local take about as long everywhere"):
         publish.charts_of(summary)
 
 
@@ -1081,12 +1202,24 @@ def test_the_documentation_build_checks_the_pages_without_pyarrow():
     assert done.stdout.split() == sorted(bench_client.CLIENTS)
 
 
-def test_check_fails_until_write_has_run(data: Path, tmp_path: Path, monkeypatch, capsys):
+def test_check_fails_until_write_has_run(data: Path, monkeypatch, capsys):
     describe(data, extra=CHARTS)
-    page = tmp_path / "page.md"
-    page.write_text(f"<!-- benchmarks: time tpch-100/epyc-7763/warm-session/v1 64 {CACHED} --><!-- /benchmarks -->\n")
-    for name, value in (("ROOT", tmp_path), ("ASSETS", tmp_path), ("SUMMARY", tmp_path / "summary.json"), ("PAGES", [page])):
+    page = data / "page.md"
+    page.write_text(f"<!-- benchmarks: time tpch-100/epyc-7763/warm-session/v1 64 {CACHED} --><!-- /benchmarks -->, <!-- benchmarks: summary_file --><!-- /benchmarks -->\n")
+    # Here the results and the pages are in one repository, as they are in ours on two branches.
+    for name, value in (("ROOT", data), ("ASSETS", data), ("PAGES", [page])):
         monkeypatch.setattr(publish, name, value)
+
+    for name in ("GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM"):  # Nothing of the host, such as its hooks.
+        monkeypatch.setenv(name, os.devnull)
+
+    def git(*command: str) -> str:
+        return subprocess.run(["git", "-c", "user.name=user-a", "-c", "user.email=user-a@example.com", *command], cwd=data, check=True, capture_output=True, text=True).stdout.strip()
+
+    def commit(message: str) -> str:
+        git("add", "-A")
+        git("commit", "-q", "-m", message)
+        return git("rev-parse", "HEAD")
 
     def run(*command: str) -> int:
         monkeypatch.setattr(sys, "argv", ["publish_benchmarks.py", *command])
@@ -1096,10 +1229,23 @@ def test_check_fails_until_write_has_run(data: Path, tmp_path: Path, monkeypatch
             return error.code
         return 0
 
-    with pytest.raises(ValueError, match="summary.json is missing"):
+    git("init", "-q")
+    with pytest.raises(ValueError, match="link to benchmarks.json in one commit, and not in none"):
         run("check")
-    assert (run("collect", str(data)), run("check"), run("write"), run("check")) == (0, 1, 0, 0)
-    (tmp_path / "totals-dark.svg").write_text("edited")
+    assert run("collect", str(data)) == 0
+    with pytest.raises(ValueError, match="commit .*benchmarks.json first"):
+        run("write", str(data))
+    first = commit("Add a set")
+    assert (run("write", str(data)), run("check")) == (0, 0)
+    assert f"/blob/{first}/benchmarks.json" in page.read_text()
+    # The pages belong to their commit, whatever comes later on the branch.
+    (data / "benchmarks.json").write_text("{}")
+    commit("Add another")
+    assert run("check") == 0
+    page.write_text(page.read_text().replace(" s<!--", " h<!--"))
+    assert run("check") == 1
+    page.write_text(page.read_text().replace(" h<!--", " s<!--"))
+    (data / "totals-dark.svg").write_text("edited")
     capsys.readouterr()
     assert run("check") == 1
     assert capsys.readouterr().out == "Differs from the summary: totals-dark.svg\n"

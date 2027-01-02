@@ -39,7 +39,8 @@ struct OperatorProfile {
   std::string name, detail;
   uint64_t rows_in = 0, rows_out = 0, batches_in = 0, batches_out = 0;
   uint64_t wall_ns = 0, cpu_ns = 0, io_bytes = 0, io_ns = 0, io_reads = 0;
-  uint64_t row_groups_total = 0, row_groups_pruned = 0, pages_total = 0, pages_pruned = 0;
+  uint64_t row_groups_total = 0, row_groups_pruned = 0, bloom_filter_row_groups_pruned = 0, bloom_filters_omitted = 0;
+  uint64_t pages_total = 0, pages_pruned = 0;
   uint64_t runtime_filter_rows_in = 0, runtime_filter_rows_pruned = 0;
   uint64_t build_rows = 0, probe_rows = 0, build_ns = 0, probe_ns = 0;
   uint64_t spill_bytes_written = 0, spill_bytes_read = 0, spill_ns = 0;
@@ -68,6 +69,10 @@ struct QUIXOTE_EXPORT QueryProfile {
   // How much memory the query could use in the end. If nobody has set its limit, that can be more than the limit of its session.
   uint64_t memory_limit = 0;
   uint32_t cpu_threads = 0, io_threads = 0;
+  // How many of `cpu_threads` the query took at most. If it took fewer because it has little to do, this is the CPU time
+  // that was estimated before it ran, else 0.
+  uint32_t query_threads = 0;
+  uint64_t estimated_cpu_ns = 0;
   uint64_t spans_dropped = 0;
   std::vector<OperatorProfile> operators;
   std::vector<TraceSpan> spans;

@@ -352,7 +352,8 @@ void RowsOfTheApplicationDoNotPileUp() {
         s.RegisterQuery("texts", q);
         return s.Sql("SELECT x, t, unnest([x, x + 1]) AS e FROM texts");
       },
-      [](Session& s, const Query& q) { return q.Join(Numbers(s, kTexts, 100), {"x"}, {"x"}); }};
+      [](Session& s, const Query& q) { return q.Join(Numbers(s, kTexts, 100), {"x"}, {"x"}); },
+      [](Session& s, const Query& q) { return q.Join(Numbers(s, kTexts, 100), {"x"}, {"x"}, JoinType::LeftSemi); }};
   for (const auto& step : steps)
     for (const size_t workers : {1, 4}) {
       auto runtime = MakeTestRuntime({workers, 2, 64 << 20, directory.path});
@@ -509,6 +510,54 @@ void AnotherContextComesAfterAFailedStart() {
   CHECK(failed && part->output->table && Values(*part->output->table) == Range(0, 10));
 }
 
+// The same later on: the store has copied rows and has no memory to keep the copy, or it has all rows and no memory to hand them on.
+// Whatever it has not done yet is still to be done. If these rows counted as taken, the next thread would find none left of this batch,
+// and look for a smaller part of nothing for ever. And if the store said that it is done, that thread would wait for somebody who is not
+// there any more.
+void AnotherContextComesAfterAFailedStep() {
+  constexpr int64_t kRows = 40;
+  const Directory directory;
+  for (const bool at_the_end : {false, true}) {
+    size_t failed = 0;
+    // So much is free when a row comes, or only when all are there. Somewhere in between, each request of the store is refused once. In
+    // the second case the first row comes with 12 KiB, which is too little for the reserve of the store. It would help at the end.
+    for (uint64_t room = 0; room < 6 << 10; room += 48) {
+      auto [runtime, order] = ChosenOrder::Make({1, 1, 64 << 20, directory.path});
+      Session session(runtime, 1 << 20);
+      const auto rows = std::make_shared<OutputState>();
+      const auto part = std::make_shared<SharedResult>();
+      const auto store = StoreRows(rows, part, schema, 2);
+      int64_t next = 0;
+      const auto query = RuntimeAccess::Start(session, [&](QueryState& state, size_t index) {
+        {
+          std::lock_guard lock(rows->mutex);
+          if (!rows->batch && next < kRows) rows->PushBatch(FixtureBatch(schema, {Range(next, next + 1)})), ++next;
+          else if (next == kRows) rows->finished = true;
+        }
+        // Two threads come while the memory is short, and one later. In a query the first failure would end it soon.
+        for (int thread = 0; thread < 3; ++thread) {
+          std::optional<MutableBuffer> others;
+          const uint64_t free = state.budget()->state()->Available(), left = at_the_end && next == 1 ? 12 << 10 : room;
+          if (thread < 2 && free > left && (!at_the_end || next == 1 || rows->finished)) others = MutableBuffer::Allocate(state.budget(), free - left);
+          try {
+            const auto result = store(state, index);
+            return result == InvokeResult::Waiting && !rows->finished ? InvokeResult::Ready : result;
+          } catch (const EngineError& error) {
+            CHECK(error.code() == ErrorCode::ResourceLimit);
+            ++failed;
+          }
+        }
+        return InvokeResult::Cancelled;
+      }, 1 << 20, {}, 1);
+      order->RunToEnd(*query);  // Throws if the query stands still.
+      uint64_t kept = part->stored ? part->stored->file.rows() : part->output->table->num_rows();
+      if (part->stored) for (const auto& batch : part->stored->rest) kept += batch.num_rows();
+      CHECK(kept == kRows);
+    }
+    CHECK(failed);
+  }
+}
+
 // With memory left, the store leaves the rows in the channel until more of them come. But no thread makes the next large
 // text before the last one has left the channel. So the store has to take that one, or both wait forever.
 void LargeTextsLeaveTheChannel() {
@@ -565,7 +614,9 @@ void TheLastReaderFreesTheRows() {
   CHECK(stats.total_spilled_bytes && !stats.spilled_bytes);
 }
 // A limit stops the first reader after a few rows, or before it has begun. It must not keep the file and its last rows for
-// the rest of the query. A function of the host sees the sum of the other reader, which is done by then.
+// the rest of the query. A function of the host sees the sum of the other reader, which is done by then. A step that is in the middle
+// of the rows when the limit is reached lets go of them at its end. So the steps come one after the other here. On threads, the system
+// can hold one of them up for longer than the rest of the query takes.
 void AStoppedReaderFreesTheRows() {
   struct Observer final : FunctionEvaluator {
     Observer(const Runtime& r, std::atomic<uint64_t>& bytes) : runtime(r), on_disk(bytes) {}
@@ -580,22 +631,108 @@ void AStoppedReaderFreesTheRows() {
   };
   const Directory directory;
   for (const size_t workers : {1, 4}) {
-    auto runtime = MakeTestRuntime({workers, 2, 64 << 20, directory.path});
+    auto [runtime, order] = ChosenOrder::Make({workers, 2, 64 << 20, directory.path}, ChosenOrder::Calls::AreSteps);
+    order->RunByItself(*runtime);
     Session session(runtime, 1200 << 10);
     std::atomic<uint64_t> on_disk{UINT64_MAX};
-    session.RegisterFunction("acme_look", {{Type::Int64}, Type::Int64, [&](const CallRequest&) {
-      return std::make_shared<Observer>(*runtime, on_disk);
+    session.RegisterFunction("acme_look", {{Type::Int64}, Type::Int64, [&, look = runtime.get()](const CallRequest&) {
+      return std::make_shared<Observer>(*look, on_disk);
     }});
-    for (const char* first : {"SELECT x FROM p WHERE n > 5 LIMIT 3", "SELECT x FROM (SELECT x FROM p UNION ALL SELECT n FROM p) LIMIT 3"}) {
-      on_disk = UINT64_MAX;
-      const auto rows = session.Sql(std::string("WITH p AS (SELECT x, 40000 - x AS n FROM t LIMIT 40000), f AS (") + first + ") "
-                                    "SELECT max(acme_look(u.x + a.m + b.m)) AS y FROM u, (SELECT count(*) AS m FROM f) AS a, (SELECT max(n) AS m FROM p) AS b",
-                                    {{"t", Numbers(session)}, {"u", Numbers(session, 4000, 5)}}).Collect();
-      CHECK(Values(rows) == std::vector<Cell>{3999 + 3 + kRows});
-      CHECK(runtime->stats().total_spilled_bytes > 0);  // nothing else in here needs the disk
-      CHECK(on_disk == 0);
-    }
+    for (const char* first : {"SELECT x FROM p WHERE n > 5 LIMIT 3", "SELECT x FROM (SELECT x FROM p UNION ALL SELECT n FROM p) LIMIT 3"})
+      for (uint64_t seed = 0; seed < 10; ++seed) {
+        order->Seed(seed);
+        on_disk = UINT64_MAX;
+        const auto spilled = runtime->stats().total_spilled_bytes;
+        const auto rows = session.Sql(std::string("WITH p AS (SELECT x, 40000 - x AS n FROM t LIMIT 40000), f AS (") + first + ") "
+                                      "SELECT max(acme_look(u.x + a.m + b.m)) AS y FROM u, (SELECT count(*) AS m FROM f) AS a, (SELECT max(n) AS m FROM p) AS b",
+                                      {{"t", Numbers(session)}, {"u", Numbers(session, 4000, 5)}}).Collect();
+        CHECK(Values(rows) == std::vector<Cell>{3999 + 3 + kRows});
+        CHECK(runtime->stats().total_spilled_bytes > spilled);  // nothing else in here needs the disk
+        CHECK(on_disk == 0);
+      }
   }
+}
+
+// A reader can be in the middle of these rows when it is stopped. It keeps them until the end of its step, and no longer.
+void AReaderThatIsStoppedInAStepLetsGoAtItsEnd() {
+  const Directory directory;
+  auto runtime = MakeTestRuntime({1, 1, 64 << 20, directory.path});
+  Session session(runtime, 1 << 20);
+  std::weak_ptr<const StoredRows> rows;
+  std::shared_ptr<ScanPlan> plan;
+  std::unique_ptr<ScanState> scan;
+  const auto query = RuntimeAccess::Start(session, [&](QueryState& state, size_t index) {
+    if (!scan) {
+      auto stored = std::make_shared<StoredRows>(std::make_shared<BudgetResource>(state.budget()), SpillFile(state.budget()->state()->ledger));
+      CHECK(SpillWriter::TryWrite(stored->file, FixtureBatch(schema, {Range(0, 100)}), state.budget()));
+      stored->pieces.push_back({0, stored->file.size(), 0, stored->file.size()});
+      rows = stored;
+      plan = ScanStoredRows(schema, std::move(stored));
+      scan = plan->Open(state.budget(), {.outputs = {0}}, 1, {});
+    }
+    ScanWork work;
+    if (scan->Next(state, index, 10, work).status == ScanStatus::Waiting) return InvokeResult::Waiting;
+    scan->RequestCancel();
+    CHECK(!rows.expired());
+    scan->Leave(index);
+    CHECK(rows.expired());
+    scan.reset();
+    return InvokeResult::Finished;
+  }, 1 << 20, {}, 1);
+  query->Wait();
+  CHECK(plan && !scan);
+}
+
+// Several parts of a query can go through the rows at the same time. A context whose first part has to wait goes on with the next
+// one, and holds a piece for each. There has to be room for all these pieces and for what the contexts make of them, which is 128 KiB
+// for a grouping that begins.
+void ReadersLeaveRoomForEachOther(size_t readers) {
+  constexpr size_t kContexts = 4;
+  const Directory directory;
+  auto runtime = MakeTestRuntime({kContexts, 2, 64 << 20, directory.path});
+  Session session(runtime, 32 << 20);
+  const auto rows = Numbers(session, 80'000).Collect();
+  const auto from = std::make_shared<OutputState>();
+  const auto part = std::make_shared<SharedResult>();
+  from->internal_sink = true;
+  part->readers.resize(readers);
+  const auto store = StoreRows(from, part, rows.schema(), kContexts);
+  const ScanProjection projection{.outputs = {0}};
+  std::vector<std::shared_ptr<ScanPlan>> plans;
+  std::vector<std::unique_ptr<ScanState>> scans;
+  std::array<size_t, kContexts> asked{};
+  std::atomic<size_t> ready{0}, pieces{0};
+  size_t next = 0;
+  uint64_t free = 0, left = 0;
+  const auto query = RuntimeAccess::Start(session, [&](QueryState& state, size_t index) {
+    const auto& memory = state.budget()->state();
+    if (!ready.load()) {
+      if (index) return InvokeResult::Waiting;
+      {
+        std::lock_guard lock(from->mutex);
+        if (next == rows.batches().size()) from->finished = true;
+        else if (!from->batch) from->PushBatch(rows.batches()[next++]);
+      }
+      if (store(state, index) != InvokeResult::Finished) return state.HasOutstandingIO(index) ? InvokeResult::Waiting : InvokeResult::Ready;
+      CHECK(part->stored && part->stored->pieces.size() >= readers * kContexts);
+      free = memory->Available();
+      for (size_t i = 0; i < readers; ++i) plans.push_back(ScanStoredRows(rows.schema(), part->stored));
+      for (const auto& plan : plans) scans.push_back(plan->Open(state.budget(), projection, kContexts, {}));
+      ready = 1;
+      state.Wake();
+    }
+    while (asked[index] < readers) {
+      ScanWork work;
+      const auto status = scans[asked[index]]->Next(state, index, 1, work).status;
+      if (status == ScanStatus::Waiting) return InvokeResult::Waiting;
+      pieces += status == ScanStatus::Ready;
+      ++asked[index];
+    }
+    if (ready.fetch_add(1) == kContexts) left = memory->Available();
+    return InvokeResult::Finished;
+  }, 1 << 20, {}, kContexts);
+  query->Wait();
+  CHECK(pieces >= readers && free - left + pieces * (128 << 10) <= free);
 }
 
 // The number of readers goes by the memory that the largest piece takes, and not by its size on disk. For small batches of
@@ -705,10 +842,13 @@ int main() {
   RUN(AMissedContextIsMadeUpFor());
   RUN(AProducerWithoutAPlaceHearsOfThem());
   RUN(AnotherContextComesAfterAFailedStart());
+  RUN(AnotherContextComesAfterAFailedStep());
   RUN(LargeTextsLeaveTheChannel());
   RUN(AReaderLetsGoOfItsLastRows());
   RUN(TheLastReaderFreesTheRows());
   RUN(AStoppedReaderFreesTheRows());
+  RUN(AReaderThatIsStoppedInAStepLetsGoAtItsEnd());
+  for (const size_t readers : {2, 4}) RUN(ReadersLeaveRoomForEachOther(readers));
   RUN(APieceKnowsItsSizeInMemory());
   RUN(ACancelLeavesTheRestOfABatch());
   RUN(ManySmallBatches());

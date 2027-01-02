@@ -17,12 +17,8 @@ const char* Name(Coding coding) {
   return std::array{"plain", "dictionary", "a dictionary that ends early", "delta length", "delta bytes", "deltas", "wide deltas", "split", "runs"}[static_cast<size_t>(coding)];
 }
 
-constexpr size_t kRows = 1700, kGroup = 400;
-KindRows MakeRows(bool nulls, uint64_t seed) { return AnyRows(kRows, kGroup, nulls, seed); }
-std::shared_ptr<const Bytes> File(KindRows& rows, Coding coding, const PageLayout& layout) {
-  for (size_t c = 0; c < Kinds().size(); ++c) rows.columns[c + 1].coding = CodingFor(Kinds()[c].type, coding);
-  return MakeFile(rows.columns, layout);
-}
+// A group has several pages of most columns, and more than 256 different values of some, so that the number of an entry needs nine bits.
+constexpr size_t kRows = 1105, kGroup = 260;
 
 using Keep = std::function<bool(size_t)>;
 void CheckCells(const Cells& got, const Cells& all, const Keep& keep, const std::string& what) {
@@ -38,13 +34,13 @@ void CheckCells(const Cells& got, const Cells& all, const Keep& keep, const std:
 // All columns, of the rows that a condition on the first one picks.
 void CheckRows(Session& session, const KindRows& rows, const std::string& what, size_t threads) {
   const std::pair<std::string, Keep> picks[] = {{"true", [](size_t) { return true; }}, {"id % 97 = 5", [](size_t i) { return i % 97 == 5; }},
-                                                {"id % 3 <> 1", [](size_t i) { return i % 3 != 1; }}, {"false", [](size_t) { return false; }}, {"id >= 630 AND id < 1290", [](size_t i) { return i >= 630 && i < 1290; }},
-                                                {"id IN (0, 399, 400, 863, 864, 1199, 1699)", [](size_t i) { return i == 0 || i == 399 || i == 400 || i == 863 || i == 864 || i == 1199 || i == 1699; }}};
+                                                {"id % 3 <> 1", [](size_t i) { return i % 3 != 1; }}, {"false", [](size_t) { return false; }}, {"id >= 410 AND id < 840", [](size_t i) { return i >= 410 && i < 840; }},
+                                                {"id IN (0, 259, 260, 583, 584, 779, 1104)", [](size_t i) { return i == 0 || i == 259 || i == 260 || i == 583 || i == 584 || i == 779 || i == 1104; }}};
   for (const auto& [condition, keep] : std::span(picks).first(threads == 1 ? 2 : std::size(picks))) {
     const auto table = session.Sql("SELECT * FROM t WHERE " + condition).Collect({.max_contexts = threads});
     for (size_t c = 0; c < rows.cells.size(); ++c) {
       const auto& field = table.schema().fields[c];
-      if (c) CHECK(field.type == Kinds()[c - 1].read);
+      if (c) CHECK(field.type == rows.kinds[c - 1]->read);
       CHECK(field.nullable == (rows.columns[c].type.repetition_type == format::FieldRepetitionType::OPTIONAL));
       CheckCells(CellsOf(table, c), rows.cells[c], keep, what + ", " + field.name + " WHERE " + condition);
     }
@@ -52,10 +48,9 @@ void CheckRows(Session& session, const KindRows& rows, const std::string& what, 
 }
 
 // Conditions on a column itself, its groups and its ends.
-void CheckConditions(Session& session, const KindRows& rows, Coding coding, const std::string& what, Random& random) {
+void CheckConditions(Session& session, const KindRows& rows, const std::string& what, Random& random) {
   for (size_t c = 1; c < rows.columns.size(); ++c) {
-    if (rows.columns[c].coding != coding) continue;  // It is PLAIN, which has its own turn.
-    const auto& kind = Kinds()[c - 1];
+    const auto& kind = *rows.kinds[c - 1];
     const auto& values = rows.columns[c].values;
     const auto name = "\"" + kind.name + "\"";
     std::string some, other;
@@ -63,6 +58,8 @@ void CheckConditions(Session& session, const KindRows& rows, Coding coding, cons
       while (true)
         if (const auto& value = values[kGroup + random() % (kRows - kGroup)]) { *pick = *value; break; }
     if (Less(kind, other, some)) std::swap(some, other);
+    // A comparison with an empty text looks only at the lengths.
+    if (kind.type.type == Physical::BYTE_ARRAY && rows.columns[c].type.repetition_type == format::FieldRepetitionType::REQUIRED) some = "";
     const auto same = [&](const std::string& a, const std::string& b) { return a == b || (!Less(kind, a, b) && !Less(kind, b, a)); };
     const auto a = kind.literal(some), b = kind.literal(other);
     const std::pair<std::string, Keep> picks[] = {
@@ -93,25 +90,25 @@ void EveryType(Coding coding, bool version_2) {
   std::fprintf(stderr, "  %s, version %d\n", Name(coding), 1 + version_2);
   Random random(static_cast<uint64_t>(coding) * 2 + version_2);
   for (const bool nulls : {false, true}) {
-    auto rows = MakeRows(nulls, random());
+    auto rows = AnyRows(kRows, kGroup, nulls, random(), [&](const Kind& kind) { return CodingFor(kind.type, coding) == coding; });
+    for (auto& column : std::span(rows.columns).subspan(1)) column.coding = coding;
     const bool runs = nulls != version_2;
     Session session(MakeTestRuntime({.cpu_threads = 3, .io_threads = 2}));
-    session.RegisterQuery("t", ScanParquet(session, {InMemory(File(rows, coding, {.group_rows = kGroup, .version_2 = version_2, .runs = runs}))}));
+    session.RegisterQuery("t", ScanParquet(session, {InMemory(MakeFile(rows.columns, {.group_rows = kGroup, .version_2 = version_2, .runs = runs}))}));
     const auto what = std::string(Name(coding)) + (version_2 ? ", version 2" : ", version 1") + (nulls ? ", nulls" : "") + (runs ? ", runs" : "");
     CheckRows(session, rows, what, 3);
-    CheckConditions(session, rows, coding, what, random);
+    CheckConditions(session, rows, what, random);
   }
 }
 
 constexpr std::array kCodings{Coding::Plain, Coding::Dictionary, Coding::EndsEarly, Coding::DeltaLength, Coding::DeltaBytes, Coding::Deltas, Coding::WideDeltas, Coding::Split, Coding::Runs};
 
-// The compression does not change what a page holds, so the rows are enough here. Each column of a file has another one of the
-// encodings that its type can have. The file is read into the memory of the query.
-void EveryCompression(Codec codec, const char* name) {
+// The compression does not change what a page holds, so the rows are enough here, and they are the same for all. Each column of a file
+// has another one of the encodings that its type can have. The file is read into the memory of the query.
+void EveryCompression(Codec codec, const char* name, std::span<KindRows, 2> without_and_with_nulls) {
   std::fprintf(stderr, "  %s\n", name);
-  Random random(codec);
   for (const bool version_2 : {false, true}) {
-    auto rows = MakeRows(version_2, random());
+    auto& rows = without_and_with_nulls[version_2];
     for (size_t turn = 0; turn < 3; ++turn) {
       for (size_t c = 1; c < rows.columns.size(); ++c) {
         std::vector<Coding> possible;
@@ -122,6 +119,32 @@ void EveryCompression(Codec codec, const char* name) {
       const auto file = MakeFile(rows.columns, {.group_rows = kGroup, .version_2 = version_2, .codec = codec, .runs = true});
       session.RegisterQuery("t", ScanParquet(session, {ParquetFile{.file = std::make_shared<Remote>(file)}}));
       CheckRows(session, rows, std::string(name) + (version_2 ? ", version 2, turn " : ", version 1, turn ") + std::to_string(turn), 1);
+    }
+  }
+}
+
+// The reader moves values to their rows in blocks of 64: without a NULL, with nothing else, and with some. So a page is longer here
+// than several blocks, and it ends inside of one.
+void NullsHereAndThere() {
+  Random random(7);
+  const std::pair<const char*, Keep> places[] = {{"few", [&](size_t) { return random() % 100 == 0; }}, {"half", [&](size_t) { return random() % 2 == 0; }},
+                                                 {"most", [&](size_t) { return random() % 50 != 0; }}, {"in long stretches", [](size_t i) { return i / 130 % 2 == 1; }}};
+  for (const auto& [name, is_null] : places) {
+    for (size_t turn = 0; turn < 3; ++turn) {
+      auto rows = AnyRows(kRows, kRows, false, random());
+      for (size_t c = 1; c < rows.columns.size(); ++c) {
+        auto& column = rows.columns[c];
+        column.type.__set_repetition_type(format::FieldRepetitionType::OPTIONAL);
+        column.page_rows = 0;
+        std::vector<Coding> possible;
+        std::ranges::copy_if(kCodings, std::back_inserter(possible), [&](Coding coding) { return CodingFor(column.type, coding) == coding; });
+        column.coding = possible[(c + turn) % possible.size()];
+        for (size_t i = 0; i < kRows; ++i)
+          if (is_null(i)) column.values[i] = rows.cells[c][i] = std::nullopt;
+      }
+      Session session(MakeTestRuntime({.cpu_threads = 3, .io_threads = 2}));
+      session.RegisterQuery("t", ScanParquet(session, {InMemory(MakeFile(rows.columns, {.version_2 = turn == 1, .runs = turn == 2}))}));
+      CheckRows(session, rows, std::string("NULL: ") + name + ", turn " + std::to_string(turn), 3);
     }
   }
 }
@@ -165,8 +188,8 @@ void RunsOfEveryLength() {
   std::vector<size_t> whole{1023, 1031, 2049};
   for (size_t rows = 8; rows < 42; ++rows) whole.push_back(rows);
   for (const auto rows : whole) {
-    auto same = all;
-    for (auto& column : same) column.values.assign(rows, column.values[0]);
+    std::vector<PageColumn> same;
+    for (const auto& column : all) same.push_back({column.type, Values(rows, column.values[0]), column.coding});
     check(same, [&](size_t c) { return Cells(rows, cells[c][0]); });
   }
 }
@@ -174,12 +197,13 @@ void RunsOfEveryLength() {
 // Our writer has to keep every value as well. It chooses the encodings itself.
 void OurWriter() {
   const auto folder = MakeTestDirectory("quixote-encodings");
-  for (const auto codec : {ParquetCompression::Uncompressed, ParquetCompression::Snappy, ParquetCompression::Gzip, ParquetCompression::Lz4Raw, ParquetCompression::Zstd}) {
-    for (const bool nulls : {false, true}) {
-      auto rows = MakeRows(nulls, 11 + static_cast<uint64_t>(codec));
+  for (const bool nulls : {false, true}) {
+    const auto rows = AnyRows(kRows, kGroup, nulls, 11);
+    const auto file = MakeFile(rows.columns, {.group_rows = kGroup});
+    for (const auto codec : {ParquetCompression::Uncompressed, ParquetCompression::Snappy, ParquetCompression::Gzip, ParquetCompression::Lz4Raw, ParquetCompression::Zstd}) {
       Session session(MakeTestRuntime({.cpu_threads = 1}));
       const auto path = (folder / (std::to_string(static_cast<int>(codec)) + (nulls ? "n" : "") + ".parquet")).string();
-      WriteParquet(ScanParquet(session, {InMemory(File(rows, Coding::Plain, {.group_rows = kGroup}))}), path, {.compression = codec, .row_group_rows = kGroup, .page_rows = 90});
+      WriteParquet(ScanParquet(session, {InMemory(file)}), path, {.compression = codec, .row_group_rows = kGroup, .page_rows = 90});
       RegisterParquet(session, "t", path);
       CheckRows(session, rows, "our writer", 1);
     }
@@ -187,32 +211,33 @@ void OurWriter() {
   std::filesystem::remove_all(folder);
 }
 
-// Decimals whose numbers are smaller than their type go through the scan and the writer in fewer bytes. In the second half they need
-// all of them, so a dictionary of small numbers is behind PLAIN pages of large ones.
+// Decimals whose numbers are smaller than their type go through the scan and the writer in fewer bytes. From row 1500 on they need
+// all of them, so a dictionary of small numbers is behind PLAIN pages of large ones. Our writer makes long pages of all rows, and pages of
+// one or three rows of those around the first large number, in groups with small ones, with both and with large ones.
 void SmallNumbersOfWideDecimals() {
   for (const bool nulls : {false, true}) {
-    // The numbers of j are all equally far apart.
-    const auto rows = Make(std::string("SELECT i, CASE WHEN ") + (nulls ? "i % 5 = 2 THEN NULL WHEN " : "") + "i < 1500 THEN CAST(i % 7 - 3 AS DECIMAL(15, 2)) ELSE CAST(i * 3000000000 - 1 AS DECIMAL(15, 2)) END AS a, CASE WHEN " +
-                           (nulls ? "i % 3 = 1 THEN NULL WHEN " : "") + "i < 1500 THEN CAST(i % 11 - 5 AS DECIMAL(9, 2)) ELSE CAST(i * 3000 AS DECIMAL(9, 2)) END AS b, CASE WHEN " + (nulls ? "i % 4 = 3 THEN NULL WHEN " : "") +
-                           "i < 1500 THEN CAST(i % 13 - 6 AS DECIMAL(30, 2)) ELSE CAST(CAST(i AS DECIMAL(4, 0)) * 1000000000000000000 AS DECIMAL(30, 2)) END AS c, i * 7 AS j FROM range(3000) AS q(i) ORDER BY i");
-    const Answers answers(rows, {"SELECT * FROM {}", "SELECT i, a, b, c, j FROM {} WHERE a < 2 ORDER BY i", "SELECT a, b, c, j FROM {} WHERE i % 97 = 5 OR i = 1499 ORDER BY i", "SELECT a, b, c, j FROM {} WHERE i IN (1234, 2345, 2999) ORDER BY i", "SELECT sum(a) AS a, sum(b) AS b, sum(c) AS c, max(a) AS d, min(b) AS e FROM {}"});
-    for (const auto coding : {Coding::Plain, Coding::Dictionary, Coding::EndsEarly, Coding::Deltas, Coding::Split})
-      for (const bool integers : {false, true}) {
-        auto columns = PagesOf(rows, {.coding = coding, .decimals_as_integers = integers, .required = nulls ? Lines{"i"} : Lines{"i", "a", "b", "c", "j"}});
-        // The rows of a condition on i are picked from the middle of long pages of the others.
-        columns[0].page_rows = 100;
-        const auto file = MakeFile(columns, {.group_rows = 2600, .page_rows = integers ? 2600u : 130u});
-        answers.Check(Name(coding), {file}, 2);
-        // Our writer takes the columns as the scan gives them.
-        Session session(MakeTestRuntime({.cpu_threads = 1}));
-        session.RegisterQuery("t", ScanParquet(session, {InMemory(file)}));
-        for (const uint32_t page_rows : {coding == Coding::Plain ? 1 : 3, 100}) {
+    for (const bool short_pages : {false, true}) {
+      // The numbers of j are all equally far apart.
+      const auto rows = Make(std::string("SELECT i, CASE WHEN ") + (nulls ? "i % 5 = 2 THEN NULL WHEN " : "") + "i < 1500 THEN CAST(i % 7 - 3 AS DECIMAL(15, 2)) ELSE CAST(i * 3000000000 - 1 AS DECIMAL(15, 2)) END AS a, CASE WHEN " +
+                             (nulls ? "i % 3 = 1 THEN NULL WHEN " : "") + "i < 1500 THEN CAST(i % 11 - 5 AS DECIMAL(9, 2)) ELSE CAST(i * 3000 AS DECIMAL(9, 2)) END AS b, CASE WHEN " + (nulls ? "i % 4 = 3 THEN NULL WHEN " : "") +
+                             "i < 1500 THEN CAST(i % 13 - 6 AS DECIMAL(30, 2)) ELSE CAST(CAST(i AS DECIMAL(4, 0)) * 1000000000000000000 AS DECIMAL(30, 2)) END AS c, i * 7 AS j FROM range(" + (short_pages ? "1250, 1650" : "2000") + ") AS q(i) ORDER BY i");
+      const Answers answers(rows, {"SELECT * FROM {}", "SELECT i, a, b, c, j FROM {} WHERE a < 2 ORDER BY i", "SELECT a, b, c, j FROM {} WHERE i % 97 = 5 OR i = 1499 ORDER BY i", "SELECT a, b, c, j FROM {} WHERE i IN (1234, 1333, 1610, 1845, 1999) ORDER BY i", "SELECT sum(a) AS a, sum(b) AS b, sum(c) AS c, max(a) AS d, min(b) AS e FROM {}"});
+      for (const auto coding : {Coding::Plain, Coding::Dictionary, Coding::EndsEarly, Coding::Deltas, Coding::Split})
+        for (const bool integers : {false, true}) {
+          auto columns = PagesOf(rows, {.coding = coding, .decimals_as_integers = integers, .required = nulls ? Lines{"i"} : Lines{"i", "a", "b", "c", "j"}});
+          // The rows of a condition on i are picked from the middle of long pages of the others.
+          columns[0].page_rows = 100;
+          const auto file = MakeFile(columns, {.group_rows = short_pages ? 350u : 1700u, .page_rows = integers ? 1700u : 130u});
+          answers.Check(Name(coding), {file}, 2);
+          // Our writer takes the columns as the scan gives them.
+          Session session(MakeTestRuntime({.cpu_threads = 1}));
+          session.RegisterQuery("t", ScanParquet(session, {InMemory(file)}));
           const auto folder = MakeTestDirectory("quixote-decimals");
-          WriteParquet(session.Sql("SELECT * FROM t"), (folder / "t.parquet").string(), {.row_group_rows = page_rows < 100 ? 700u : 3000u, .page_rows = page_rows});
+          WriteParquet(session.Sql("SELECT * FROM t"), (folder / "t.parquet").string(), {.row_group_rows = short_pages ? 100u : 2000u, .page_rows = !short_pages ? 100u : coding == Coding::Plain ? 1u : 3u});
           answers.Check("our writer", {Load(folder / "t.parquet")}, 1);
           std::filesystem::remove_all(folder);
         }
-      }
+    }
   }
 }
 
@@ -241,7 +266,9 @@ void NoValues() {
 int main() {
   for (const auto coding : kCodings)
     for (const bool version_2 : {false, true}) RUN(EveryType(coding, version_2));
-  for (const auto& [codec, name] : {std::pair{Codec::SNAPPY, "snappy"}, {Codec::GZIP, "gzip"}, {Codec::LZ4_RAW, "lz4"}, {Codec::ZSTD, "zstd"}, {Codec::BROTLI, "brotli"}}) RUN(EveryCompression(codec, name));
+  std::array without_and_with_nulls{AnyRows(kRows, kGroup, false, 1), AnyRows(kRows, kGroup, true, 2)};
+  for (const auto& [codec, name] : {std::pair{Codec::SNAPPY, "snappy"}, {Codec::GZIP, "gzip"}, {Codec::LZ4_RAW, "lz4"}, {Codec::ZSTD, "zstd"}, {Codec::BROTLI, "brotli"}}) RUN(EveryCompression(codec, name, without_and_with_nulls));
+  RUN(NullsHereAndThere());
   RUN(UnknownCompressions());
   RUN(RunsOfEveryLength());
   RUN(OurWriter());

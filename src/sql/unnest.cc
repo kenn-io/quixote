@@ -412,7 +412,7 @@ Unnested UnnestSubquery(PlannerState& st, Relation& outer, const QueryAst& sub, 
     c.physical = physical;
     ExprAst item = PhysicalColumn(physical, sub.pos);
     // A bare NULL takes the type of what it is compared with.
-    if (c.untyped_null && !st.inferred_params) item.kind = ExprKind::Null;
+    if (c.plain_null && !st.inferred_params) item.kind = ExprKind::Null;
     s.items.push_back(Item(std::move(item), c.name));
     inner.push_back(std::move(c));
   }
@@ -790,7 +790,8 @@ KeyedTables PlanDerivedTables(PlannerState& st, const detail::TreePtr<TableRefAs
   auto right = PlanDerivedTables(st, ref->right, outer, domains, beside);
   auto out = std::make_shared<TableRefAst>(*ref);
   const auto type = ref->join_type;
-  if (type == JoinType::Inner || type == JoinType::Cross) {
+  // An ASOF JOIN takes one row of the other side, so it has to be one for its own row of the domain.
+  if ((type == JoinType::Inner && !ref->asof) || type == JoinType::Cross) {
     std::ranges::move(right.keys, std::back_inserter(left.keys));
   } else {
     if (type == JoinType::Full) Fail(ref->pos, "a FULL JOIN with a subquery that reads the outer query is not supported", ErrorCode::NotImplemented);
@@ -799,7 +800,7 @@ KeyedTables PlanDerivedTables(PlannerState& st, const detail::TreePtr<TableRefAs
     // Each row of the kept side finds the rows for its own row of the domain. So ON compares the keys, and not WHERE,
     // which would remove a kept row that finds none.
     if (!other.keys.empty() && (ref->natural || !ref->using_cols.empty())) {
-      Fail(ref->pos, "an outer or semi join with USING or NATURAL is not supported if the table that it looks in is a "
+      Fail(ref->pos, "an outer, semi or ASOF join with USING or NATURAL is not supported if the table that it looks in is a "
                      "subquery that reads the outer query; use ON", ErrorCode::NotImplemented);
     }
     std::vector<ExprAst> on;
@@ -1281,9 +1282,8 @@ Relation JoinKeyedTable(PlannerState& st, const TableRefAst& join, const Relatio
   std::optional<Expr> condition;
   if (!conditions.empty()) condition = FoldBalanced(std::move(conditions), &Expr::And);
   const auto type = outer ? JoinType::Left : JoinType::Inner;
-  const bool flip = !st.inferred_params && (!condition || IsNonThrowingBound(columns, *condition, detail::Overflow::MayHide)) &&
-                    EstimateCardinality(left.query) < EstimateCardinality(right.query);
-  const Query joined = flip ? right.query.Join(left.query, table.keys, table.outer_keys, FlipJoinType(type), condition)
+  const Query joined = KeepLeft(st, left.query, right.query, type, columns, condition)
+                            ? right.query.Join(left.query, table.keys, table.outer_keys, FlipJoinType(type), condition)
                             : left.query.Join(right.query, table.outer_keys, table.keys, type, condition);
   std::vector<Expr> clean;
   for (const auto& c : columns) clean.push_back(Col(c.physical));
@@ -1317,6 +1317,7 @@ bool IsLateralJoin(const TableRefAst& ref) {
 Relation PlanLateralJoin(PlannerState& st, const TableRefAst& join, const WhereConjuncts& where) {
   detail::CheckStack(join.nesting);
   const auto type = join.join_type;
+  if (join.asof) Fail(join.pos, "the second table of an ASOF JOIN cannot be LATERAL", ErrorCode::NotImplemented);
   if (type != JoinType::Inner && type != JoinType::Cross && type != JoinType::Left) {
     Fail(join.pos, "a LATERAL join must be INNER or LEFT");
   }
@@ -1471,7 +1472,9 @@ CteScope OuterScope::PlanCtes(const QueryAst& sub) {
 
 Relation OuterScope::PlanFrom(const QueryAst& sub) {
   st_.outer_scopes.back().reader = "in FROM";
-  Relation from = PlanFromClause(st_, std::get<SelectAst>(sub.body).from.get());
+  const auto& sel = std::get<SelectAst>(sub.body);
+  const InfoSchemaHintsScope info_hints(st_, sel, {}, std::nullopt, 0);
+  Relation from = PlanFromClause(st_, sel.from.get());
   st_.outer_scopes.back().reader = "";
   return from;
 }

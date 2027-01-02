@@ -3,6 +3,7 @@
 #include <nanobind/nanobind.h>
 #include <memory>
 #include <optional>
+#include <vector>
 #include "gil.h"
 #include "quixote/interchange.h"
 #include "query.h"
@@ -82,6 +83,24 @@ class PythonProducerError : public std::exception {
  private:
   std::shared_ptr<std::exception_ptr> holder_;
 };
+
+// Rows as tuples of the values that PyArrow's to_pylist() gives, without PyArrow. A value that Python cannot hold is an error.
+class RowReader {
+ public:
+  // Loads the modules that the types need, such as datetime.
+  explicit RowReader(const Schema& schema);
+  ~RowReader();
+  RowReader(const RowReader&) = delete;
+  RowReader& operator=(const RowReader&) = delete;
+  nb::object Read(const Batch& batch, uint64_t row);
+
+ private:
+  class Values;
+  std::vector<Values> columns_;
+  bool nested_ = false;
+  uint64_t made_ = 0;
+};
+nb::list Rows(const Table& table);
 
 void BindTypes(nb::module_& module);
 nb::object ExportBatch(const Batch&, nb::handle requested_schema);

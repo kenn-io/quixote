@@ -56,26 +56,22 @@ def validate_pythons(pythons, only):
     return sorted(selected.items())
 
 
-def check_pe_objdump(output, *, abi, expect_python):
+def check_pe_objdump(output):
+    """The DLLs in the import table. Python is not among them: a program without Python loads the module as the ADBC driver."""
     if not re.search(r"file format\s+coff-x86-64\b", output, re.IGNORECASE):
         raise ValueError("expected PE32+ x86-64 binary")
     dlls = {match.lower() for match in re.findall(r"^\s*DLL Name:\s*(\S+)", output, re.MULTILINE)}
     if not dlls:
         raise ValueError("no PE DLL imports reported by llvm-objdump")
-    expected_python = f"python{abi.removeprefix('cp')}.dll"
-    allowed_python = {expected_python, "python3.dll"} if expect_python else set()
     for dll in sorted(dlls):
         if (dll in ALLOWED_WINDOWS_SYSTEM_DLLS
-                or dll in allowed_python
                 or (dll.startswith(("api-ms-win-", "ext-ms-win-")) and dll.endswith(".dll"))):
             continue
         raise ValueError(f"unexpected PE dependency: {dll}")
-    if expect_python and expected_python not in dlls:
-        raise ValueError(f"missing expected Python DLL: {expected_python}")
     return sorted(dlls)
 
 
-def verify_pe_dependencies(wheel, *, abi, objdump):
+def verify_pe_dependencies(wheel, *, objdump):
     results = {}
     with tempfile.TemporaryDirectory(prefix="quixote-pe-") as temporary:
         temp_dir = Path(temporary)
@@ -84,26 +80,20 @@ def verify_pe_dependencies(wheel, *, abi, objdump):
             native_members = [n for n in names if n.startswith("quixote/_native.") and n.endswith(".pyd")]
             if len(native_members) != 1:
                 raise ValueError(f"expected one Windows native module in {wheel.name}: {native_members}")
-            adbc_member = "quixote/quixote_adbc.dll"
-            if adbc_member not in names:
-                raise ValueError(f"missing {adbc_member} in {wheel.name}")
-            for member, expect_python in [(native_members[0], True), (adbc_member, False)]:
-                extracted = temp_dir / Path(member).name
-                extracted.write_bytes(archive.read(member))
-                output = subprocess.check_output([str(objdump), "-p", str(extracted)], text=True)
-                results[member] = check_pe_objdump(output, abi=abi, expect_python=expect_python)
+            member, = native_members
+            extracted = temp_dir / Path(member).name
+            extracted.write_bytes(archive.read(member))
+            output = subprocess.check_output([str(objdump), "-p", str(extracted)], text=True)
+            results[member] = check_pe_objdump(output)
     print("QUIXOTE_WHEEL_PE_DEPS " + json.dumps(dict(wheel=wheel.name, dependencies=results)), flush=True)
     return results
 
 
-def _find_llvm_tool(root, name):
+def _find_llvm_tool(name):
     found = shutil.which(name)
-    if found:
-        return Path(found).resolve()
-    candidate = root / "prefix/llvm/bin" / f"{name}.exe"
-    if candidate.is_file():
-        return candidate.resolve()
-    raise ValueError(f"missing {name}; install LLVM clang-cl toolchain first")
+    if not found:
+        raise ValueError(f"missing {name}; see docs/development.md")
+    return Path(found).resolve()
 
 
 def build(root, sdist, output, pythons, only, ccache):
@@ -112,8 +102,8 @@ def build(root, sdist, output, pythons, only, ccache):
     from wheel_manifest import capture_artifacts
 
     selected = validate_pythons(pythons, only)
-    _find_llvm_tool(root, "clang-cl")
-    objdump = _find_llvm_tool(root, "llvm-objdump")
+    _find_llvm_tool("clang-cl")
+    objdump = _find_llvm_tool("llvm-objdump")
     output.mkdir(parents=True, exist_ok=True)
     work = root / "build/release/native"
     parent = work / "source"
@@ -159,7 +149,7 @@ def build(root, sdist, output, pythons, only, ccache):
         if not wheel.name.endswith(f"-{abi}-{abi}-win_amd64.whl"):
             raise ValueError(f"unexpected Windows wheel filename: {wheel.name}")
         capture_artifacts(output / "evidence", wheel, build_dir, outcome="built")
-        verify_pe_dependencies(wheel, abi=abi, objdump=objdump)
+        verify_pe_dependencies(wheel, objdump=objdump)
         canonical = output / wheel.name
         shutil.copy2(wheel, canonical)
         with tempfile.TemporaryDirectory(prefix=identifier + "-", dir=work) as temporary:

@@ -13,13 +13,13 @@
 #include "kernels_ext.h"
 #include "nested_key.h"
 #include "query.h"
-#include "sort.h"
 #include "string_search_block.h"
 #include "temporal.h"
 
 #include <algorithm>
 #include <functional>
 #include <limits>
+#include <ranges>
 #include <unordered_map>
 #include <unordered_set>
 #include "quixote/error.h"
@@ -143,6 +143,12 @@ Expr detail::ExprAccess::Between(Expr probe, Expr low, Expr high, bool symmetric
   return Make(std::move(node));
 }
 Expr detail::ExprAccess::NullIfEqual(Expr a, Expr b) { return Make({Op::NullIf, {}, 1, Type::Int64, a.node_, b.node_}); }
+Expr detail::ExprAccess::LookUpKey(Expr key) {
+  const auto* e = key.node_.get();
+  while (e->op == Op::Cast && e->left) e = e->left.get();
+  const bool computes = e->op == Op::Add || e->op == Op::Subtract || e->op == Op::Multiply || e->op == Op::Negate;
+  return computes ? Make({.op = Op::LookUpKey, .left = key.node_}) : key;
+}
 Expr detail::ExprAccess::NullIfNested(Expr a, Type type, Expr b, bool only_nulls) {
   return Make({Op::NullIf, {}, only_nulls ? kCastOfSql | kCastOnlyNulls : kCastOfSql, std::move(type), a.node_, b.node_});
 }
@@ -859,7 +865,10 @@ void PromoteLengths(std::initializer_list<std::span<Binding>> values) {
     for (auto& value : some) Widen(value, kSecondsToCompare);
 }
 
-bool CanOverflow(const BoundExpr& e);
+bool CanOverflow(const BoundExpr& e, const ColumnBounds* columns = nullptr);
+
+// See ExprAccess::LookUpKey. If the key is converted to a wider type, it is computed there, where it can have a partner.
+std::shared_ptr<const BoundExpr> KeyThatFits(const std::shared_ptr<const BoundExpr>& key);
 
 // For two values that no operator `op` takes, or no comparison.
 [[noreturn]] void ThrowOperands(Op op, const Type& a, const Type& b) {
@@ -1190,6 +1199,17 @@ const Field* SameField(std::span<const Field> fields, std::string_view name, int
   return same == fields.end() ? nullptr : &*same;
 }
 
+// The elements of a list, the key and the value of a map, or the fields of a struct.
+std::span<const Field> PartsOf(const Type& type) {
+  return type.id() == TypeId::kMap ? type.fields().front().type.fields() : type.fields();
+}
+
+// What a cast of two lists, maps or structs puts into part `i` of the new one. Null if that is a new field of a struct.
+const Field* CastSource(const Type& from, const Type& to, size_t i, int64_t mode) {
+  const auto source = PartsOf(from);
+  return to.id() == TypeId::kStruct ? SameField(source, PartsOf(to)[i].name, mode) : &source[i];
+}
+
 Expr CastAs(const Expr& value, const Type& type, int64_t mode) {
   return ExprAccess::Make({Op::Cast, {}, mode, type, ExprAccess::Node(value)});
 }
@@ -1208,8 +1228,7 @@ std::vector<TreePtr<const BoundExpr>> PartCasts(const Type& from, const Type& to
   // The entries stay in their order, which other keys can break: 2 and 10 as text.
   if (maps && to.keys_sorted() && !(from.keys_sorted() && from.key_field().type == to.key_field().type))
     fail(": its keys may not be in order");
-  const auto source = maps ? from.fields().front().type.fields() : from.fields();
-  const auto target = maps ? to.fields().front().type.fields() : to.fields();
+  const auto source = PartsOf(from), target = PartsOf(to);
   BoundPlan parts;
   for (const auto& field : source) {
     auto part = std::make_shared<BoundExpr>(BoundExpr{Op::CastPart, field.type, field.nullable});
@@ -1220,7 +1239,7 @@ std::vector<TreePtr<const BoundExpr>> PartCasts(const Type& from, const Type& to
   std::vector<TreePtr<const BoundExpr>> casts;
   bool found = false;
   for (size_t i = 0; i < target.size(); ++i) {
-    const auto* part = structs ? SameField(source, target[i].name, mode) : &source[i];
+    const auto* part = CastSource(from, to, i, mode);
     const auto bind = [&](const Expr& value) { return Bind(ExprAccess::Get(CastAs(value, target[i].type, mode)), parts, false); };
     const auto cast = [&] {
       try {
@@ -1296,7 +1315,7 @@ std::optional<Binding> BindPackedAs(const ExprNode& pack, const Type& type, int6
   return bound;
 }
 
-std::pair<Int128, Int128> IntegerBounds(const BoundExpr& e, int depth = 0);
+std::pair<Int128, Int128> IntegerBounds(const BoundExpr& e, int depth = 0, const ColumnBounds* columns = nullptr);
 // The number of nodes a non-memoizing pass visits in a bound expression, counting a shared subexpression
 // once per use, saturating. A BETWEEN of nested types binds its probe once but puts it in several
 // comparisons, so this can be far above the physical node count; see the Op::Between case in Bind.
@@ -1311,6 +1330,38 @@ Binding BindNode(const ExprNode& node, const BoundPlan& input, bool reduction, c
 Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
              const BindReduction* extract) {
   return WithPlace(node.place, [&] { return BindNode(node, input, reduction, extract); });
+}
+
+// A single wildcard at either end of a LIKE only needs the corresponding byte comparison.
+void SimplifyLike(BoundExpr& like) {
+  auto& text = like.text;
+  const auto wildcard = text.find_first_of("%_");
+  if (wildcard == std::string::npos || text[wildcard] != '%') return;
+  if (wildcard + 1 == text.size()) {
+    like.op = Op::StartsWith;
+    text.pop_back();
+  } else if (wildcard == 0 && (static_cast<unsigned char>(text[1]) & 0xc0) != 0x80 && text.find_first_of("%_", 1) == std::string::npos) {
+    like.op = Op::EndsWith;
+    text.erase(0, 1);
+  }
+}
+
+// A LIKE whose pattern is the same for all rows, with an escape character. A regular expression says how every match begins, so that
+// a scan of a file can skip what does not. SQL has done this already.
+void UseConstantPattern(const ExprNode& node, BoundExpr& like) {
+  constexpr size_t kMost = 1000;  // A longer one could have more steps than a regular expression may have.
+  const auto& pattern = *node.right;
+  if (node.value || pattern.op != Op::Literal || pattern.name.size() > kMost) return;
+  like.right.reset();
+  if (pattern.name.find(node.name[0]) == std::string::npos) {
+    like.op = Op::Like;
+    like.text = pattern.name;
+    SimplifyLike(like);
+  } else {
+    like.op = Op::RegexpLike;
+    like.text = LikeToRegex(pattern.name, node.name[0], false);  // It also tells two patterns in one query apart.
+    like.regex = CompileRegex(like.text);
+  }
 }
 
 Binding BindNode(const ExprNode& node, const BoundPlan& input, bool reduction, const BindReduction* extract) {
@@ -1442,6 +1493,7 @@ Binding BindNode(const ExprNode& node, const BoundPlan& input, bool reduction, c
       if (StoresBytes(node.op)) {
         result->type = binding.field.type = Type::LargeBinary();
         result->decimal = node.decimal;
+        result->value = node.value;
       }
       if (node.op == Op::KeepNumber) {
         result->type = binding.field.type = child.field.type.fields()[1].type;
@@ -1732,6 +1784,11 @@ Binding BindNode(const ExprNode& node, const BoundPlan& input, bool reduction, c
     result->type = op == Op::StringAgg ? item : AggregateType(op, item);
     return {result, {std::string(name) + "(" + left.field.name + ")", result->type, result->nullable}};
   }();
+  if (node.op == Op::LookUpKey) return [&]() QUIXOTE_OWN_FRAME -> Binding {
+    auto key = KeyThatFits(left.expr);
+    const bool nullable = key->nullable;
+    return {std::move(key), {left.field.name, left.field.type, nullable}};
+  }();
   if (node.op == Op::NullIf) return [&]() QUIXOTE_OWN_FRAME -> Binding {
     auto right = Bind(*node.right, input, false, extract);
     const auto &a = left.field.type, &b = right.field.type;
@@ -1785,6 +1842,7 @@ Binding BindNode(const ExprNode& node, const BoundPlan& input, bool reduction, c
       const auto make = [&](Op op, auto a, auto b) { return std::make_shared<const BoundExpr>(BoundExpr{op, Type::Boolean, nullable, 0, 0, a, b}); };
       const auto within = [&](const Binding& from, const Binding& to) {
         NestedCommonType(from.field.type, left.field.type);
+        NestedCommonType(to.field.type, left.field.type);
         return make(Op::And, make(Op::LessEqual, from.expr, left.expr), make(Op::LessEqual, left.expr, to.expr));
       };
       // The second is for SYMMETRIC. The probe is bound once and shared into two comparisons (four for
@@ -1842,6 +1900,13 @@ Binding BindNode(const ExprNode& node, const BoundPlan& input, bool reduction, c
     result->type = Type::Boolean;
     result->nullable = nullable;
     return {result, {"in(" + left.field.name + ")", Type::Boolean, nullable}};
+  }();
+  if (node.op == Op::OrNull || node.op == Op::Fails) return [&]() QUIXOTE_OWN_FRAME -> Binding {
+    const bool value = node.op == Op::OrNull;
+    result->left = left.expr;
+    result->type = value ? left.field.type : Type::Boolean;
+    result->nullable = value;
+    return {result, {(value ? "or_null(" : "fails(") + left.field.name + ")", result->type, value}};
   }();
   if (node.op == Op::Assert) return [&]() QUIXOTE_OWN_FRAME -> Binding {
     if (left.field.type != Type::Boolean)
@@ -2155,18 +2220,7 @@ Binding BindNode(const ExprNode& node, const BoundPlan& input, bool reduction, c
           std::ranges::transform(result->text, result->text.begin(), LowerAscii);
           break;
         }
-        // A single wildcard at either end only needs the corresponding byte comparison.
-        const auto wildcard = node.name.find_first_of("%_");
-        if (wildcard != std::string::npos && node.name[wildcard] == '%') {
-          if (wildcard + 1 == node.name.size()) {
-            result->op = Op::StartsWith;
-            result->text.pop_back();
-          } else if (wildcard == 0 && (static_cast<unsigned char>(node.name[1]) & 0xc0) != 0x80 &&
-                     node.name.find_first_of("%_", 1) == std::string::npos) {
-            result->op = Op::EndsWith;
-            result->text.erase(0, 1);
-          }
-        }
+        SimplifyLike(*result);
         break;
       }
       case Op::RegexpLike: name = "regexp_like"; break;
@@ -2276,7 +2330,10 @@ Binding BindNode(const ExprNode& node, const BoundPlan& input, bool reduction, c
       result->right = right.expr;
       result->nullable |= right.field.nullable;
       arguments += ", " + right.field.name;
-      if (node.op == Op::LikeExpr && !node.name.empty()) arguments += ", '" + LiteralName(node.name) + "'";
+      if (node.op == Op::LikeExpr && !node.name.empty()) {
+        arguments += ", '" + LiteralName(node.name) + "'";
+        UseConstantPattern(node, *result);
+      }
       if (node.op == Op::RegexpReplace && node.value) arguments += ", true";
     } else if (TakesDigits(node.op) || node.op == Op::TimeBucket) {
       arguments += ", " + std::to_string(node.value);
@@ -2315,7 +2372,8 @@ Binding BindNode(const ExprNode& node, const BoundPlan& input, bool reduction, c
   if (node.op == Op::Cast && (left.field.type.is_nested() || node.type.is_nested())) return [&]() QUIXOTE_OWN_FRAME -> Binding {
     if (left.field.type == node.type) return left;
     const bool try_cast = (node.value & kCastTries) != 0;
-    result->part_casts = PartCasts(left.field.type, node.type, node.value);
+    if (node.type.is_text()) result->op = Op::FormatNested;
+    else result->part_casts = PartCasts(left.field.type, node.type, node.value);
     result->left = left.expr;
     result->value = node.value;
     result->type = binding.field.type = node.type;
@@ -2604,6 +2662,17 @@ BoundPlan StageInput(const BoundPlan& input) {
 }
 }  // namespace
 
+bool CastWritesNested(const Type& from, const Type& to) {
+  CheckStack();
+  if (!from.is_nested()) return false;
+  if (!to.is_nested()) return to.is_text();
+  if (from.id() != to.id() && !(from.is_list() && to.is_list())) return false;
+  const auto parts = PartsOf(to);
+  for (size_t i = 0; i < parts.size(); ++i)
+    if (const auto* part = CastSource(from, to, i, kCastOfSql); part && CastWritesNested(part->type, parts[i].type)) return true;
+  return false;
+}
+
 bool IsWindowFunction(Op op) { return ReadsFrame(op) || (op >= Op::RowNumber && op <= Op::Lead) || op == Op::EwmMean || op == Op::TimeMean; }
 bool IsReduction(Op op) { return IsAggregate(op) || op == Op::CallAggregate; }
 bool ReadsFrame(Op op) {
@@ -2622,17 +2691,19 @@ BoundPlan BindInput(const Schema& schema) {
   return plan;
 }
 
+bool IsWholeColumn(const BoundExpr& value) { return value.op == Op::EncodeKey || value.op == Op::DecodeKey || value.op == Op::SeriesParts; }
+
 // Whether an operator on this plan needs a stage of its own, as its expressions cannot take the place of the
-// values here. Making or reading a key, and the parts of a series, are the whole value of a column and go into no other
-// expression.
+// values here.
 static bool NeedsStage(const BoundPlan& input) {
   return input.aggregate || input.row_limit || !input.order.empty() || input.single_row ||
-         std::ranges::any_of(input.values, [](const auto& value) { return value->op == Op::EncodeKey || value->op == Op::DecodeKey || value->op == Op::SeriesParts; });
+         std::ranges::any_of(input.values, [](const auto& value) { return IsWholeColumn(*value); });
 }
 
 BoundPlan BindFilter(const BoundPlan& input, std::span<const Expr> predicates) {
   if (NeedsStage(input)) return BindFilter(StageInput(input), predicates);
   auto plan = input;
+  plan.seen = {};  // That was for the other conditions alone.
   for (const auto& predicate : predicates) {
     auto binding = Bind(ExprAccess::Get(predicate), input, false);
     if (binding.field.type != Type::Boolean) throw EngineError(ErrorCode::Type, "filter requires a boolean expression");
@@ -2730,13 +2801,17 @@ std::pair<Int128, Int128> PossibleRange(const BoundExpr& e) {
 }
 // The least and the greatest value that an integer expression can have, by its types and literals. Every operator below it
 // fails if it leaves its type. So this looks only a few operators deep, as the binding asks for each of them.
-std::pair<Int128, Int128> IntegerBounds(const BoundExpr& e, int depth) {
+std::pair<Int128, Int128> IntegerBounds(const BoundExpr& e, int depth, const ColumnBounds* columns) {
   const auto type = IntegerRange(e.type);
   if (const auto value = LiteralInteger(e)) return {*value, *value};
   if (depth == 4) return type;
-  const auto of = [&](const BoundExpr& part) { return IntegerBounds(part, depth + 1); };
+  const auto of = [&](const BoundExpr& part) { return IntegerBounds(part, depth + 1, columns); };
   const auto within = [&](Int128 least, Int128 most) { return std::pair{std::max(least, type.first), std::min(most, type.second)}; };
   switch (e.op) {
+    case Op::Column: {
+      const auto known = columns && !e.type.is_unsigned_integer() ? (*columns)(e.column) : std::nullopt;
+      return known ? within(known->first, known->second) : type;
+    }
     case Op::Modulo: return PossibleRange(e);
     case Op::Cast: {
       if (!e.left->type.integer_bits()) return type;
@@ -2755,12 +2830,37 @@ std::pair<Int128, Int128> IntegerBounds(const BoundExpr& e, int depth) {
     default: return type;
   }
 }
-bool CanOverflow(const BoundExpr& e) {
+bool CanOverflow(const BoundExpr& e, const ColumnBounds* columns) {
   if (e.op != Op::Add && e.op != Op::Subtract && e.op != Op::Multiply && e.op != Op::Negate) return false;
   if (!e.type.integer_bits()) return false;
-  const auto [least, most] = ResultBounds(e, [](const BoundExpr& part) { return IntegerBounds(part); });
+  const auto [least, most] = ResultBounds(e, [&](const BoundExpr& part) { return IntegerBounds(part, 0, columns); });
   const auto type = IntegerRange(e.type);
   return least < type.first || most > type.second;
+}
+std::shared_ptr<const BoundExpr> KeyThatFits(const std::shared_ptr<const BoundExpr>& key) {
+  auto e = key;
+  const auto holds = [](const Type& type, const Type& other) {
+    return type.integer_bits() && other.integer_bits() && IntegerRange(type).first <= IntegerRange(other).first && IntegerRange(type).second >= IntegerRange(other).second;
+  };
+  while (e->op == Op::Cast && holds(e->type, e->left->type)) e = e->left;
+  if (!e->can_overflow || CanFailOnAnyRow(*e->left, Overflow::Fails) || (e->right && CanFailOnAnyRow(*e->right, Overflow::Fails))) return key;
+  auto wide = std::make_shared<BoundExpr>(*e);
+  const auto widen = [&](std::shared_ptr<const BoundExpr>& operand) {
+    if (!operand || operand->type == key->type) return;
+    auto cast = std::make_shared<BoundExpr>(BoundExpr{Op::Cast, key->type, operand->nullable});
+    cast->left = operand;
+    operand = std::move(cast);
+  };
+  if (e->type != key->type) {
+    wide->type = key->type;
+    widen(wide->left);
+    widen(wide->right);
+    wide->can_overflow = CanOverflow(*wide);
+  }
+  if (!wide->can_overflow) return wide;
+  auto out = std::make_shared<BoundExpr>(BoundExpr{Op::LookUpKey, key->type, true});
+  out->left = std::move(wide);
+  return out;
 }
 bool NeverZero(const BoundExpr& expr) {
   const auto& e = WithoutIntegerCasts(expr);
@@ -2802,6 +2902,9 @@ bool DecimalCanFail(const BoundExpr& e) {
 }
 }  // namespace
 
+// Whether an interval of constant length is added to a date or a time, such as in ts + INTERVAL 5 HOUR.
+static bool AddsFixedTime(const BoundExpr& e) { return (e.op == Op::DateAddInterval || e.op == Op::DateAddDays) && e.right->op == Op::Literal; }
+
 bool OperatorCanFail(const BoundExpr& e, Overflow overflow) {
   if (!IsComputed(e)) return false;
   if (e.type.id() == TypeId::Decimal128) {
@@ -2810,7 +2913,9 @@ bool OperatorCanFail(const BoundExpr& e, Overflow overflow) {
   }
   if (e.type.has_byte_offsets() || e.type.is_nested()) return true;
   switch (e.op) {
-    case Op::Add: case Op::Subtract: case Op::Multiply: case Op::Negate: return e.can_overflow && overflow == Overflow::Fails;
+    case Op::Add: case Op::Subtract: case Op::Multiply: case Op::Negate:
+      return e.can_overflow && (overflow == Overflow::Fails || overflow == Overflow::TimesMayHide);
+    case Op::DateAddInterval: case Op::DateAddDays: return !AddsFixedTime(e) || (overflow != Overflow::TimesMayHide && overflow != Overflow::AllMayHide);
     case Op::Divide:
     case Op::Less: case Op::LessEqual: case Op::Equal: case Op::NotEqual: case Op::IsDistinctFrom:
     case Op::And: case Op::Or: case Op::Not: case Op::IsNull: case Op::IsNotNull:
@@ -2873,10 +2978,14 @@ int Direction(const BoundExpr& e) {
 
 bool CanFailOnAnyRow(const BoundExpr& e, Overflow overflow) {
   CheckStack();
+  if (e.op == Op::OrNull || e.op == Op::Fails) return false;
+  // Its last step gives NULL where it fails. What is in its operands now can be more than when it was made.
+  if (e.op == Op::LookUpKey) return CanFailOnAnyRow(*e.left->left, overflow) || (e.left->right && CanFailOnAnyRow(*e.left->right, overflow));
   // The operand of another operator, unlike a result, is not stored as text.
   const bool fails = !e.type.has_byte_offsets() ? OperatorCanFail(e, overflow) : IsComputed(e) &&
       (e.op == Op::Cast ? e.type.offset_width() < e.left->type.offset_width() :
        e.op != Op::IfElse && e.op != Op::SimpleCase && e.op != Op::NullIf &&
+       !((e.op == Op::Concat || e.op == Op::ConcatWs) && (overflow == Overflow::MayHide || overflow == Overflow::AllMayHide)) &&
        (e.op < Op::Year || e.op > Op::ParseBoolean || CanFailOnARow(e.op)));
   return fails || (e.left && CanFailOnAnyRow(*e.left, overflow)) || (e.right && CanFailOnAnyRow(*e.right, overflow)) ||
          (e.otherwise && CanFailOnAnyRow(*e.otherwise, overflow)) ||
@@ -2903,10 +3012,29 @@ Int128 LargestInteger(const BoundExpr& e) {
   const auto [least, most] = IntegerBounds(e);
   return std::max(-least, most);
 }
-bool MayOverflow(const BoundExpr& e) {
+
+bool IsShort(const BoundExpr& e, int& room) {
   CheckStack();
-  const auto may = [](const auto& part) { return part && MayOverflow(*part); };
-  return e.can_overflow || may(e.left) || may(e.right) || may(e.otherwise) || std::ranges::any_of(e.fields, may) || std::ranges::any_of(e.part_casts, may);
+  return --room >= 0 && (!e.left || IsShort(*e.left, room)) && (!e.right || IsShort(*e.right, room)) &&
+         (!e.otherwise || IsShort(*e.otherwise, room)) && std::ranges::all_of(e.fields, [&](const auto& field) { return IsShort(*field, room); }) &&
+         std::ranges::all_of(e.part_casts, [&](const auto& cast) { return !cast || IsShort(*cast, room); });
+}
+
+static bool MayOverflow(const BoundExpr& e, const ColumnBounds* columns) {
+  CheckStack();
+  if (e.op == Op::OrNull || e.op == Op::Fails) return false;
+  const auto may = [&](const auto& part) { return part && MayOverflow(*part, columns); };
+  if (e.op == Op::LookUpKey) return may(e.left->left) || may(e.left->right);
+  if (e.can_overflow && (!columns || !e.type.integer_bits() || CanOverflow(e, columns))) return true;
+  return may(e.left) || may(e.right) || may(e.otherwise) || std::ranges::any_of(e.fields, may) || std::ranges::any_of(e.part_casts, may);
+}
+
+bool MayOverflow(const BoundExpr& e) { return MayOverflow(e, nullptr); }
+bool MayOverflow(const BoundExpr& e, const ColumnBounds& columns) { return MayOverflow(e, &columns); }
+std::optional<std::pair<int64_t, int64_t>> BoundsOf(const BoundExpr& e, const ColumnBounds& columns) {
+  if (!e.type.integer_bits() || e.type.is_unsigned_integer()) return {};
+  const auto [least, most] = IntegerBounds(e, 0, &columns);
+  return std::pair(static_cast<int64_t>(least), static_cast<int64_t>(most));
 }
 
 bool MakesSeries(const BoundExpr& e) {
@@ -2989,6 +3117,61 @@ size_t ComputedUses(const ExprNode& node, const BoundPlan& input) {
   for (const auto& field : node.fields) uses += ComputedUses(*field.second, input);
   return uses;
 }
+// How often the first part of a node is planned. A BETWEEN of lists or structs compares it with both ends, and a symmetric one twice. Nobody
+// knows the types yet, but the result of another BETWEEN is none of these. Other parts are not nested so deep that it matters.
+int TimesRead(const ExprNode& node) {
+  if (!node.left) return 0;
+  return node.op != Op::Between || node.left->op == Op::Between ? 1 : node.value ? 4 : 2;
+}
+// Whether the expressions have at most `most` nodes as trees. Nearly every call of the API asks this about a few nodes, so it takes no memory.
+// It also says no if it would have to remember more nodes than have room here.
+bool FewNodes(std::initializer_list<std::span<const Expr>> lists, size_t most) {
+  std::array<const ExprNode*, 64> open;
+  size_t count = 0, nodes = 0;
+  for (const auto& expressions : lists) for (const auto& e : expressions) {
+    open[count++] = &ExprAccess::Get(e);
+    while (count) {
+      const auto& node = *open[--count];
+      if (++nodes > most || count + 6 > open.size()) return false;
+      for (int i = TimesRead(node); i > 0; --i) open[count++] = node.left.get();
+      if (node.right) open[count++] = node.right.get();
+      if (node.otherwise) open[count++] = node.otherwise.get();
+      if (node.fields.empty()) continue;
+      if (count + node.fields.size() > open.size()) return false;
+      for (const auto& field : node.fields) open[count++] = field.second.get();
+    }
+  }
+  return true;
+}
+}  // namespace
+
+void CheckRepeats(std::initializer_list<std::span<const Expr>> lists) {
+  if (current_plan_work) return;  // A statement has a budget for all of its planning.
+  const auto most = max_plan_work;
+  if (FewNodes(lists, most)) return;
+  constexpr auto kMost = uint64_t{1} << 60;
+  std::unordered_map<const ExprNode*, uint64_t> parts;
+  const auto count = [&](const auto& self, const ExprNode& node) -> uint64_t {
+    CheckStack();
+    if (const auto known = parts.find(&node); known != parts.end()) return known->second;
+    uint64_t nodes = 1;
+    if (const auto times = TimesRead(node)) nodes += times * self(self, *node.left);
+    for (const auto* part : {&node.right, &node.otherwise}) if (*part) nodes += self(self, **part);
+    nodes = std::min(nodes, kMost);
+    for (const auto& field : node.fields) nodes = std::min(nodes + self(self, *field.second), kMost);
+    return parts.emplace(&node, nodes).first->second;
+  };
+  uint64_t nodes = 0;
+  for (const auto& expressions : lists)
+    for (const auto& e : expressions) nodes = std::min(nodes + count(count, ExprAccess::Get(e)), kMost);
+  // An expression that is only long has as many parts of its own.
+  if (nodes > most && nodes / kPlanWorkPerExpression > parts.size())
+    throw EngineError(ErrorCode::ResourceLimit,
+                      "an expression repeats its parts too often. It uses the same part several times, and that part does so again. Compute the "
+                      "inner part as a column in a select of its own, and use that column instead");
+}
+
+namespace {
 // How many nodes a walk over an expression of the plan meets again, where it is the most.
 uint64_t MostRepeated(const BoundPlan& plan) {
   uint64_t most = 0;
@@ -3082,7 +3265,6 @@ static bool CallsHost(const Expr& expr) {
 
 namespace {
 bool ContainsDistinct(const ExprNode& node);
-bool ContainsReduction(const ExprNode& node);
 BoundPlan BindDistinctAggregates(const BoundPlan& source, const std::vector<Expr>& keys, const std::vector<Expr>& expressions);
 }  // namespace
 
@@ -3097,10 +3279,20 @@ static std::shared_ptr<const BoundExpr> CountsAllRows(std::shared_ptr<const Boun
 
 void ThrowUnknown(std::string message, std::span<const Field> fields, const std::string& name) {
   message += name;
+  const auto find = [&](std::string_view text) { return std::ranges::find(fields, text, &Field::name); };
+  if (name == "*") message += ". To keep all columns and add some, use with_columns() in Python";
+  if (name.starts_with('-') && find(std::string_view(name).substr(1)) != fields.end())
+    message += ". To begin with the largest value, pass descending=True in Python";
+  if (const auto dot = name.find('.'); dot != std::string::npos) {
+    const auto outer = name.substr(0, dot), inner = name.substr(dot + 1);
+    const auto field = find(outer);
+    if (field != fields.end() && field->type.id() == TypeId::kStruct && std::ranges::find(field->type.fields(), inner, &Field::name) != field->type.fields().end())
+      message += ". A field of a struct is, in Python, col(\"" + outer + "\").struct_field(\"" + inner + "\")";
+  }
   constexpr std::string_view kSuffix = "_right";
   if (name.ends_with(kSuffix)) {
     const auto key = name.substr(0, name.size() - kSuffix.size());
-    if (std::ranges::find(fields, key, &Field::name) != fields.end())
+    if (find(key) != fields.end())
       message += ". A key that both sides of a join share is one column: write " + key + ". To keep both, give the keys of each side, in Python with left_on and right_on";
   }
   throw EngineError(ErrorCode::Invalid, std::move(message));
@@ -3123,6 +3315,7 @@ BoundPlan BindSelect(const BoundPlan& input, const std::vector<Expr>& expression
     return BindDistinctAggregates(input, {}, expressions);
   }
   BoundPlan plan{{{}, input.schema.metadata}, {}, input.predicates};
+  plan.seen = input.seen;
   plan.upstream = input.upstream;
   bool first = true;
   // Most selects name columns in the order they have. So the search for the next one starts there.
@@ -3323,6 +3516,7 @@ bool ContainsDistinct(const ExprNode& node) {
          (node.right && ContainsDistinct(*node.right)) || (node.otherwise && ContainsDistinct(*node.otherwise)) ||
          std::ranges::any_of(node.fields, [](const auto& field) { return ContainsDistinct(*field.second); });
 }
+}  // namespace
 
 bool ContainsReduction(const ExprNode& node) {
   CheckStack();
@@ -3332,6 +3526,7 @@ bool ContainsReduction(const ExprNode& node) {
          std::ranges::any_of(node.fields, [](const auto& field) { return ContainsReduction(*field.second); });
 }
 
+namespace {
 void CheckReductions(const std::vector<Expr>& aggregates) {
   if (!std::ranges::all_of(aggregates, [](const Expr& e) { return ContainsReduction(ExprAccess::Get(e)); }))
     throw EngineError(ErrorCode::Invalid, "grouped values must be reductions");
@@ -3753,18 +3948,10 @@ BoundPlan BindGroupBy(const BoundPlan& input, const std::vector<Expr>& keys,
   return plan;
 }
 
-// Whether a stage sorts by a column that the stage before made for this, the key of a list, struct or map.
-static bool SortsByNestedKeys(const BoundPlan& sort) {
-  return sort.upstream && std::ranges::any_of(sort.order, [&](const auto& key) {
-    return key.column < sort.upstream->values.size() && sort.upstream->values[key.column]->op == Op::EncodeKey;
-  });
-}
-
 BoundPlan BindLimit(const BoundPlan& input, uint64_t rows, uint64_t offset) {
-  // A sort by the keys of lists ends with a projection that drops them. The limit goes below it, next to the sort,
-  // which then keeps only the first rows. That pays as long as they are few: beyond that a sort of all rows is faster.
-  if (input.upstream && SortsByNestedKeys(*input.upstream) && rows <= RowOrder::run_rows && offset <= RowOrder::run_rows - rows &&
-      !NeedsStage(input) && !input.ExtendsRows() && input.predicates.empty() &&
+  // A selection of columns can stand after a sort, for example to drop the keys. The limit goes below it, next to the sort,
+  // which then keeps only the rows up to the end of the page.
+  if (input.upstream && !input.upstream->order.empty() && !NeedsStage(input) && !input.ExtendsRows() && input.predicates.empty() &&
       input.distinct == BoundPlan::Distinct::None && std::ranges::all_of(input.values, [](const auto& v) { return v->op == Op::Column; })) {
     auto plan = input;
     plan.upstream = std::make_shared<BoundPlan>(BindLimit(*input.upstream, rows, offset));
@@ -4218,6 +4405,8 @@ BoundPlan BindCollected(const BoundPlan& input, const std::vector<Expr>& keys, c
     int64_t required;
     std::shared_ptr<const BoundExpr> operand;
     size_t reduction;
+    bool each_once;
+    Expr unbound;
   };
   std::vector<Stored> stored;
   // What is stored needs names that no key or other output has.
@@ -4249,17 +4438,21 @@ BoundPlan BindCollected(const BoundPlan& input, const std::vector<Expr>& keys, c
       operand = CollectedOperand(*node, input);
       bound = Bind(ExprAccess::Get(operand), input, false).expr;
     }
+    const bool each_once = (node->op == Op::ListAgg || node->op == Op::StringAgg) && node->value;
     const auto known = std::ranges::find_if(stored, [&](const Stored& s) {
       return s.op == op && s.order == order && s.required == required && BoundExprEqual(s.operand, bound);
     });
     if (known != stored.end()) {
+      known->each_once &= each_once;
       outputs.push_back({known->reduction, std::move(reader)});
       continue;
     }
-    stored.push_back({op, order, required, std::move(bound), reductions.size()});
+    stored.push_back({op, order, required, std::move(bound), reductions.size(), each_once, operand});
     outputs.push_back({reductions.size(), std::move(reader)});
     reductions.push_back(ExprAccess::Store(op, operand, order, required).Alias(prefix + std::to_string(stored.size())));
   }
+  for (size_t s = 0; s < stored.size(); ++s)
+    if (stored[s].each_once) reductions[stored[s].reduction] = ExprAccess::Store(Op::Collect, stored[s].unbound, 0, kEachOnce).Alias(prefix + std::to_string(s + 1));
   const auto groups = keys.empty() && !distinct ? BindSelect(input, reductions) : BindGroupBy(input, keys, reductions);
   auto plan = StageInput(groups);
   const auto fields = std::exchange(plan.schema.fields, {});
@@ -4334,26 +4527,46 @@ ScanProjection PruneInput(BoundPlan& plan, std::optional<size_t> first_filter) {
   return projection;
 }
 
-void ProjectByteLengths(BoundPlan& plan, ScanProjection& projection, bool all_byte_types) {
+void ProjectByteLengths(BoundPlan& plan, ScanProjection& projection, bool all_byte_types,
+                        std::span<const uint8_t> char_length_columns) {
   // Direct projections and aggregate operands can use the same length slot.
-  // Leave a slot alone if any key or other output needs the actual strings.
+  // Leave a slot alone if any key or other output needs the actual strings or mixes byte/char lengths.
   auto length = [&](const auto& expr) -> const BoundExpr* {
     const auto* arg = plan.aggregate ? expr->left.get() : expr.get();
-    if (!arg || arg->op != Op::ByteLength || arg->left->op != Op::Column) return nullptr;
-    const bool ok = all_byte_types ? arg->left->type.has_byte_offsets() : arg->left->type == Type::Utf8;
-    return ok ? arg : nullptr;
+    if (!arg || !arg->left || arg->left->op != Op::Column) return nullptr;
+    if (arg->op == Op::ByteLength) {
+      const bool ok = all_byte_types ? arg->left->type.has_byte_offsets() : arg->left->type == Type::Utf8;
+      return ok ? arg : nullptr;
+    }
+    if (arg->op == Op::Length && arg->left->type.is_text()) {
+      const size_t phys = projection.outputs[arg->left->column];
+      if (phys < char_length_columns.size() && char_length_columns[phys]) return arg;
+    }
+    return nullptr;
   };
   if (std::ranges::none_of(plan.values, length)) return;
-  std::vector<bool> needs_bytes(projection.outputs.size());
-  auto keep = [&](size_t slot) { needs_bytes[slot] = true; };
-  for (const auto& key : plan.keys) VisitColumnRefs(*key, keep);
-  for (const auto& value : plan.values)
-    if (!length(value)) VisitColumnRefs(*value, keep);
+  enum Kind : uint8_t { kNone = 0, kByte = 1, kChar = 2, kBlocked = 3 };
+  std::vector<uint8_t> kinds(projection.outputs.size(), kNone);
+  auto block = [&](size_t slot) { kinds[slot] = kBlocked; };
+  for (const auto& key : plan.keys) VisitColumnRefs(*key, block);
+  for (const auto& value : plan.values) {
+    if (const auto* arg = length(value)) {
+      const size_t slot = arg->left->column;
+      const uint8_t want = arg->op == Op::ByteLength ? kByte : kChar;
+      if (kinds[slot] == kNone) kinds[slot] = want;
+      else if (kinds[slot] != want) kinds[slot] = kBlocked;
+    } else {
+      VisitColumnRefs(*value, block);
+    }
+  }
   for (auto& value : plan.values) {
     const auto* arg = length(value);
-    if (!arg || needs_bytes[arg->left->column]) continue;
-    const auto slot = arg->left->column;
-    projection.byte_lengths.push_back(projection.outputs[slot]);
+    if (!arg) continue;
+    const size_t slot = arg->left->column;
+    if (kinds[slot] != kByte && kinds[slot] != kChar) continue;
+    auto& target = kinds[slot] == kByte ? projection.byte_lengths : projection.char_lengths;
+    const size_t phys = projection.outputs[slot];
+    if (std::ranges::find(target, phys) == target.end()) target.push_back(phys);
     auto column = std::make_shared<BoundExpr>(BoundExpr{Op::Column, Type::Int64, arg->nullable, slot});
     if (plan.aggregate) {
       auto aggregate = std::make_shared<BoundExpr>(*value);
@@ -4366,16 +4579,57 @@ void ProjectByteLengths(BoundPlan& plan, ScanProjection& projection, bool all_by
 }
 
 void ProjectCounts(const BoundPlan& plan, ScanProjection& projection) {
-  if (!plan.aggregate) return;
-  std::vector<bool> counted(projection.outputs.size()), needs_values(projection.outputs.size());
-  const auto reads = [&](const BoundExpr& expr) { VisitColumnRefs(expr, [&](size_t slot) { needs_values[slot] = true; }); };
-  for (const auto& key : plan.keys) reads(*key);
-  for (const auto& value : plan.values) {
-    if (value->op == Op::Count && value->left->op == Op::Column) counted[value->left->column] = true;
-    else reads(*value);
+  auto mark_validity_usage = [&](const BoundExpr& expr, std::vector<bool>& valid_used, std::vector<bool>& value_used) {
+    auto walk = [&](auto& self, const BoundExpr& e) -> void {
+      if ((e.op == Op::IsNull || e.op == Op::IsNotNull) && e.left && e.left->op == Op::Column) {
+        if (e.left->column < valid_used.size()) valid_used[e.left->column] = true;
+        return;
+      }
+      if (e.op == Op::Column) {
+        if (e.column < value_used.size()) value_used[e.column] = true;
+        return;
+      }
+      if (e.left) self(self, *e.left);
+      if (e.right) self(self, *e.right);
+      if (e.otherwise) self(self, *e.otherwise);
+      for (const auto& f : e.fields) if (f) self(self, *f);
+    };
+    walk(walk, expr);
+  };
+  if (projection.filtering && !plan.predicates.empty()) {
+    std::vector<bool> valid_used(projection.filters.size()), value_used(projection.filters.size());
+    for (const auto& pred : plan.predicates) mark_validity_usage(*pred, valid_used, value_used);
+    for (size_t slot = 0; slot < valid_used.size(); ++slot)
+      if (valid_used[slot] && !value_used[slot]) projection.validity_filters.push_back(projection.filters[slot]);
   }
-  for (size_t slot = 0; slot < counted.size(); ++slot)
-    if (counted[slot] && !needs_values[slot]) projection.counted.push_back(projection.outputs[slot]);
+  if (!plan.order.empty() || plan.window) return;
+  std::vector<bool> valid_out(projection.outputs.size()), value_out(projection.outputs.size());
+  const auto reads_out = [&](const BoundExpr& expr) {
+    VisitColumnRefs(expr, [&](size_t slot) {
+      if (slot < value_out.size()) value_out[slot] = true;
+    });
+  };
+  for (const auto& key : plan.keys) reads_out(*key);
+  if (plan.aggregate) {
+    std::vector<bool> counted(projection.outputs.size()), needs_values(projection.outputs.size());
+    const auto reads = [&](const BoundExpr& expr) { VisitColumnRefs(expr, [&](size_t slot) { needs_values[slot] = true; }); };
+    for (const auto& key : plan.keys) reads(*key);
+    for (const auto& value : plan.values) {
+      if (value->op == Op::Count && value->left->op == Op::Column) {
+        counted[value->left->column] = true;
+        if (value->left->column < valid_out.size()) valid_out[value->left->column] = true;
+      } else {
+        reads(*value);
+        mark_validity_usage(*value, valid_out, value_out);
+      }
+    }
+    for (size_t slot = 0; slot < counted.size(); ++slot)
+      if (counted[slot] && !needs_values[slot]) projection.counted.push_back(projection.outputs[slot]);
+  } else {
+    for (const auto& value : plan.values) mark_validity_usage(*value, valid_out, value_out);
+  }
+  for (size_t slot = 0; slot < valid_out.size(); ++slot)
+    if (valid_out[slot] && !value_out[slot]) projection.validity_only.push_back(projection.outputs[slot]);
 }
 
 void ProjectCodedText(const BoundPlan& plan, ScanProjection& projection, bool distinct) {
@@ -4387,28 +4641,86 @@ void ProjectCodedText(const BoundPlan& plan, ScanProjection& projection, bool di
     const auto reads = [&](const BoundExpr& expr) { VisitColumnRefs(expr, [&](size_t slot) { needs_text[slot] = true; }); };
     for (size_t out = 0; out < plan.values.size(); ++out) {
       const bool accepted = out < 64 && (projection.accepts_coded_text & (uint64_t{1} << out)) != 0;
-      if (!accepted || plan.values[out]->op != Op::Column) reads(*plan.values[out]);
+      const auto& value = *plan.values[out];
+      const bool gathered = out < projection.gathers_text.size() && projection.gathers_text[out];  // A join key can go out twice.
+      if (accepted && ChosenText(value)) reads(*value.left);
+      else if (!(accepted || gathered) || value.op != Op::Column) reads(value);
     }
     for (size_t out = 0; out < plan.values.size() && out < 64; ++out) {
       if (!(projection.accepts_coded_text & (uint64_t{1} << out))) continue;
-      const auto& col = *plan.values[out];
+      const auto* chosen = ChosenText(*plan.values[out]);
+      const auto& col = chosen ? *chosen : *plan.values[out];
       if (col.op != Op::Column || !col.type.has_byte_offsets() || needs_text[col.column]) continue;
       projection.coded_text.push_back(projection.outputs[col.column]);
       needs_text[col.column] = true;
     }
     return;
   }
-  std::vector<bool> needs_text(projection.outputs.size());
-  const auto reads = [&](const BoundExpr& expr) { VisitColumnRefs(expr, [&](size_t slot) { needs_text[slot] = true; }); };
-  for (const auto& key : plan.keys) if (key->op != Op::Column) reads(*key);
-  const auto counted = [&](const BoundExpr& value) { return distinct && IsDistinctAggregate(value.op) && value.left->op == Op::Column; };
-  for (const auto& value : plan.values) if (!counted(*value)) reads(*value);
-  const auto add = [&](const BoundExpr& column) {
-    if (column.op != Op::Column || !column.type.has_byte_offsets() || needs_text[column.column]) return;
-    projection.coded_text.push_back(projection.outputs[column.column]);
-    needs_text[column.column] = true;  // Listed once.
+  std::vector<bool> needs_text(projection.outputs.size()), uses_coded(projection.outputs.size());
+  const auto reads = [&](const BoundExpr& expr) {
+    VisitColumnRefs(expr, [&](size_t slot) {
+      if (slot < needs_text.size()) needs_text[slot] = true;
+    });
   };
-  for (const auto& key : plan.keys) add(*key);
-  for (const auto& value : plan.values) if (counted(*value)) add(*value->left);
+  auto visit_value = [&](auto& self, const BoundExpr& expr) -> void {
+    if ((expr.op == Op::IsNull || expr.op == Op::IsNotNull) && expr.left && expr.left->op == Op::Column) {
+      if (expr.left->column < uses_coded.size()) uses_coded[expr.left->column] = true;
+      return;
+    }
+    if ((expr.op == Op::Equal || expr.op == Op::NotEqual || expr.op == Op::Less || expr.op == Op::LessEqual) &&
+        expr.left && expr.right) {
+      const bool l_col = expr.left->op == Op::Column && expr.left->type.has_byte_offsets();
+      const bool r_col = expr.right->op == Op::Column && expr.right->type.has_byte_offsets();
+      if (l_col && expr.right->op == Op::Literal) {
+        if (expr.left->column < uses_coded.size()) uses_coded[expr.left->column] = true;
+        return;
+      }
+      if (r_col && expr.left->op == Op::Literal) {
+        if (expr.right->column < uses_coded.size()) uses_coded[expr.right->column] = true;
+        return;
+      }
+      if (l_col && r_col) {
+        if (expr.left->column < uses_coded.size()) uses_coded[expr.left->column] = true;
+        if (expr.right->column < uses_coded.size()) uses_coded[expr.right->column] = true;
+        return;
+      }
+    }
+    if (expr.op == Op::Column) {
+      if (expr.column < needs_text.size()) needs_text[expr.column] = true;
+      return;
+    }
+    if (expr.left) self(self, *expr.left);
+    if (expr.right) self(self, *expr.right);
+    if (expr.otherwise) self(self, *expr.otherwise);
+    for (const auto& f : expr.fields) if (f) self(self, *f);
+  };
+  for (const auto& key : plan.keys) {
+    if (key->op == Op::Column) {
+      if (key->column < uses_coded.size() && key->type.has_byte_offsets()) uses_coded[key->column] = true;
+    } else {
+      reads(*key);
+    }
+  }
+  for (const auto& value : plan.values) {
+    if ((value->op == Op::Count || value->op == Op::Min || value->op == Op::Max || value->op == Op::AnyValue ||
+         (distinct && IsDistinctAggregate(value->op))) &&
+        value->left && value->left->op == Op::Column) {
+      if (value->left->column < uses_coded.size() && value->left->type.has_byte_offsets())
+        uses_coded[value->left->column] = true;
+    } else if (value->op == Op::KeepFirst && value->left && value->left->op == Op::StructPack) {
+      for (const auto& f : value->left->fields) {
+        if (f && f->op == Op::Column && f->type.has_byte_offsets()) {
+          if (f->column < uses_coded.size()) uses_coded[f->column] = true;
+        } else if (f) {
+          visit_value(visit_value, *f);
+        }
+      }
+    } else {
+      visit_value(visit_value, *value);
+    }
+  }
+  for (size_t slot = 0; slot < uses_coded.size(); ++slot) {
+    if (uses_coded[slot] && !needs_text[slot]) projection.coded_text.push_back(projection.outputs[slot]);
+  }
 }
 }  // namespace quixote::detail

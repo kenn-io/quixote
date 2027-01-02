@@ -12,7 +12,9 @@ generated: { by: claude-code/claude-opus-5-6, at: "2026-12-22T10:59:17Z" }
 Groupings use the original linear lookup in the table of each context, and
 SwissTable lookup in hash partitions. A partition that only counts the rows of
 each number uses a third table if its rows wait until the input ends, see
-[below](#counts-of-a-number). Two replacements for the linear lookup were tried:
+[below](#counts-of-a-number). And a fourth one counts hashes, where only the
+groups with the most rows are wanted, see [below](#counts-of-hashes). Two
+replacements for the linear lookup were tried:
 Acero's batched SwissTable algorithms for every grouping, and a fingerprint
 index. Both slowed common queries down, so neither was adopted.
 Their code is no longer in the tree. Read it in
@@ -27,6 +29,10 @@ than 64 MiB per context. A context may hold more if its groups repeat and the
 table still fits its share of the last cache (`RadixGroupState::TableLimit`).
 For large inputs the contexts also count their groups together
 (`GroupCensus`), and switch as soon as there are more than that limit.
+Once 85% of the input is read they keep their tables, since to move the groups
+would cost more than the rest of the rows can gain. That share is counted for all
+contexts together, without what the scan skips. How much one of them has read, or how many rows it has for each
+group, is chance, and the same query has to divide in every run or in none.
 Other groupings and the initial per-context tables keep the original lookup.
 Its [measurements](https://github.com/kenn-io/quixote/blob/9a5c7db2a1eafee3c9163cd1e1d5934cab4c6dd5/docs/development-progress.md#hash-partitioned-grouping-for-many-groups)
 cover whole queries on Linux x86-64 and on an Apple M5 Max. The largest groupings
@@ -39,6 +45,13 @@ the skewed integer key was 17% slower at 18 threads on the M5 Max, compared
 with 130% slower when every allocation took the mutex. That loss, four slower
 ClickBench queries and slower string-key groupings that spill are accepted.
 
+With little memory for the number of contexts, only one of them begins a table. If the
+keys come in no order, the table of each context gets nearly all groups, so many
+contexts could fail where one does not. After a step it shows how often keys repeat,
+and that tells how large the tables become. Then as many contexts join as have room,
+twice as many each time (`Pipeline::MayGroup`). The hash partitions wait as long as the
+tables fit, because for a few thousand groups they take several times as long.
+
 The November 16 decision supersedes the earlier choice to avoid SwissTable
 in the initial numeric grouping implementation (provenance in
 [slice4-grouping-provenance.json](slice4-grouping-provenance.json)). Reuse the
@@ -48,8 +61,8 @@ thread-indexed aggregate state.
 
 ### Counts of a number
 
-`SELECT UserID, count(*) ... GROUP BY UserID ORDER BY count(*) DESC LIMIT 10`
-keeps few groups, so the rows of a partition can wait until the input ends
+In `SELECT UserID, count(*) ... GROUP BY UserID` the rows of a partition can
+wait until the input ends, if there is memory for them
 (`RadixGroupState::Defer`). Then one thread gets all of them at once. If the key
 is one whole number, date or time, and nothing but `count(*)` is asked for, it
 counts them in a `NumberCounts` (`src/number_counts.h`). Only `UBIGINT` does not
@@ -78,6 +91,50 @@ It is not for other groupings:
   has to be written to disk if there is none. `GroupState` can do both.
 - A slot with more values than one gets larger, and then a free slot costs as
   much as a taken one. SwissTable stores the values without gaps.
+
+### Counts of hashes
+
+`SELECT UserID, SearchPhrase, count(*), ... ORDER BY count(*) DESC LIMIT 10`
+wants ten of 24 million groups. If the rows wait until the input ends, each has
+32 bits of the hash of its key. `RadixGroupState::GroupTheBest` first counts the
+rows of each hash in a `HashCounts` (`src/number_counts.h`), with eight bytes for
+each. Then only the rows of about 1,000 of the most frequent hashes become
+groups, with their texts and sums.
+
+This is exact. Keys can share a hash, so the count of a hash is at least the
+count of each of its keys. If as many groups as are wanted have at least as many
+rows as any hash that was left out, they are the best. Else all other rows become
+groups, too. With ties that matter, because there is a second sort key, they need
+more rows than any such hash. `PartitionHooks().choice_mask` leaves fewer bits of
+the hashes, so that a test can see all of that.
+
+A query fails if the sum of any group does not fit into its type, also of a group
+that nobody gets to see. So a group may be left out only if its sums fit. It has
+fewer rows than the hashes that were chosen, and the count has looked for the
+largest value too, so that is known without its sum. If the sums might not fit, or
+if there is no room for the counts and a group for each row, all rows become
+groups.
+
+The counts are of no use if most rows would have to become groups anyway. That is
+so if all keys have equally many rows and a second sort key decides between them.
+A partition sees that after the count and groups all rows at once. If that happens
+in more partitions than gain by the counts, the next ones do not count.
+
+Compared with a group for each key, best times in turns, x86-64 with 16 threads:
+
+| ClickBench query | all groups | the best |
+| --- | ---: | ---: |
+| 12, a text | 205 ms | 175 ms |
+| 16, a number and a text | 387 ms | 304 ms |
+| 18, two numbers and a text | 650 ms | 501 ms |
+| 32, two numbers, with a sum and an average | 570 ms | 396 ms |
+
+`RadixGroupState::GroupTheBestPrefixes` does the same for the keys with the most
+different values of a column. [engine.md](engine.md) says how that goes with
+`count(DISTINCT)`.
+
+One whole number that is only counted stays with `NumberCounts`, which reads each
+row once and is up to a tenth faster than this.
 
 ## Acero batch lookup
 

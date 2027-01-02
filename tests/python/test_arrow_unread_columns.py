@@ -93,10 +93,47 @@ def test_the_table_keeps_the_column(session):
     session.register("t", table(UNREAD["interval"][0]), primary_key=["i"])
     described = {row["column_name"]: row["column_type"] for row in rows(session, "DESCRIBE t")}
     assert list(described) == ["i", "s", "x", "t", "n"] and described["x"] == "interval_month_day_nano (cannot be read)"
+    # A first look at the table says so, too, and has the others.
+    summary = {row[0]: row[1:] for row in session.sql("SELECT column_name, column_type, count, min, null_percentage FROM (SUMMARIZE t)").collect().rows()}
+    assert list(summary) == list(described) and summary["x"][0] == described["x"] and summary["x"][2:] == (None, None) and summary["i"][2] is not None
     session.execute("CREATE VIEW v AS SELECT i, n FROM t")
     assert rows(session, "SELECT * FROM v WHERE i = 3") == [{"i": 3, "n": 2.5}]
     # With new rows, the table would lose the column.
     for change in ("INSERT INTO t (i) VALUES (4)", "DELETE FROM t WHERE i = 1", "UPDATE t SET n = 0", "CREATE VIEW w AS SELECT * FROM t"):
+        with pytest.raises(NotImplementedError, match="cannot read the Arrow column 'x'"):
+            session.execute(change)
+    assert rows(session, "SELECT count(*) AS c FROM t") == [{"c": 3}]
+
+
+def test_a_summary_of_no_columns_has_the_types_of_every_summary(session):
+    session.register("nothing", pa.table({}))
+    session.register("one", pa.table({"a": [1]}))
+    empty = session.sql("SUMMARIZE nothing").collect()
+    assert empty.num_rows == 0 and [f.type for f in empty.schema.fields] == [f.type for f in session.sql("SUMMARIZE one").schema.fields]
+
+
+# An empty table of pandas or Polars of which only the names are known has such columns, and so has one without any value.
+@pytest.mark.parametrize("make", [lambda t: t, lambda t: pa.concat_tables([t, t.slice(1)]), lambda t: t.slice(1), lambda t: t.slice(0, 0), lambda t: t.to_batches()[0]],
+                         ids=["table", "parts", "slice", "no rows", "batch"])
+@pytest.mark.parametrize("name", ["interval", "null"])
+def test_a_table_with_no_other_column_has_rows(session, name, make):
+    x, shown = UNREAD[name]
+    data = make(pa.table({"x": x, "y": x}))
+    for source, options in sources(session, data):
+        assert rows(session, f"SELECT count(*) AS c FROM {source}", **options) == [{"c": data.num_rows}]
+        assert rows(session, f"SELECT 7 AS a FROM {source}", **options) == [{"a": 7}] * data.num_rows
+        assert rows(session, f"SELECT k, count(*) AS c FROM (VALUES (1), (2)) AS v(k), {source} GROUP BY k ORDER BY k", **options) == [{"k": k, "c": data.num_rows} for k in (1, 2) if data.num_rows]
+        for query in (f"SELECT x FROM {source}", f"SELECT * FROM {source}", f"SELECT count(y) FROM {source}"):
+            with pytest.raises(NotImplementedError) as error:
+                rows(session, query, **options)
+            assert "cannot read the Arrow column" in str(error.value) and shown in str(error.value)
+
+
+def test_a_stream_and_a_changed_table_with_no_other_column(session):
+    data = pa.table({"x": pa.nulls(3)})
+    session.register("t", data.to_reader())
+    assert rows(session, "SELECT count(*) AS c FROM t") == rows(session, "SELECT count(*) AS c FROM given", tables={"given": data.to_reader()}) == [{"c": 3}]
+    for change in ("DELETE FROM t", "UPDATE t SET x = 0", "INSERT INTO t VALUES (1)", "CREATE TABLE w AS SELECT * FROM t"):
         with pytest.raises(NotImplementedError, match="cannot read the Arrow column 'x'"):
             session.execute(change)
     assert rows(session, "SELECT count(*) AS c FROM t") == [{"c": 3}]
@@ -130,6 +167,4 @@ def test_adbc_names_the_column():
 def test_a_query_of_the_whole_table_fails_at_once(session):
     with pytest.raises(NotImplementedError, match=r"cannot read the Arrow column 'x': the type interval_month_day_nano is not supported. Leave it out"):
         session.from_arrow(table(UNREAD["interval"][0]))
-    with pytest.raises(NotImplementedError, match="cannot read the Arrow column 'x'"):
-        session.register("t", pa.table({"x": UNREAD["interval"][0]}))
     assert session.tables() == []

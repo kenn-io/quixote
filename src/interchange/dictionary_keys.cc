@@ -96,7 +96,7 @@ bool OffsetsAscend(const NestedColumns& dictionary) {
 }
 
 Column ReadKey(const ArrowSchema& field, const ArrowArray& column, const Field& target, int64_t skip, int64_t rows,
-               const Lender& lend, std::shared_ptr<const NestedColumns> dictionary, bool offsets_checked) {
+               const Lender& lend, std::shared_ptr<const NestedColumns> dictionary, bool offsets_checked, bool validated) {
   const foreign::Source indices(&field, &column);
   if (skip > column.length || rows > column.length - skip) foreign::Malformed("dictionary column too short");
   const auto& entries = *column.dictionary;
@@ -116,7 +116,7 @@ Column ReadKey(const ArrowSchema& field, const ArrowArray& column, const Field& 
     MutableBuffer numbers;
     if (!direct) numbers = MutableBuffer::Allocate(lend.budget, CheckedSize(lead + rows, sizeof(uint32_t)));
     const auto limit = static_cast<uint64_t>(entries.length);
-    const bool within = VisitNumbers(indices.Type(), [&]<class Number>(Number) {
+    const bool within = (direct && validated) || VisitNumbers(indices.Type(), [&]<class Number>(Number) {
       const auto* from = static_cast<const std::byte*>(column.buffers[1]) + CheckedSize(first, sizeof(Number));
       return direct ? NumbersWithin<Number>(from, rows, limit)
                     : WidenNumbers<Number>(from, rows, limit, reinterpret_cast<uint32_t*>(numbers.data()) + lead);
@@ -160,6 +160,114 @@ Column ReadKey(const ArrowSchema& field, const ArrowArray& column, const Field& 
     out.values = std::move(numbers).Freeze();
     out.validity = std::move(validity).Freeze();
   }
+  return out;
+}
+
+Column ReadKeyValidity(const ArrowSchema& field, const ArrowArray& column, const Field& target, int64_t skip,
+                       int64_t rows, const Lender& lend, bool validated) {
+  const foreign::Source indices(&field, &column);
+  if (skip > column.length || rows > column.length - skip) foreign::Malformed("dictionary column too short");
+  const auto& entries = *column.dictionary;
+  const foreign::Source texts(field.dictionary, &entries);
+  Column out;
+  if (!rows) return out;
+  const auto first = column.offset + skip;
+  const auto lead = first % 8;
+  const auto bitmap_as_it_is = [&] {
+    return lend(static_cast<const std::byte*>(column.buffers[0]) + (first - lead) / 8, (lead + rows + 7) / 8);
+  };
+  if (entries.length == 0) {
+    if (!validated) {
+      for (int64_t i = 0; i < rows; ++i) {
+        if (!indices.IsNull(skip + i)) foreign::Malformed("dictionary index out of range");
+      }
+      if (!target.nullable) foreign::Malformed("non-nullable field contains nulls");
+    }
+    auto validity = MutableBuffer::Allocate(lend.budget, (rows + 7) / 8);
+    std::memset(validity.data(), 0, validity.size());
+    out.validity = std::move(validity).Freeze();
+    return out;
+  }
+  if (!texts.has_validity()) {
+    if (!indices.has_validity()) {
+      if (!validated) {
+        const auto limit = static_cast<uint64_t>(entries.length);
+        const bool within = VisitNumbers(indices.Type(), [&]<class Number>(Number) {
+          const auto* from = static_cast<const std::byte*>(column.buffers[1]) + CheckedSize(first, sizeof(Number));
+          return NumbersWithin<Number>(from, rows, limit);
+        });
+        if (!within) foreign::Malformed("dictionary index out of range");
+      }
+      return out;
+    }
+    if (!validated) {
+      const auto limit = static_cast<uint64_t>(entries.length);
+      const bool all_within = VisitNumbers(indices.Type(), [&]<class Number>(Number) {
+        const auto* from = static_cast<const std::byte*>(column.buffers[1]) + CheckedSize(first, sizeof(Number));
+        return NumbersWithin<Number>(from, rows, limit);
+      });
+      if (!all_within || !target.nullable) {
+        for (int64_t i = 0; i < rows; ++i) {
+          if (indices.IsNull(skip + i)) {
+            if (!target.nullable) foreign::Malformed("non-nullable field contains nulls");
+          } else {
+            const auto j = indices.Integer(skip + i);
+            if (j < 0 || j >= entries.length) foreign::Malformed("dictionary index out of range");
+          }
+        }
+      }
+    }
+    out.offset = lead;
+    out.validity = bitmap_as_it_is();
+    return out;
+  }
+  // Dictionary entries themselves have a validity bitmap: combine index and entry validity without touching texts.
+  auto validity = MutableBuffer::Allocate(lend.budget, (rows + 7) / 8);
+  auto* dst = reinterpret_cast<uint8_t*>(validity.data());
+  const auto* idx_valid = indices.has_validity() ? static_cast<const uint8_t*>(column.buffers[0]) : nullptr;
+  const auto* dict_valid = static_cast<const uint8_t*>(entries.buffers[0]);
+  const int64_t dict_off = entries.offset;
+  const auto ulimit = static_cast<uint64_t>(entries.length);
+  bool bad_index = false;
+  bool bad_null = false;
+  VisitNumbers(indices.Type(), [&]<class Number>(Number) {
+    const auto* from = static_cast<const std::byte*>(column.buffers[1]) + CheckedSize(first, sizeof(Number));
+    for (int64_t i = 0; i < rows; i += 8) {
+      const int64_t chunk = std::min<int64_t>(8, rows - i);
+      uint8_t byte = 0;
+      for (int64_t b = 0; b < chunk; ++b) {
+        const int64_t r = i + b;
+        bool present = false;
+        if (!idx_valid || ((idx_valid[(first + r) >> 3] >> ((first + r) & 7)) & 1)) {
+          Number raw;
+          std::memcpy(&raw, from + r * sizeof(Number), sizeof(Number));
+          if (!validated) {
+            const bool oob = [&] {
+              if constexpr (std::is_signed_v<Number>) return raw < 0 || static_cast<uint64_t>(raw) >= ulimit;
+              else return static_cast<uint64_t>(raw) >= ulimit;
+            }();
+            if (oob) {
+              bad_index = true;
+              return false;
+            }
+          }
+          const int64_t d = dict_off + static_cast<int64_t>(raw);
+          present = ((dict_valid[d >> 3] >> (d & 7)) & 1) != 0;
+        }
+        if (present) {
+          byte |= static_cast<uint8_t>(1u << b);
+        } else if (!validated && !target.nullable) {
+          bad_null = true;
+          return false;
+        }
+      }
+      dst[i >> 3] = byte;
+    }
+    return true;
+  });
+  if (bad_index) foreign::Malformed("dictionary index out of range");
+  if (bad_null) foreign::Malformed("non-nullable field contains nulls");
+  out.validity = std::move(validity).Freeze();
   return out;
 }
 }  // namespace quixote::detail::interop

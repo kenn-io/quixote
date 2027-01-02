@@ -1685,7 +1685,7 @@ void ReviewRegressionTests() {
       };
       Session copy_s(rt, 4 << 20);
       detail::FileFormatSqlHooks hooks;
-      hooks.write = [](const Query& query, const std::string&, std::string_view, std::optional<int>, bool, ExecutionOptions opts,
+      hooks.write = [](const Query& query, const std::string&, const detail::CopyWriteOptions&, ExecutionOptions opts,
                        const std::function<bool()>&) {
         return detail::QueryAccess::StartSink(
             query, [](const Schema&, std::shared_ptr<detail::QueryBudget>, std::size_t) {
@@ -1783,7 +1783,7 @@ void ReviewRegressionTests() {
       auto sink = std::make_shared<PublishedThenHoldSink>();
       Session pub_s(rt, 4 << 20);
       detail::FileFormatSqlHooks hooks;
-      hooks.write = [sink](const Query& query, const std::string&, std::string_view, std::optional<int>, bool, ExecutionOptions opts,
+      hooks.write = [sink](const Query& query, const std::string&, const detail::CopyWriteOptions&, ExecutionOptions opts,
                            const std::function<bool()>&) {
         return detail::QueryAccess::StartSink(
             query, [sink](const Schema&, std::shared_ptr<detail::QueryBudget>, std::size_t) { return sink; }, 1, opts);
@@ -2677,7 +2677,7 @@ void EstimatesAskForTheColumnsTheyUseTests() {
     mutable std::set<std::string> asked;
     const Schema& schema() const override { return fields; }
     std::optional<detail::ScanFilterEstimate> EstimateScan(
-        std::span<const std::shared_ptr<const detail::BoundExpr>>, const std::vector<bool>& wanted) const override {
+        std::span<const std::shared_ptr<const detail::BoundExpr>>, const std::vector<bool>& wanted, size_t /*most_groups*/) const override {
       CHECK(wanted.size() == fields.fields.size());
       detail::ScanFilterEstimate out{1000, 1000, 1, 1, std::vector<detail::ScanColumnStats>(wanted.size())};
       for (size_t c = 0; c < wanted.size(); ++c) {
@@ -2981,13 +2981,13 @@ void JoinOrderingAndBuildFlipTests() {
     CHECK(IntValues(fj_tbl, 2) == (std::vector<std::optional<int64_t>>{500}));
     CHECK(max_join_build_rows(fj_prof) == 3);
 
-    // Throwing ON residual (integer % on unmatched row with sv = 0) prevents flipping and does not crash.
+    // An ON that fails for a row without a partner (integer % with sv = 0) is no error, whichever side is in memory.
     s.RegisterTable("osmall_zero", TwoIntTable("k", "sv", {1, 2, 99}, {10, 20, 0}));
     auto q_lj_throw = s.Sql(
         "SELECT osmall_zero.k FROM osmall_zero LEFT JOIN obig "
         "ON osmall_zero.k = obig.k AND 100 % osmall_zero.sv = 0 "
         "WHERE osmall_zero.k = 99");
-    CHECK(q_lj_throw.Explain().find("left join") != std::string::npos);
+    CHECK(q_lj_throw.Explain().find("right join") != std::string::npos);
     CHECK(IntValues(q_lj_throw.Collect(), 0) == (std::vector<std::optional<int64_t>>{99}));
   }
 
@@ -3105,8 +3105,8 @@ void JoinOrderingAndBuildFlipTests() {
       (void)s.Sql("SELECT th_c.k FROM th_c, th_d_match d" + unfoldable).Collect();
     }, ErrorCode::Invalid);
 
-    // concat_ws fails for a row whose result passes 2 GiB, so an OR arm that uses it is
-    // not turned into a filter on cw_a or or_b: every row of both reaches the join.
+    // concat_ws fails for a row whose result passes 2 GiB, so it is not turned into a filter
+    // on cw_a: every row of that reaches the join. The plain part of each arm filters or_b.
     std::vector<std::optional<int64_t>> ck;
     std::vector<std::optional<std::string>> cs;
     for (int64_t i = 1; i <= 50; ++i) {
@@ -3120,7 +3120,8 @@ void JoinOrderingAndBuildFlipTests() {
         "(cw_a.k = or_b.k AND concat_ws('-', cw_a.s, 'x') = 's5-x' AND or_b.z = 5) "
         "ORDER BY cw_a.k, or_b.z"));
     CHECK(IntValues(cw_tbl, 0) == (std::vector<std::optional<int64_t>>{3, 3, 5, 5}));
-    CHECK(max_join_build_rows(cw_prof) >= 50);
+    CHECK(std::ranges::any_of(cw_prof.operators, [](const auto& op) { return op.name == "HashJoin" && std::max(op.build_rows, op.probe_rows) == 50; }));
+    CHECK(std::ranges::count(cw_prof.operators, "Filter", &OperatorProfile::name) == 1);
 
     // Throwing OR arm (integer % throws on zero):
     // 1. Must NOT extract onto leaf th_a and fail prematurely on unmatched key k=1.
@@ -3238,19 +3239,18 @@ void JoinOrderingAndBuildFlipTests() {
   }
 
   // 11. Adversarial regression guards:
-  //     (a) Extracted OR filter must NOT suppress an error in a separate join condition, which is a key here.
+  //     (a) A filter from an OR drops a row before a separate join condition fails on it, as a plain filter does.
   //     (b) Selective IN after EXISTS must NOT jump ahead and hide an EXISTS error.
   //     (c) Disconnected 3-way cross join (500 x 30 x 30) must stream 500 and build 30, not 900.
   //     (d) 28-level diamond CTE chain must plan in linear time via cardinality memoization.
   {
     s.RegisterTable("sep_a", make_multi({"k", "x", "flag"}, {{1}, {0}, {99}}));
     s.RegisterTable("sep_b", TwoIntTable("k", "y", {1}, {0}));
+    const std::string separate = "SELECT sep_a.k FROM sep_a, sep_b WHERE sep_a.k = sep_b.k AND 10 % sep_a.x = sep_b.y AND ";
+    for (const std::string drops : {"sep_a.flag = 1", "((sep_a.k = sep_b.k AND sep_a.flag = 1) OR (sep_a.k = sep_b.k AND sep_a.flag = 2))"})
+      CHECK(s.Sql(separate + drops).Collect().num_rows() == 0);
     ExpectThrows([&] {
-      (void)s.Sql(
-          "SELECT sep_a.k FROM sep_a, sep_b "
-          "WHERE sep_a.k = sep_b.k AND 10 % sep_a.x = sep_b.y "
-          "AND ((sep_a.k = sep_b.k AND sep_a.flag = 1) OR (sep_a.k = sep_b.k AND sep_a.flag = 2))")
-          .Collect();
+      (void)s.Sql(separate + "((sep_a.k = sep_b.k AND sep_a.flag = 99) OR (sep_a.k = sep_b.k AND sep_a.flag = 2))").Collect();
     }, ErrorCode::Invalid);
 
     s.RegisterTable("seq_a", TwoIntTable("k", "x", {1, 2}, {0, 1}));

@@ -62,9 +62,15 @@ Two changes can go unnoticed:
   its size and its footer are the same as before, the query reads the new values, or
   some old and some new ones.
 
-Registering a path reads the footers as well. The session keeps them, up to
-64 MiB, until its next statement that reads files. That statement uses them if
-the files have not changed, and drops the rest.
+A session keeps the footers that registering a path and its statements have read, up
+to 64 MiB in all, or an eighth of the memory limit of the runtime if that is less. This
+comes on top of that limit. Those go first that were not used for the longest time. The next
+statement over the same files opens each of them to see whether it has changed, and
+if one has, it reads all footers of these files again. So a registered path, a view
+and `read_parquet(...)` always read the files as they are, and a pattern also finds
+new ones. The footers of a file that has changed less than two seconds ago are not
+kept. `metadata_logical_bytes` in `runtime.stats()` counts what is kept, and closing
+the session gives it back.
 
 `query.sink_parquet(path)` writes row groups without collecting the whole
 result. The defaults are Zstd compression, 131072 rows per group and 8192 rows
@@ -72,6 +78,12 @@ per page. Use `compression="snappy"`, `"lz4"`, `"gzip"` or `"uncompressed"` to c
 Zstd uses level 1, the fastest. Pass `compression_level=9`, or any level from 1 to 22,
 for smaller files that take more time and memory to write. In SQL, write
 `COPY t TO 't.parquet' (FORMAT PARQUET, COMPRESSION_LEVEL 9)`.
+To write split-block Bloom filters for unsorted whole-number, text or binary columns,
+pass `bloom_filter_columns=["id"]` (in SQL, `BLOOM_FILTER_COLUMNS (id)`). By default no
+Bloom filters are written. `bloom_filter_false_positive_ratio` sets the target false
+positive ratio (default `0.01`), and `bloom_filter_max_bytes` caps each column chunk's
+bitset up to `8 MiB` (default `1 MiB`). When memory is very tight, the writer omits a
+chunk's filter rather than failing the write and counts it in `bloom_filters_omitted`.
 Set `row_group_rows` and `page_rows` to positive sizes with at least as many rows
 per group as per page. Columns with long texts, blobs or lists get fewer rows per page, so
 that a page has about 16 MiB at most. A dictionary takes at most as much space as two pages without
@@ -306,16 +318,17 @@ In Python, write `qe.scan_parquet("trips/*.parquet", union_by_name=True)`, and i
 
 - a column is `NULL` in the rows of a file that does not have it. This does not work for
   lists, structs and maps yet, so a query that reads one of them fails.
-- a column with several types gets the one that `UNION ALL` gives it: the wider integer,
-  `DOUBLE` for an integer beside a floating-point number, the finer unit of two timestamps or
+- a column with several types gets the one that `UNION ALL` gives it: the wider integer, a
+  `DECIMAL` for an integer beside one, for two with other digits and for `UBIGINT` beside a signed
+  integer, `DOUBLE` for an integer beside a floating-point number, the finer unit of two timestamps or
   times, or a timestamp for a date beside one. Lengths of time get the finer unit as well.
 - a column that has no values in a file, and so no type, gets the type that it has in the others.
 - numbers never change without a word. If a file has 9007199254740993 and the column is a
   `DOUBLE`, which would make it 9007199254740992, a query that reads it fails. A file is read in
   pages, so it can fail as well if a condition leaves out that very row.
 
-Text beside a number, a decimal beside another type or with another scale, `UBIGINT` beside
-a signed integer, and lists, structs or maps with other types inside have no common type here.
+Text beside a number, a decimal beside a floating-point number, decimals that need more than 38
+digits together, and lists, structs or maps with other types inside have no common type here.
 Read these files apart, and cast the column in one of them:
 
 ```sql
@@ -461,6 +474,15 @@ files are unsupported.
 - If no entry of a dictionary passes the filter, the scan skips the pages that
   use it and the same rows in the other columns. This makes a search for a rare
   value fast, for example `WHERE user_id = 42`, also when statistics cannot help.
+- `LIKE` skips row groups and pages by the text before its first `%` or `_`, as in
+  `key LIKE 'evt-049-%z'`, also with `ESCAPE`. A regular expression that begins with `^` does the
+  same by the text that follows, as in `regexp_matches(key, '^evt_049_.*z$')`. Neither works where
+  case is ignored, as in `ILIKE`, or if the pattern begins with a wildcard.
+- For `=` and `IN` on whole numbers, texts and bytes, the scan also uses the
+  Bloom filters of a file, if it has any, and skips row groups that cannot have
+  the value. DuckDB writes them by itself for columns with a dictionary, PyArrow
+  with `bloom_filter_options`. A filter written with wrong bits loses rows just
+  as wrong statistics do.
 - Inner and semi joins on Int32, Int64 or Date32 keys can pass a runtime
   filter from the right input to the left scan. The scan can skip groups
   outside the key range and discard rows before reading other columns.

@@ -95,21 +95,116 @@ void InternText(StringPool& pool, const StringColumnView& strings, uint64_t begi
   }
 }
 
+// Finds the strings of the texts that `known` has, and lists the other rows in `rest`. Returns how many those are. Reads the buffer of
+// the column 16 bytes at a time, but never behind its end.
+template <class Offset, bool nullable, bool chosen>
+size_t FindShortTexts(const ShortTexts& known, const Column& column, uint64_t begin, size_t first, size_t count, Selection selection, size_t stride,
+                      int64_t* ids, uint8_t* valid, uint32_t* rest) {
+  const auto* const bytes = reinterpret_cast<const char*>(column.values.data());
+  const auto* const offsets = column.offsets.data() + (column.offset + begin) * sizeof(Offset);
+  const auto* const bitmap = reinterpret_cast<const uint8_t*>(column.validity.data());
+  const auto readable = static_cast<int64_t>(column.values.size()) - static_cast<int64_t>(ShortText::kMost);
+  size_t left = 0;
+  for (size_t i = first; i < first + count; ++i) {
+    const size_t row = chosen ? (*selection)[i] : i;
+    std::array<Offset, 2> ends;
+    std::memcpy(&ends, offsets + row * sizeof(Offset), sizeof(ends));
+    const auto size = static_cast<size_t>(ends[1] - ends[0]);
+    const bool present = !nullable || bits::GetBit(bitmap, column.offset + begin + row);
+    valid[i * stride] = present;
+    uint32_t id = 0;
+    if (size <= ShortText::kMost) [[likely]] {
+      const auto text = ends[0] <= readable ? ShortText::ReadAll(bytes + ends[0], size)
+                                            : ShortText::Read(size ? std::string_view(bytes + ends[0], size) : std::string_view());
+      id = known.Find(text, size);
+    }
+    // Zero under a NULL, as everywhere. Its bytes can be anything.
+    ids[i * stride] = present ? int64_t{id} - 1 : 0;
+    rest[left] = static_cast<uint32_t>(i);
+    left += present && !id;
+  }
+  return left;
+}
+
+// Runs `make` and returns true, or returns false if the query does not have the memory that it takes.
+template <class Make>
+bool HasMemoryTo(Make make) {
+  try {
+    make();
+  } catch (const EngineError& error) {
+    if (error.code() != ErrorCode::ResourceLimit) throw;
+    return false;
+  }
+  return true;
+}
+
+// Makes the table, if it takes little of the memory that is left.
+bool MakeShortTexts(const KernelScratch& kernels, ShortTexts& known, size_t places) {
+  return TakesLittle(kernels, ShortTexts::Bytes(places) / sizeof(uint32_t)) && HasMemoryTo([&] { known.Make(places); });
+}
+
+// What is known of the short texts of a key, or null if the next batch does better without that. Each context has one.
+ShortTexts* ShortTextsOf(const KernelScratch& kernels, GroupScratch& scratch, size_t key, size_t rows) {
+  if (rows < 256) return nullptr;
+  auto& all = scratch.short_texts;
+  while (all.size() <= key) all.emplace_back(all.get_allocator().resource());
+  auto& known = all[key];
+  return !known.Rests() && (known.places() || MakeShortTexts(kernels, known, ShortTexts::kPlaces)) ? &known : nullptr;
+}
+
+// The same as InternText for a column of plain texts, many of which are short and come again.
+void InternShortTexts(const KernelScratch& kernels, ShortTexts& known, StringPool& pool, const Column& column, uint64_t begin, size_t rows,
+                      Selection selection, size_t stride, int64_t* ids, uint8_t* valid) {
+  constexpr size_t kTile = 256;
+  std::array<uint32_t, kTile> rest, numbers;
+  std::array<int64_t, kTile> new_ids;
+  std::array<uint8_t, kTile> new_valid;
+  const StringColumnView strings(column);
+  const auto intern = [&](size_t left) {
+    for (size_t i = 0; i < left; ++i) numbers[i] = selection ? (*selection)[rest[i]] : rest[i];
+    InternText(pool, strings, begin, left, std::span<const uint32_t>(numbers).first(left), 1, new_ids.data(), new_valid.data());
+    for (size_t i = 0; i < left; ++i) {
+      ids[rest[i] * stride] = new_ids[i];
+      const auto text = *strings.Get(begin + numbers[i]);
+      if (text.size() <= ShortText::kMost) known.Add(ShortText::Read(text), text.size(), new_ids[i]);
+    }
+  };
+  constexpr size_t kLook = 4 * kTile;
+  size_t found = 0;
+  for (size_t first = 0; first < rows; first += kTile) {
+    const auto count = std::min(kTile, rows - first);
+    const auto find = [&]<class Offset>() {
+      const auto of = [&]<bool nullable>() {
+        return selection ? FindShortTexts<Offset, nullable, true>(known, column, begin, first, count, selection, stride, ids, valid, rest.data())
+                         : FindShortTexts<Offset, nullable, false>(known, column, begin, first, count, selection, stride, ids, valid, rest.data());
+      };
+      return column.validity.size() ? of.template operator()<true>() : of.template operator()<false>();
+    };
+    const auto left = column.offset_width == 8 ? find.template operator()<int64_t>() : find.template operator()<int32_t>();
+    found += count - left;
+    if (first + count == kLook && 2 * found < kLook &&
+        !(known.WantsMore(kLook, found) && MakeShortTexts(kernels, known, ShortTexts::kMostPlaces))) {
+      // The first rows tell that it does not pay. These have been looked for already, so the others only have to be interned.
+      known.Judge(kLook, found);
+      intern(left);
+      const auto others = selection ? Selection(selection->subspan(kLook)) : Selection{};
+      return InternText(pool, strings, begin + (selection ? 0 : kLook), rows - kLook, others, stride, ids + kLook * stride, valid + kLook * stride);
+    }
+    if (left) intern(left);
+  }
+  known.Judge(rows, found);
+}
+
 // The table of a key for the dictionary of `column`, or null if it would take much of the memory that is left. Each
 // context has one.
 EntryStrings* EntriesOf(const KernelScratch& kernels, GroupScratch& scratch, size_t key, const Column& column) {
   auto& all = scratch.entries;
   while (all.size() <= key) all.emplace_back(all.get_allocator().resource());
+  if (auto* const same = scratch.KnownEntries(key, column)) return same;
   auto& known = all[key];
-  if (!known.dictionary.owner_before(column.children) && !column.children.owner_before(known.dictionary)) return &known;
   known.dictionary.reset();
   if (known.ids.capacity() < column.children->length && !TakesLittle(kernels, column.children->length)) return nullptr;
-  try {
-    known.ids.assign(column.children->length, 0);
-  } catch (const EngineError& error) {
-    if (error.code() != ErrorCode::ResourceLimit) throw;
-    return nullptr;
-  }
+  if (!HasMemoryTo([&] { known.ids.assign(column.children->length, 0); })) return nullptr;
   known.dictionary = column.children;
   return &known;
 }
@@ -118,7 +213,11 @@ EntryStrings* EntriesOf(const KernelScratch& kernels, GroupScratch& scratch, siz
 void InternStrings(const KernelScratch& scratch, GroupState& groups, size_t key, const Column& column, uint64_t begin, size_t rows,
                    Selection selection, size_t stride, int64_t* ids, uint8_t* valid) {
   auto* known = Dictionary(column) ? EntriesOf(scratch, groups.scratch, key, column) : nullptr;
-  if (!known) return InternText(groups.strings, StringColumnView(column), begin, rows, selection, stride, ids, valid);
+  if (!known) {
+    if (auto* const short_texts = Dictionary(column) ? nullptr : ShortTextsOf(scratch, groups.scratch, key, rows))
+      return InternShortTexts(scratch, *short_texts, groups.strings, column, begin, rows, selection, stride, ids, valid);
+    return InternText(groups.strings, StringColumnView(column), begin, rows, selection, stride, ids, valid);
+  }
   const StringColumnView texts(*Dictionary(column));
   const auto* numbers = column.values.data() + (column.offset + begin) * sizeof(uint32_t);
   const auto* bitmap = column.validity.size() ? reinterpret_cast<const uint8_t*>(column.validity.data()) : nullptr;
@@ -273,6 +372,8 @@ void LookUp(KernelScratch& scratch, const BoundPlan& plan, std::span<const Colum
   const bool observe = groups.MayAppend() && !groups.Appending();
   const auto has_dictionary = [&](const auto& key) { return key->op == Op::Column && Dictionary(input[key->column]); };
   const auto groups_before = observe ? groups.size() : 0, strings_before = observe ? groups.strings.size() : 0;
+  // For MapFixedKeys. The other ways ask for them themselves.
+  if (!groups.Appending() && (keys == 3 || keys == 4)) PrepareTexts(scratch, plan, input, rows, groups);
   if (groups.Appending()) {
     AppendGroups(scratch, plan, input, begin, count, selection, groups);
   } else if (keys == 2 && (work.fast_pairs = std::ranges::none_of(plan.keys, has_dictionary) &&
@@ -481,15 +582,119 @@ void MapGroups(KernelScratch& scratch, const BoundPlan& plan, std::span<const Co
 }  // namespace
 
 
+namespace {
+// The ranks of the entries of `column`, or null if `rows` more rows are not yet enough for that, if it would take much of the memory that is left, or if
+// an entry that no row has leads out of the texts.
+const EntryRanks* RanksOf(const KernelScratch& kernels, GroupScratch& scratch, size_t place, const Column& column, size_t rows) {
+  // So many rows for each entry. Then the sort takes less than these rows did. MIN and MAX both count them, for each compares its texts.
+  constexpr uint64_t kWorthIt = 4;
+  const auto entries = column.children->length;
+  if (!entries || entries >= EntryRanks::kNull) return nullptr;
+  auto& all = scratch.ranks;
+  auto at = std::ranges::find(all, place, &EntryRanks::place);
+  if (at == all.end()) {
+    if (!HasMemoryTo([&] { all.emplace_back(all.get_allocator().resource(), place); })) return nullptr;
+    at = all.end() - 1;
+  }
+  auto& known = *at;
+  if (known.dictionary.owner_before(column.children) || column.children.owner_before(known.dictionary)) {
+    known.dictionary = column.children;
+    known.rows = 0;
+    known.given_up = false;
+    known.of_entry.clear();
+  }
+  if (!known.of_entry.empty()) return &known;
+  known.rows += rows;
+  if (known.given_up || known.rows < kWorthIt * entries) return nullptr;
+  known.given_up = true;
+  if (!TakesLittle(kernels, 5 * entries) || !EntriesAreValid(*column.children)) return nullptr;
+  const auto& texts = *Dictionary(column);
+  known.given_up = !HasMemoryTo([&] {
+    struct Entry { uint64_t start; uint16_t number; };  // Most texts differ in the first eight bytes.
+    std::pmr::vector<Entry> order(all.get_allocator().resource());
+    order.reserve(entries);
+    known.entry_of.resize(entries);
+    std::pmr::vector<uint16_t> ranks(entries, EntryRanks::kNull, all.get_allocator().resource());
+    for (uint64_t i = 0; i < entries; ++i) {
+      const auto text = StringAt(texts, i);
+      if (!text) continue;
+      uint64_t start = 0;
+      for (size_t b = 0; b < 8; ++b) start = start << 8 | (b < text->size() ? static_cast<uint8_t>((*text)[b]) : 0);
+      order.push_back({start, static_cast<uint16_t>(i)});
+    }
+    std::ranges::sort(order, [&](const Entry& a, const Entry& b) {
+      return a.start != b.start ? a.start < b.start : *StringAt(texts, a.number) < *StringAt(texts, b.number);
+    });
+    for (size_t r = 0; r < order.size(); ++r) {
+      ranks[order[r].number] = static_cast<uint16_t>(r);
+      known.entry_of[r] = order[r].number;
+    }
+    known.of_entry = std::move(ranks);
+  });
+  return known.given_up ? nullptr : &known;
+}
+
+// MIN or MAX of a text column whose rows are numbers of dictionary entries. To read and compare the text of each row goes all over the dictionary.
+// Where many rows share the entries, it is faster to put these in order once and to compare their ranks. Then one text for each group is left.
+// False if that is not worth it here, also because there are too many groups for that.
+bool ExtremesByRank(const KernelScratch& kernels, const BoundExpr& expr, const Vector& v, size_t rows, Selection selection, Accumulator* state,
+                    size_t aggregates, GroupState& groups) {
+  if ((expr.op != Op::Min && expr.op != Op::Max) || expr.left->op != Op::Column || !v.string_column || v.strings) return false;
+  const auto& column = *v.string_column;
+  if (!Dictionary(column) || groups.size() > rows / 4) return false;
+  auto& scratch = groups.scratch;
+  const auto* known = RanksOf(kernels, scratch, expr.left->column, column, rows);
+  if (!known) return false;
+  auto& best = scratch.best_ranks;
+  const bool least = expr.op == Op::Min;
+  // What stays here until the end must not be missing for the groups.
+  if (best.capacity() < groups.size() && !TakesLittle(kernels, groups.size() * (sizeof(best.front()) / sizeof(uint32_t)))) return false;
+  if (!HasMemoryTo([&] { best.assign(groups.size(), {least ? UINT32_MAX : 0, 0}); })) return false;
+  const auto* numbers = column.values.data();
+  const auto* ranks = known->of_entry.data();
+  const auto visit = [&](auto better) {
+    for (size_t r = 0; r < rows; ++r) {
+      const uint64_t at = v.offset + (selection ? (*selection)[r] : r);
+      if (v.validity && !bits::GetBit(v.validity, at)) continue;
+      uint32_t entry;
+      std::memcpy(&entry, numbers + at * sizeof(entry), sizeof(entry));
+      const uint32_t rank = ranks[entry];
+      if (rank == EntryRanks::kNull) continue;
+      auto& group = best[scratch.ids[r]];
+      group.rank = better(group.rank, rank);
+      ++group.rows;
+    }
+  };
+  if (least) visit([](uint32_t a, uint32_t b) { return std::min(a, b); });
+  else visit([](uint32_t a, uint32_t b) { return std::max(a, b); });
+  for (size_t id = 0; id < best.size(); ++id) {
+    if (!best[id].rows) continue;
+    auto& target = state[id * aggregates];
+    AccumulateExtended(expr, Vector{.string_literal = *StringAt(*Dictionary(column), known->entry_of[best[id].rank])}, 0, target, nullptr, groups.aggregate_storage);
+    target.count += best[id].rows - 1;
+  }
+  return true;
+}
+}  // namespace
+
 // Not inlined: what stands around so small a loop must not decide how it is compiled.
 [[gnu::noinline]] static void CountEachRow(std::span<const uint32_t> ids, Accumulator* states, size_t stride) {
   if (stride == 1) for (const auto id : ids) ++states[id].count;
   else for (const auto id : ids) ++states[id * stride].count;
 }
 
+void PrepareTexts(const KernelScratch& scratch, const BoundPlan& plan, std::span<const Column> input, size_t rows, GroupState& groups) {
+  for (size_t c = 0; c < plan.keys.size(); ++c) {
+    const auto& key = *plan.keys[c];
+    if (key.op != Op::Column || !key.type.has_byte_offsets()) continue;
+    if (Dictionary(input[key.column])) EntriesOf(scratch, groups.scratch, c, input[key.column]);
+    else if (auto* const known = ShortTextsOf(scratch, groups.scratch, c, rows)) known->Offer();
+  }
+}
+
 void AccumulateGroups(KernelScratch& scratch, const BoundPlan& plan, std::span<const Column> input,
     uint64_t begin, uint64_t count, Selection selection, GroupState& groups) {
-  const auto rows = selection ? selection->size() : count;
+  const std::size_t rows = CheckedSize(selection ? selection->size() : count);
   if (!rows) return;
   const auto keys = plan.keys.size(), aggregates = plan.values.size();
   ReuseScope reuse(scratch, ReuseScope::Outputs(scratch), begin, count, selection);
@@ -529,6 +734,7 @@ void AccumulateGroups(KernelScratch& scratch, const BoundPlan& plan, std::span<c
       const bool wide = WideAggregate(expr);
       const auto [slots, width] = wide ? groups.DecimalSlots(c) : std::pair<DecimalSum*, size_t>{};
       if (AccumulateLanes(expr, v, rows, selection, {ids, state + c, aggregates, slots, width, groups.aggregate_storage})) continue;
+      if (ExtremesByRank(scratch, expr, v, rows, selection, state + c, aggregates, groups)) continue;
       const bool prefetch = StoresBytes(expr.op) && groups.size() >= kLargeGrouping;
       for (size_t r = 0; r < rows; ++r) {
         if (prefetch) PrefetchStored(state + c, aggregates, groups.aggregate_storage, {ids, rows}, r);

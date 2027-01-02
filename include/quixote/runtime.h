@@ -20,7 +20,9 @@
 namespace quixote {
 class Table;
 class Query;
+class Session;
 class BatchSource;
+class PollBatchSource;
 class AggregateFunction;
 class BindContext;
 class Catalog;
@@ -32,8 +34,10 @@ struct TableFunction;
 struct Schema;
 struct ExecutionOptions;
 struct CatalogEntry;
+struct FunctionInfo;
 struct SqlExecutionResult;
 namespace detail {
+class DatabaseCatalog;
 struct RuntimeState;
 struct SessionState;
 struct RuntimeAccess;
@@ -49,8 +53,9 @@ struct RuntimeOptions {
   std::filesystem::path spill_directory{};
   uint64_t max_spill_bytes = 0;
   // The most memory to keep between queries, instead of giving it back to the
-  // system at once. Zero keeps none. By default a quarter of memory_limit and
-  // at most 8 GiB. It goes back when a query or its result needs the room, and
+  // system at once. Zero keeps none once the last query has ended, and up to
+  // 4 MiB for each CPU thread while queries run. By default a quarter of
+  // memory_limit and at most 8 GiB. It goes back when a query or its result needs the room, and
   // after about two seconds without use. While queries go on, what none of them
   // has needed for about ten seconds goes back.
   // Only what fits within memory_limit beside used and held memory is kept.
@@ -67,6 +72,41 @@ struct RuntimeOptions {
   QUIXOTE_EXPORT static uint64_t DefaultKeptMemoryLimit(uint64_t runtime_memory_limit) noexcept;
 };
 
+enum class ExecutionState : uint8_t {
+  Queued,    // Waiting for initial memory admission before starting work.
+  // Admitted to run. An unread open result stream that gave unused memory back,
+  // including while waiting to get memory back to resume, stays Admitted rather
+  // than returning to Queued even though its contexts do not run until memory
+  // is restored.
+  Admitted,
+  Stopping,  // Cancelled, failed, or finishing cleanup.
+};
+
+// Point-in-time snapshot of one in-flight query execution.
+// Entries in one Executions() list are read while walking active queries and
+// do not represent a single simultaneous instant across all entries.
+struct ExecutionInfo {
+  uint64_t execution_id = 0;  // Unique within the runtime (starts at 1, never reused).
+  uint64_t session_id = 0;    // Session::id() of the session that started the query.
+  ExecutionState state = ExecutionState::Queued;
+  // Wall-clock nanoseconds since the runtime registered this execution.
+  uint64_t elapsed_ns = 0;
+  // Wall-clock nanoseconds spent waiting for initial memory admission before starting work;
+  // stops counting once admitted or once the execution stops waiting (does not include
+  // later waits by an unread stream to get returned memory back).
+  uint64_t admission_wait_ns = 0;
+  // Current working-memory budget of this execution in bytes (may grow while running when
+  // no explicit per-query limit was set).
+  uint64_t memory_limit = 0;
+  // Working-memory bytes currently reserved for this execution in the runtime's admission
+  // ledger (0 while Queued or once the reservation has been released during cleanup).
+  // For an open stream that gives unused memory back while nobody reads it, this drops to
+  // what the open result still holds and rises again when memory is restored.
+  uint64_t reserved_bytes = 0;
+  // Caller-supplied label from ExecutionOptions::tag (empty if unset).
+  std::string tag{};
+};
+
 class QUIXOTE_EXPORT Runtime {
  public:
   static std::shared_ptr<Runtime> Make(RuntimeOptions options = {});
@@ -75,6 +115,9 @@ class QUIXOTE_EXPORT Runtime {
   Runtime& operator=(const Runtime&) = delete;
   void Close();
   MemoryStats stats() const;
+  // Returns read-only snapshots of in-flight executions on this runtime.
+  // Safe to call from any thread, including while queries run or after Close().
+  std::vector<ExecutionInfo> Executions() const;
   std::size_t cpu_threads() const noexcept;
   std::size_t io_threads() const noexcept;
   uint64_t memory_limit() const noexcept;
@@ -86,6 +129,28 @@ class QUIXOTE_EXPORT Runtime {
   friend struct detail::CatalogAccess;
   explicit Runtime(std::shared_ptr<detail::RuntimeState> state);
   std::shared_ptr<detail::RuntimeState> state_;
+};
+
+// EXPERIMENTAL: this can still change. An in-memory database whose ordinary tables and views
+// are shared across sessions opened from it on the same runtime.
+class QUIXOTE_EXPORT Database {
+ public:
+  static std::shared_ptr<Database> Make(std::shared_ptr<Runtime> runtime);
+  ~Database();
+  Database(const Database&) = delete;
+  Database& operator=(const Database&) = delete;
+
+  // Opens a session against this database's shared `main` schema.
+  // Ordinary tables and views (including RegisterTable, RegisterParquet, and
+  // RegisterVortex) are shared across sessions; temporary objects, registered
+  // queries, host functions, external catalogs, file-format SQL hooks, and
+  // Cancel()/Close() belong to one session. Sessions can outlive this handle.
+  std::unique_ptr<Session> Connect(uint64_t query_memory_limit = 128 * 1024 * 1024) const;
+
+ private:
+  Database(std::shared_ptr<Runtime> runtime, std::shared_ptr<detail::DatabaseCatalog> catalog);
+  std::shared_ptr<Runtime> runtime_;
+  std::shared_ptr<detail::DatabaseCatalog> catalog_;
 };
 
 // EXPERIMENTAL: this can still change. What a host can say about a table that it reads itself.
@@ -136,9 +201,26 @@ class QUIXOTE_EXPORT Session {
   // is not affected.
   void Cancel() noexcept;
   void Close();
+  // Unique identifier of this session within its runtime (starts at 1, never reused).
+  uint64_t id() const noexcept;
+  // Returns read-only snapshots of in-flight executions started by this session.
+  // Safe to call from any thread, including while queries run or after Close().
+  std::vector<ExecutionInfo> Executions() const;
   uint64_t query_memory_limit() const noexcept;
+  // EXPERIMENTAL: this can still change. Controls whether SQL diagnostic table functions on
+  // this session may read runtime-wide diagnostics (quixote_memory(), quixote_spill(),
+  // runtime rows of quixote_settings(), and other sessions' executions in quixote_queries()).
+  // Defaults to false; SQL cannot change this setting.
+  void SetRuntimeDiagnostics(bool allow);
+  bool runtime_diagnostics() const noexcept;
   Query FromTable(Table table) const;
   Query FromSource(std::shared_ptr<BatchSource> source) const;
+  // EXPERIMENTAL: this overload can still change. A single-use, non-blocking, wake-driven
+  // source. Parks without holding a thread while waiting for external readiness, but keeps
+  // its memory reservation while parked: with default limits (a quarter of the runtime's
+  // memory per query), four or five waiting queries block every other query (even
+  // `SELECT 1`), so set ExecutionOptions::memory_limit low when many may wait at once.
+  Query FromSource(std::shared_ptr<PollBatchSource> source) const;
   // A table that can be read again and again. Each execution calls `open` at most
   // once, on a thread that may wait, and reads the new source it returns; planning never
   // calls it. Executions can call it at the same time. The query applies its own
@@ -200,6 +282,9 @@ class QUIXOTE_EXPORT Session {
   // statement that runs meanwhile can still call the function.
   bool UnregisterTableFunction(std::string_view name);
   std::vector<CatalogEntry> ListTables() const;
+  // EXPERIMENTAL: this can still change. Lists built-in SQL functions and host functions
+  // registered on this session, one entry per signature. Never invokes host callbacks.
+  std::vector<FunctionInfo> ListFunctions() const;
   Schema GetTableSchema(std::string_view name) const;
   Query Sql(std::string_view statement, const std::map<std::string, Query>& tables = {}) const;
   // EXPERIMENTAL: this and the language can still change. The last table of a program in Sancho, a language for time

@@ -20,15 +20,15 @@ def test_observes_new_library_with_spaces_in_path(tmp_path):
         os.path.normcase(str(Path(path).resolve())) for path in loaded()
     }
     if sys.platform == "win32":
-        compiler = shutil.which("clang-cl") or str(root / "prefix/llvm/bin/clang-cl.exe")
-        command = [str(compiler), "/LD", str(source), f"/Fe:{library}"]
+        compiler = shutil.which("clang-cl")
+        command = [compiler, "/LD", str(source), f"/Fe:{library}"]
         subprocess.run(command, cwd=tmp_path, check=True)
     else:
-        cache = shutil.which("ccache") or str(root / "prefix/ccache/ccache")
-        command = [str(cache), "cc", "-dynamiclib" if sys.platform == "darwin" else "-shared",
+        cache = shutil.which("ccache")
+        command = [cache, "cc", "-dynamiclib" if sys.platform == "darwin" else "-shared",
                    "-fPIC", str(source), "-o", str(library)]
         if sys.platform == "linux":
-            command += ["-B" + str(root / "prefix/mold/bin"), "-fuse-ld=mold"]
+            command += ["-fuse-ld=mold"]
         subprocess.run(command, check=True, env=os.environ | {"CCACHE_MAXSIZE": "8GiB"})
     owner = ctypes.CDLL(str(library))
     assert owner.quixote_probe() == 7

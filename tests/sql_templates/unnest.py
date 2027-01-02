@@ -194,8 +194,7 @@ GROUPED = [
     "SELECT id, (SELECT u.id FROM t u WHERE u.id = t.id AND u.id <> 1 AND u.id <> 4 GROUP BY u.id, unnest(u.l)) AS x FROM t ORDER BY id",
 ]
 ERRORS = {
-    ("Invalid", "not allowed here"): ["SELECT id FROM t WHERE unnest(l) = 1", "SELECT sum(unnest(l)) FROM t", "SELECT sum(1) OVER (ORDER BY unnest(l)) FROM t", "SELECT unnest(unnest([[1]]))"],
-    ("Invalid", "expected nonnegative integer for LIMIT/OFFSET"): ["SELECT id FROM t LIMIT unnest([1])"],
+    ("Invalid", "not allowed here"): ["SELECT id FROM t WHERE unnest(l) = 1", "SELECT sum(unnest(l)) FROM t", "SELECT sum(1) OVER (ORDER BY unnest(l)) FROM t", "SELECT unnest(unnest([[1]]))", "SELECT id FROM t LIMIT unnest([1])"],
     ("Type", "requires a list, got int64"): ["SELECT unnest(1)"],
     ("Type", "requires a list, got utf8"): ["SELECT unnest('abc')"],
     ("NotImplemented", "a struct is not supported; name its fields"): ["SELECT unnest({'a': 1})"],

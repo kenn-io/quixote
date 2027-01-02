@@ -61,8 +61,7 @@ in it do no harm.
   `BIGINT` is a `UBIGINT`. For another type, pass a literal, such as `qe.lit_float32(1.5)`.
 - `None` is a NULL of the type that the statement expects, and an `INTEGER` if it does not
   say, as in `SELECT ?`.
-- Values can stand where an expression can, in `read_parquet(?)`, and after `LIMIT`, `OFFSET`
-  and `FETCH FIRST`. There a value is a whole number from 0 on, and a NULL means no limit. Values
+- Values can stand where an expression can, also after `LIMIT`, and in `read_parquet(?)`. They
   cannot stand for the name of a table or a column. A script of several statements and a view
   cannot have any.
 
@@ -113,6 +112,9 @@ Only `read_parquet` also takes:
 - `binary_as_string => true` after the path, for files that
   [do not say which columns are text](parquet.md#read-query-and-write). DuckDB's
   `binary_as_string = true` means the same.
+- `filename => true` after the path, for a last column `filename` with the path of the file that
+  each row comes from. A filter on it skips the other files. `filename => 'source'` gives the
+  column another name, which it needs if the files have a column `filename`.
 - `union_by_name => true` after the path, for
   [files whose columns differ](parquet.md#files-whose-columns-differ). A column is `NULL`
   where a file does not have it, and gets a common type.
@@ -120,6 +122,26 @@ Only `read_parquet` also takes:
 `DESCRIBE 'sales/*.parquet'` inspects the schema of a Parquet file, directory or
 glob. Glob matches are read in sorted path order. Without `union_by_name`, a query fails if it
 reads a column that the files do not all have with one type.
+
+## Take a first look at a table
+
+`SUMMARIZE 'sales/*.parquet'` has one row for each column, with the smallest and largest value,
+the number of different values, the average, the standard deviation, the number of rows and the
+percentage of `NULL`. It also takes the name of a table or a query:
+
+```sql
+SUMMARIZE SELECT price, region FROM 'sales/*.parquet' WHERE year = 2026;
+SELECT column_name, null_percentage FROM (SUMMARIZE sales) WHERE null_percentage > 0;
+```
+
+- The columns have the names that DuckDB gives them: `column_name`, `column_type`, `min`, `max`,
+  `approx_unique`, `avg`, `std`, `count` and `null_percentage`. The values are texts, except for
+  the two counts and the percentage. Lists, structs and maps have no smallest and largest value here.
+- `approx_unique` is the exact number of different values, where DuckDB estimates it. That takes
+  memory for each of them, as `count(DISTINCT x)` does. For a large table with many columns of
+  different values, name the columns that you want to see, as in the first example.
+- There is no `q25`, `q50` and `q75`. An exact quantile has to keep all values of a column in
+  memory. Write `SELECT median(price) FROM sales` for the columns where you need it.
 
 ## Query Vortex files
 
@@ -180,6 +202,36 @@ A name with parentheses in `FROM` is always a function: `range(3)` or `main.rang
 To give the columns of a table other names, write them after an alias:
 `FROM main.sales AS s(day, amount)`.
 
+Use `SELECT * FROM quixote_functions()` to inspect the signatures of all built-in SQL
+functions and any host functions registered on the session.
+
+## Inspect settings, memory, spill and queries
+
+Read-only diagnostic table functions take a fresh snapshot on each execution (not
+during planning), so prepared queries and views observe current counters and
+executions. Runtime-wide diagnostics are off by default; so far only C++ can
+enable them with `Session::SetRuntimeDiagnostics(true)`.
+
+- `quixote_settings()` returns `(name, value, scope, unit)` for the session's
+  effective settings (`query_memory_limit`, `runtime_diagnostics`). When the host
+  enables runtime diagnostics with `Session::SetRuntimeDiagnostics(true)`, it also
+  lists runtime settings (`cpu_threads`, `io_threads`, `memory_limit`,
+  `kept_memory_limit`, `spill_enabled`, `max_spill_bytes`), omitting the spill
+  folder path.
+- `quixote_memory()` returns one row with the twelve `BIGINT` counters of
+  `MemoryStats` (requires `Session::SetRuntimeDiagnostics(true)`).
+- `quixote_spill()` returns one row with `spilled_bytes`, `peak_spilled_bytes`,
+  `total_spilled_bytes`, and `max_spill_bytes` (requires
+  `Session::SetRuntimeDiagnostics(true)`).
+- `quixote_queries()` returns one row per in-flight execution with
+  `(execution_id, session_id, state, elapsed_ms, admission_wait_ms, memory_limit, reserved_bytes, tag)`,
+  where `state` is `queued`, `admitted`, or `stopping` and no SQL text is included
+  (non-UTF-8 bytes in a C++ tag are replaced with U+FFFD).
+  By default, a session sees only its own in-flight executions (including the query
+  reading `quixote_queries()` itself); with `Session::SetRuntimeDiagnostics(true)`,
+  it sees all visible executions across the runtime. Entries in one snapshot are
+  read while walking active queries rather than at a single simultaneous instant.
+
 ## Scripts, views and tables
 
 `session.execute(script)` runs one or more statements separated by semicolons
@@ -201,11 +253,17 @@ each statement takes effect when it finishes; a later failure does not undo it.
 - `MERGE INTO name USING source ON condition WHEN ... THEN ...`
   (see [Change and add rows with MERGE](#change-and-add-rows-with-merge))
 - `COPY name TO 'file.parquet'` and `COPY (query) TO 'file.parquet' (FORMAT PARQUET)`, with
-  the options `COMPRESSION`, `COMPRESSION_LEVEL` and `OVERWRITE`
+  the options `COMPRESSION`, `COMPRESSION_LEVEL`, `OVERWRITE`, `BLOOM_FILTER_COLUMNS`,
+  `BLOOM_FILTER_FALSE_POSITIVE_RATIO` and `BLOOM_FILTER_MAX_BYTES`
 - `ALTER TABLE name ADD PRIMARY KEY (column, ...) NOT ENFORCED`
   (see [Declare a primary key](#declare-a-primary-key))
+- `SUMMARIZE name`, `SUMMARIZE query` and `SUMMARIZE 'file.parquet'`
+  (see [Take a first look at a table](#take-a-first-look-at-a-table))
 - `SHOW TABLES`, `DESCRIBE name`, `DESCRIBE query`, `DESCRIBE 'file.parquet'`,
   `EXPLAIN query` and `EXPLAIN ANALYZE query`
+- `information_schema` views over the session's local catalog: `schemata`, `tables`,
+  `columns`, `views`, `table_constraints` and `key_column_usage` (declared keys report
+  `enforced = 'NO'`)
 
 `TEMPORARY` and `DESC` are other spellings of `TEMP` and `DESCRIBE`. `OR REPLACE` puts the
 new table or view in place of an old one, and `IF NOT EXISTS` keeps the old one as it is.
@@ -230,6 +288,16 @@ operation that would appear more than eight times gets a number, as in
 
 Every column of `CREATE TABLE name AS query` can hold NULL, also one that comes
 from a `NOT NULL` column.
+
+If the values of a text column repeat, a new table also keeps the numbers that the texts have in the
+dictionary of their source: a Parquet file, an Arrow table with dictionaries, such as categories of
+pandas, or another table that has them. `GROUP BY`, `max` and joins on such a column are faster for it.
+The numbers take 1 to 3 bytes for each row of the column. The table keeps them if all of them together are
+about a tenth of it at most. Beyond that, a text column keeps its numbers if they take at most two sevenths of
+its texts. A text takes 4 bytes besides its letters, so codes of three letters, such as those of airports, are
+just within that. Most tables get larger by less than a tenth, and one that has little else than short texts by
+a tenth to a third. Rows from `INSERT … VALUES`, from `ORDER BY` and with texts that the query computes have
+none, and neither have those of small `INSERT`s, which the table puts together.
 
 An option of `COPY` that is unknown, repeated or has a wrong value counts as a syntax
 error: nothing in the script runs, and a file that is there already stays as it is.
@@ -315,7 +383,11 @@ column in `CREATE TABLE`, and work in casts:
   common, the cast is an error, also with `TRY_CAST`.
 - `TRY_CAST` makes only the element or field null that it cannot convert. A map
   becomes null if one of its keys cannot be converted.
-- There is no cast between nested types and text, and no array of a fixed size.
+- `CAST(tags AS VARCHAR)` writes a list, a struct or a map as text, such as `[cafe, bar]`,
+  `{'x': 1, 'y': 2}` and `{key=value}`, for a program that has no nested values. As in DuckDB,
+  a value has quotes only where it could be taken for something else, as in `['a,b', '']`. There
+  is no way back from such a text, and no JSON yet.
+- There is no array of a fixed size.
   `x::INTEGER[2]` is an error; `(x::INTEGER[])[2]` reads the second element.
 
 `unnest(list)` gives a row for each element of a list, and the rest of the row repeats:
@@ -472,7 +544,7 @@ is special about some of them.
 | --- | --- |
 | Text | `length` (`len`, `char_length`, `character_length`), `octet_length` (`byte_length`, `strlen`), `bit_length`, `lower` (`lcase`), `upper` (`ucase`), `initcap`, `concat`, `concat_ws`, `trim` (`btrim`), `ltrim`, `rtrim`, `substr` (`substring`), `left`, `right`, `lpad`, `rpad`, `repeat`, `replace`, `translate`, `reverse`, `strpos` (`instr`), `position(x IN s)`, `contains`, `starts_with` (`prefix`), `ends_with` (`suffix`), `split_part`, `string_split` (`str_split`, `split`, `string_to_array`), `regexp_matches` (`regexp_like`), `regexp_extract`, `regexp_replace`, `ascii`, `chr`, `hex` (`to_hex`), `from_hex`, `md5`, `encode`, `decode` |
 | Numbers | `abs`, `ceil` (`ceiling`), `floor`, `round`, `round_even` (`roundbankers`), `trunc`, `sign`, `mod`, `power` (`pow`), `sqrt`, `cbrt`, `exp`, `ln`, `log`, `log10`, `log2`, `pi`, `degrees`, `radians`, `sin`, `cos`, `tan`, `cot`, `asin`, `acos`, `atan`, `atan2`, `sinh`, `cosh`, `tanh`, `asinh`, `acosh`, `atanh`, `gcd` (`greatest_common_divisor`), `lcm` (`least_common_multiple`), `xor`, `isnan`, `isinf`, `isfinite` |
-| Dates and times | `current_date` (`today`), `current_timestamp` (`now`), `extract(part FROM d)`, `date_part` (`datepart`), `year`, `quarter`, `month`, `week` (`weekofyear`), `day`, `dayofweek` (`weekday`, `dow`), `isodow`, `dayofyear` (`doy`), `hour`, `minute`, `second`, `millisecond`, `microsecond`, `epoch`, `epoch_ms`, `dayname`, `monthname`, `last_day`, `date_trunc`, `time_bucket`, `date_diff(unit, start, end)` (`datediff`), `date_diff_days(end, start)`, `date_add`, `date_add_days`, `make_date`, `make_time`, `make_timestamp`, `to_timestamp`, `strftime`, `strptime`, `try_strptime`, `ts AT TIME ZONE z` (`timezone(z, ts)`) |
+| Dates and times | `current_date` (`today`), `current_timestamp` (`now`, `get_current_timestamp`, `transaction_timestamp`), `localtimestamp` (`current_localtimestamp`), `extract(part FROM d)`, `date_part` (`datepart`), `year`, `quarter`, `month`, `week` (`weekofyear`), `isoyear`, `yearweek`, `day`, `dayofweek` (`weekday`, `dow`), `isodow`, `dayofyear` (`doy`), `hour`, `minute`, `second`, `millisecond`, `microsecond`, `epoch`, `epoch_ms`, `epoch_us`, `epoch_ns`, `dayname`, `monthname`, `last_day`, `date_trunc`, `time_bucket`, `date_diff(unit, start, end)` (`datediff`), `date_diff_days(end, start)`, `date_add`, `date_add_days`, `make_date`, `make_time`, `make_timestamp`, `make_timestamp_ms`, `make_timestamp_ns`, `to_timestamp`, `strftime`, `strptime`, `try_strptime`, `ts AT TIME ZONE z` (`timezone(z, ts)`) |
 | Lists | `list_value` (`list_pack`), `list_transform` (`list_apply`, `array_transform`, `array_apply`, `apply`), `list_filter` (`array_filter`, `filter`), `len` (`list_length`, `array_length`, `cardinality`), `list_element` (`list_extract`, `array_extract`), `list_slice` (`array_slice`), `list_contains` (`list_has`, `array_contains`, `array_has`), `list_position` (`list_indexof`, `array_position`, `array_indexof`), `list_max`, `list_min`, `list_sum`, `list_avg`, `list_count`, `list_first`, `list_last`, `list_any_value`, `list_bool_and`, `list_bool_or`, `list_string_agg`, `list_aggregate` (`list_aggr`, `array_aggregate`, `array_aggr`, `aggregate`), `array_to_string`, `list_concat` (`list_cat`, `array_concat`, `array_cat`), `list_append` (`array_append`, `array_push_back`), `list_prepend(x, l)` (`array_prepend`), `array_push_front(l, x)`, `list_sort` (`array_sort`), `list_reverse_sort` (`array_reverse_sort`), `list_reverse` (`array_reverse`), `list_distinct` (`array_distinct`), `list_unique` (`array_unique`), `list_has_any` (`array_has_any`, `&&`), `list_has_all` (`array_has_all`, `@>`, `<@`), `list_intersect` (`array_intersect`), `list_zip` (`array_zip`), `flatten`, `range`, `generate_series`, `unnest` (`unlist`) |
 | Structs and maps | `struct_pack`, `struct_extract` (`struct_field`), `map`, `map_extract` (`element_at`), `map_contains`, `map_keys`, `map_values`, `map_entries`, `map_from_entries`, `cardinality` |
 | Any type | `coalesce`, `ifnull` (`nvl`), `nullif`, `if` (`iff`), `greatest`, `least`, `typeof`, `version` |
@@ -599,11 +671,15 @@ is special about some of them.
   The instant is captured once when a statement is planned, so every call in
   one statement returns the same value and collecting the same `Query` object
   again repeats it (querying a `VIEW` or calling `sql()` again captures a fresh
-  instant). Unquoted `current_date` and `current_timestamp` resolve to a column
+  instant). `localtimestamp` (`current_localtimestamp()`) is the same time as a `TIMESTAMP`
+  without a zone. The time zone of a session is always UTC, also if the computer has
+  another one; write `now() AT TIME ZONE 'Europe/Berlin'` for the time of a place.
+  Unquoted `current_date`, `current_timestamp` and `localtimestamp` resolve to a column
   or alias of that name when one is in scope, matching DuckDB.
 - `extract(...)`, `date_part(...)`, and the scalar functions `dayofweek`
   (`weekday`), `isodow`, `dayofyear`, `week` (`weekofyear`, ISO 8601),
-  `quarter`, and `epoch` work on dates and timestamps. `hour`, `minute`, `second`
+  `quarter`, and `epoch` work on dates and timestamps. So do `isoyear`, the year that the
+  week belongs to, and `yearweek`, which has both: 1 January 2021 is in week 202053. `hour`, `minute`, `second`
   and `epoch` also work on `TIME`. `date_trunc` supports `'week'` (Monday) and
   `'quarter'` in addition to `'year'`, `'month'`, `'day'`, `'hour'`, `'minute'`,
   and `'second'`; SQL `extract`, `date_part`, and `date_trunc` accept plural unit
@@ -635,7 +711,11 @@ is special about some of them.
 - `to_timestamp(seconds)` returns a UTC `TIMESTAMPTZ`. `epoch_ms(n)` turns
   milliseconds into a `TIMESTAMP`, and `epoch_ms(ts)` turns a timestamp into
   milliseconds. It rounds down, as other conversions do; DuckDB rounds a
-  timestamp to the nearest millisecond.
+  timestamp to the nearest millisecond. `epoch_us(ts)` and `epoch_ns(ts)` give
+  microseconds and nanoseconds, and all three also take a `TIME` or an `INTERVAL`.
+  `make_timestamp_ms(n)` is another name for `epoch_ms(n)`, and `make_timestamp_ns(n)`
+  gives a `TIMESTAMP_NS`.
+- A `DATE` plus a `TIME`, in either order, is a `TIMESTAMP`.
 - `time_bucket(INTERVAL '15 minutes', ts)` returns the start of the bucket. As in
   DuckDB, buckets of months count from January 2000 and all others from Monday,
   3 January 2000. `time_bucket(INTERVAL 1 DAY, ts, 'Europe/Berlin')` counts them in the
@@ -672,17 +752,18 @@ is special about some of them.
   You can compare lengths, sort, group and join by them, store them in a table, and use
   `min`, `max`, `sum`, `avg`, `median` and window functions. DuckDB has no `sum` for them.
 
-  ```sql
-  SELECT zone, avg(dropoff - pickup) AS typical, epoch(sum(dropoff - pickup)) / 3600 AS hours
-  FROM trips
-  WHERE dropoff - pickup BETWEEN INTERVAL 1 MINUTE AND INTERVAL 5 HOUR
-  GROUP BY zone;
-  ```
+    ```sql
+    SELECT zone, avg(dropoff - pickup) AS typical, epoch(sum(dropoff - pickup)) / 3600 AS hours
+    FROM trips
+    WHERE dropoff - pickup BETWEEN INTERVAL 1 MINUTE AND INTERVAL 5 HOUR
+    GROUP BY zone;
+    ```
 
-  `epoch(x)` gives the seconds as a `DOUBLE`, and `x / INTERVAL 1 MINUTE` the minutes.
-  `x // INTERVAL 1 MINUTE` counts whole minutes, and `x % INTERVAL 1 MINUTE` is the rest.
-  `x * 2`, `x / 2`, `-x` and `abs(x)` are lengths again. `EXTRACT(day FROM x)` counts whole
-  days, and `hour`, `minute` and `second` are those beside the days.
+    `epoch(x)` gives the seconds as a `DOUBLE`, and `x / INTERVAL 1 MINUTE` the minutes.
+    `x // INTERVAL 1 MINUTE` counts whole minutes, and `x % INTERVAL 1 MINUTE` is the rest.
+    `x * 2`, `x / 2`, `-x` and `abs(x)` are lengths again. `EXTRACT(day FROM x)` counts whole
+    days, and `hour`, `minute` and `second` are those beside the days.
+
 - **An `INTERVAL` as a value has no months.** It is a number of seconds, milliseconds,
   microseconds or nanoseconds, the finer unit of the two times, and a day is 24 hours. So
   `SELECT INTERVAL 1 MONTH` is an error, while `ts + INTERVAL 1 MONTH` works. Only in a
@@ -690,10 +771,9 @@ is special about some of them.
   cast to `INTERVAL`, and a text constant can. Beside a length, such a constant is one, too, as
   in `x > '1.5 seconds'`, with all digits up to nanoseconds. `INTERVAL '...'` has microseconds.
 
-Not supported yet: unquoted columns named `current_date` or
-`current_timestamp` in ambiguous joins, compound `ORDER BY` expressions, or
-post-aggregation scopes (quote them as `"current_date"` / `"current_timestamp"`
-so they never fall back to the clock); dates outside the microsecond timestamp
+Not supported yet: unquoted columns named `current_date`, `current_timestamp` or
+`localtimestamp` in compound `ORDER BY` expressions or post-aggregation scopes (quote
+them, as in `"current_date"`, so they never fall back to the clock); dates outside the microsecond timestamp
 range in string-literal `date_diff` or sub-day `INTERVAL` folding.
 
 ### Strings and patterns
@@ -771,6 +851,9 @@ table as a value that means its whole row, as in `SELECT t FROM t`.
   `NULLS FIRST` after it apply to each.
 - `ORDER BY` puts nulls last for both `ASC` and `DESC` unless you write
   `NULLS FIRST`.
+- `LIMIT`, `OFFSET` and `FETCH FIRST` take a constant expression, such as `LIMIT 2 * 10` or
+  `LIMIT coalesce(?, 100)`. It gives a whole number from 0 on, and NULL means no limit. It cannot
+  read a column or have a subquery. DuckDB also takes `2.0` and `'2'`, and rounds.
 - `QUALIFY` takes a boolean or a number, which is true unless it is zero, as
   `WHERE` does. It rejects ambiguous `SELECT` aliases, where DuckDB picks the last
   of them.
@@ -907,16 +990,24 @@ window functions, `QUALIFY`, `DISTINCT ON` or `GROUPING SETS`.
   date or time is looked up as well, among the rows with equal keys or among all rows:
   `q.ts <= t.ts AND q.ts > t.ts - INTERVAL 5 MINUTE`, `x BETWEEN r.low AND r.high`, or
   only one end. The value to look for can be calculated, but from the columns of one
-  table. For `t.ts - q.ts < ...` or two ranges with `OR`, the join tests all rows with
-  equal keys. Without an equality and a range between the two tables, it tests every
+  table. Or write the distance: `t.ts - q.ts < INTERVAL 5 MINUTE` and
+  `abs(a.day - b.day) <= 7` are ranges as well. With a distance of decimals, or with two
+  ranges and an `OR`, the join tests all rows with equal keys. Without an equality and
+  a range between the two tables, it tests every
   pair of rows, so its time grows with the product of their row counts. Comparisons of
   numbers, dates and times are much faster there than functions and texts. Without an
-  equality, the join keeps one of the tables in memory
-  and does not spill. An outer join keeps the one it estimates to be smaller.
+  equality, the join keeps one of the tables in memory. If that does not fit, it goes to
+  disk if there is a range, and else the query fails. An outer join keeps the table that it
+  estimates to be smaller.
   A `SEMI`, `ANTI` or `FULL JOIN` without an equality tests every pair even for a
   condition that reads only one table, such as `c.id < 3`. `WHERE EXISTS` gives the
   same rows as a `SEMI JOIN` and is much faster, and so is `WHERE NOT EXISTS` in
   place of an `ANTI JOIN`.
+- In `a JOIN b ON a.x + 1 = b.y`, a row whose `a.x + 1` does not fit into its integer type
+  has no partner in `b`, because no value of `b.y` is equal to it. The same holds for such an
+  equality in `WHERE` and in `EXISTS`. In all other places it is an
+  [error](semantics.md#types-and-overflow): if both sides calculate, as two such numbers could
+  be equal, and in an equality that not all parts of an `OR` have.
 - A name in `ON` belongs to the two sides of its join, and never to a table that is
   joined later. Among inner joins it can also belong to a table before them, as in
   `FROM t, a JOIN b ON a.k = t.k`. A subquery in `ON` cannot name such a table, as
@@ -942,12 +1033,46 @@ window functions, `QUALIFY`, `DISTINCT ON` or `GROUPING SETS`.
   them joined, each with its own `rn`, `QUALIFY rn = 1` always filters on the `rn`
   beside it. DuckDB 2.0.1 reads the first `rn` in the second subquery.
 
-Not supported yet: `ASOF JOIN`, `POSITIONAL JOIN`, a subquery in
-the `ON` of an outer join, and an equality between two lists or structs in `ON`. To look up
-the latest row at a time, use [`asof_join`](semantics.md#the-latest-row-at-a-time) in Python
-or C++.
+Not supported yet: `POSITIONAL JOIN`, a subquery in the `ON` of an outer join, and an
+equality between two lists or structs in `ON`.
 `LATERAL` cannot have `USING` or `NATURAL`, or a `RIGHT` or `FULL JOIN` behind it
 after a comma.
+
+### The nearest row in time
+
+`ASOF JOIN` gives each row at most one of the other table: the last one at or before its
+time. Run `examples/sql_asof_join.py` to find the quote that was valid at each trade:
+
+```python
+--8<-- "examples/sql_asof_join.py"
+```
+
+- `ON` takes any number of equalities and one comparison of a time of each table. `t.ts >= q.ts`
+  finds the last quote at or before the trade, and `t.ts > q.ts` the last one before it. `<=` and
+  `<` find the next one. The time can be a timestamp, a date, a time of day or a whole number.
+- `ASOF JOIN` keeps the rows with a match, and `ASOF LEFT JOIN` keeps all. `ASOF SEMI JOIN` and
+  `ASOF ANTI JOIN` keep those with and without a match.
+- `USING (sym, ts)` joins on equal `sym` and on the last `ts` at or before that of the row. The
+  result has the `ts` of the first table. The other one is `quotes.ts`.
+- Say how old the match can be with `t.ts - q.ts <= INTERVAL 5 MINUTE`, or with
+  `q.ts >= t.ts - INTERVAL 5 MINUTE`.
+- A condition in `ON` that reads only the second table, such as `q.bid > 0`, holds before the
+  nearest row is chosen, so an older row can match. In `WHERE` it is tested on the row that was chosen.
+- Of several rows with the nearest time, the last one of the table counts, or the first one with
+  `<=` or `<`. DuckDB can take any of them.
+- DuckDB refuses a second comparison such as `q.ts >= t.ts - INTERVAL 5 MINUTE`, and takes only
+  the distance.
+
+These work in DuckDB and are errors here:
+
+- a time that is a floating-point number, a decimal, a text or a boolean. Write
+  `to_timestamp(t.seconds) >= to_timestamp(q.seconds)` for seconds since 1970
+- a key that is a floating-point number or a decimal, and `IS NOT DISTINCT FROM` between two keys
+- any other condition that reads both tables, such as `q.venue <> t.venue`, and a subquery in `ON`
+- `ASOF RIGHT JOIN` and `ASOF FULL JOIN`, and a second table that is `LATERAL`
+
+[`asof_join`](semantics.md#the-latest-row-at-a-time) does the same in Python and C++, and its
+rules for memory and nulls hold here too.
 
 ### Recursive queries
 
@@ -1000,7 +1125,8 @@ The SQL frontend rewrites a query before it runs. These are its main optimizatio
 order of the list says nothing about the order in which they happen:
 
 - **Cost-based join ordering and build-side selection.** Estimates input sizes
-  from Parquet row-group metadata, and from a few rows of large tables in memory.
+  from Parquet row-group metadata, and from a few rows of large tables in memory
+  and of files with at least ten million rows.
   Then runs DPccp join enumeration to pick the join tree and hash-join build sides.
 - **Whole-plan column pruning.** Drops unused columns top-down across scans,
   joins, aggregates, and subqueries. What nobody reads is not computed, so it
@@ -1013,6 +1139,14 @@ order of the list says nothing about the order in which they happen:
   Parquet pruning and SIMD range selection. A condition on the first table of a
   `LEFT JOIN` filters that table before the join. If `WHERE` drops every row that
   found no match, a `LEFT JOIN` is planned as a `JOIN`.
+- **Conditions of `ON` on one table.** In `ON a.k = b.k AND a.x > 5`, the second
+  condition is tested once for each row of `a`, and not for each pair of rows with equal
+  keys. If rows that fail it still come out, as in a `LEFT JOIN`, `EXPLAIN` says
+  `partners only for left rows that pass a filter`. That takes some memory in each
+  thread. If the memory limit is below 4 MiB for each thread and each table with such a
+  condition, the pairs are tested, which can take several times as long. They are also
+  tested for a condition that can stop the query with an error, such as `a.x + 1 > 5`
+  if the sum is too large.
 - **Correlated subquery scoping and self-group rewrites.** Scopes correlated
   aggregate subqueries to matching outer keys when the outer side is smaller,
   and answers a subquery about a row's own group from the outer rows.
@@ -1020,7 +1154,9 @@ order of the list says nothing about the order in which they happen:
   determined `GROUP BY` keys when a table declares a primary key, and pushes
   grouping below key-lookup joins.
 - **Top-K fusion.** Fuses `ORDER BY ... LIMIT` into a bounded top-K operator
-  even when sort keys are not selected.
+  even when sort keys are not selected. A scan of Parquet files leaves out rows that
+  cannot be among the first, also if the key is a conversion of a column, such as
+  `epoch_ms(t * 1000)` or `date_trunc('day', t)`.
 - **Limit before the select list.** Computes `SELECT f(x) FROM t LIMIT 10` for ten
   rows. A limit also reaches a sort below a select list, as in
   `SELECT f(x) FROM (SELECT * FROM t ORDER BY y) LIMIT 10`.
@@ -1029,15 +1165,17 @@ order of the list says nothing about the order in which they happen:
   `SELECT DISTINCT ... LIMIT n` stops reading once it has `n` rows.
 
 The [benchmark details](benchmarks-details.md#tpc-h-sf-100-on-a-server) compare SQL with Quixote's hand-written plans for
-all 22 TPC-H queries. With Quixote 0.6.0 on 64 cores, SQL takes <!-- benchmarks: time tpch-100/epyc-7763/warm-session/v1 64 quixote-sql-open -->9.64 s<!-- /benchmarks --> for all of them, and the plans take <!-- benchmarks: time tpch-100/epyc-7763/warm-session/v1 64 quixote -->8.36 s<!-- /benchmarks -->.
+all 22 TPC-H queries. With Quixote 0.8.0 on 64 cores, SQL takes <!-- benchmarks: time tpch-100/epyc-7763/warm-session/v1 64 quixote-sql-open -->9.29 s<!-- /benchmarks --> for all of them, and the plans take <!-- benchmarks: time tpch-100/epyc-7763/warm-session/v1 64 quixote -->8.08 s<!-- /benchmarks -->.
 
 ## Known limits
 
 - **Rough cardinality estimates.** Cost-based join ordering uses the row-group
   metadata of Parquet files, without column histograms or distinct-value sketches.
-  Of a table in memory it looks at 1,024 rows, if the tables of a join have a
-  million rows or more together. Both can be far off, and a query then joins its
-  tables in a slower order.
+  The size of the dictionaries there tells whether a column has few different values,
+  such as a country. Of a table in memory it looks at 1,024 rows from all parts of it.
+  It does so if the tables of a join have a million rows or more together, or if there
+  are three or more and two of them make 10 million pairs of rows. All of this can be
+  far off, and a query then joins its tables in a slower order.
 - **Some plans are slower than hand-written ones.** The
   [times per query](benchmarks-details.md#tpc-h-sf-100-on-a-server) show which.
   [#119](https://github.com/kenn-io/quixote/issues/119) tracks this.

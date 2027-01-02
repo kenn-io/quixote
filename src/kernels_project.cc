@@ -18,7 +18,9 @@ namespace quixote::detail {
 namespace {
 // A comparison of two columns or literals of one type, or of two decimals of
 // any scales, a membership or null test on a column, and a Boolean column
-// cannot fail.
+// cannot fail. None of them computes a value. The right arm of an OR sees only
+// the rows that the left one drops, and the outputs could not use such a value
+// for the others. See KeptResults::SameColumns.
 bool CannotFail(const BoundExpr& e) {
   auto operand = [](const BoundExpr& x) { return x.op == Op::Column || x.op == Op::Literal; };
   auto decimal = [](const BoundExpr& x) { return x.type.id() == TypeId::Decimal128; };
@@ -125,13 +127,96 @@ uint64_t Narrow(KernelScratch& scratch, const BoundExpr& predicate, std::span<co
           }
         }
       }
+      const auto* dict = Dictionary(column);
+      const bool want_eq = predicate.op == Op::Equal;
+      const auto lit_len = static_cast<int64_t>(test->literal.size());
+      const char* lit_data = test->literal.data();
+      if (dict->offset_width == 4 && !column.validity.size() && !dict->validity.size()) {
+        const auto* numbers = column.values.data() + (column.offset + begin) * sizeof(uint32_t);
+        const auto* offsets = dict->offsets.data();
+        const auto* bytes = reinterpret_cast<const char*>(dict->values.data());
+        const auto match_codes = [&](auto&& eq_bytes) -> std::pair<uint32_t, uint32_t> {
+          const uint64_t entries = column.children->length;
+          if (!entries || entries > active * 2 || !column.children->dictionary_identity ||
+              !column.children->dictionary_identity->offsets_valid.load(std::memory_order_acquire))
+            return {2, 0};
+          const int64_t total_end = StringOffset(offsets, entries, 4);
+          if (total_end < 0 || static_cast<uint64_t>(total_end) > dict->values.size()) return {2, 0};
+          uint32_t count_found = 0, found_code = 0;
+          int32_t start;
+          std::memcpy(&start, offsets, sizeof(int32_t));
+          for (uint64_t i = 0; i < entries; ++i) {
+            int32_t end;
+            std::memcpy(&end, offsets + (i + 1) * sizeof(int32_t), sizeof(int32_t));
+            if (static_cast<int64_t>(end) - start == lit_len && eq_bytes(bytes + start)) {
+              found_code = static_cast<uint32_t>(i);
+              if (++count_found > 1) return {2, 0};
+            }
+            start = end;
+          }
+          return {count_found, found_code};
+        };
+        auto run = [&](auto&& eq_bytes) {
+          const auto [found_count, found_code] = match_codes(eq_bytes);
+          if (found_count == 0) {
+            if (want_eq) return uint64_t{0};
+            if (all) std::iota(rows, rows + active, uint32_t{0});
+            return active;
+          }
+          if (found_count == 1) {
+            uint64_t selected = 0;
+            for (uint64_t j = 0; j < active; ++j) {
+              const auto row = all ? static_cast<uint32_t>(j) : rows[j];
+              uint32_t code;
+              std::memcpy(&code, numbers + row * sizeof(uint32_t), sizeof(uint32_t));
+              rows[selected] = row;
+              selected += ((code == found_code) == want_eq);
+            }
+            return selected;
+          }
+          uint64_t selected = 0;
+          for (uint64_t j = 0; j < active; ++j) {
+            const auto row = all ? static_cast<uint32_t>(j) : rows[j];
+            uint32_t code;
+            std::memcpy(&code, numbers + row * sizeof(uint32_t), sizeof(uint32_t));
+            int32_t start, end;
+            std::memcpy(&start, offsets + code * sizeof(int32_t), sizeof(int32_t));
+            std::memcpy(&end, offsets + (code + 1) * sizeof(int32_t), sizeof(int32_t));
+            const bool eq = (static_cast<int64_t>(end) - start == lit_len) && eq_bytes(bytes + start);
+            rows[selected] = row;
+            selected += (eq == want_eq);
+          }
+          return selected;
+        };
+        if (lit_len == 0) return run([](const char*) { return true; });
+        if (lit_len == 1) {
+          const char c = lit_data[0];
+          return run([c](const char* p) { return p[0] == c; });
+        }
+        if (lit_len == 2) {
+          uint16_t lit;
+          std::memcpy(&lit, lit_data, 2);
+          return run([lit](const char* p) { uint16_t v; std::memcpy(&v, p, 2); return v == lit; });
+        }
+        if (lit_len == 4) {
+          uint32_t lit;
+          std::memcpy(&lit, lit_data, 4);
+          return run([lit](const char* p) { uint32_t v; std::memcpy(&v, p, 4); return v == lit; });
+        }
+        if (lit_len == 8) {
+          uint64_t lit;
+          std::memcpy(&lit, lit_data, 8);
+          return run([lit](const char* p) { uint64_t v; std::memcpy(&v, p, 8); return v == lit; });
+        }
+        return run([lit_data, n = static_cast<size_t>(lit_len)](const char* p) { return std::memcmp(p, lit_data, n) == 0; });
+      }
       const StringColumnView texts(column);
       uint64_t selected = 0;
       for (uint64_t j = 0; j < active; ++j) {
         const auto row = all ? static_cast<uint32_t>(j) : rows[j];
         const auto text = texts.Get(begin + row);
         rows[selected] = row;
-        selected += text && ((*text == test->literal) == (predicate.op == Op::Equal));
+        selected += text && ((*text == test->literal) == want_eq);
       }
       return selected;
     }
@@ -165,16 +250,16 @@ uint64_t Narrow(KernelScratch& scratch, const BoundExpr& predicate, std::span<co
                        column.offset + begin);
   }
   if (auto range = BindIntegerRange(predicate, input, begin)) {
-    if (!all) return range->Refine({rows, active});
+    if (!all) return range->Refine({rows, static_cast<size_t>(active)});
     return CompactMasks(count, reinterpret_cast<std::byte*>(rows),
                         [&](size_t row, unsigned n) { return range->Mask(row, n); });
   }
   const bool pair = predicate.left && predicate.right &&
       predicate.left->op == Op::Column && predicate.right->op == Op::Column;
-  const bool text = (predicate.op == Op::Equal || predicate.op == Op::NotEqual) && predicate.left->type.has_byte_offsets();
+  const bool text = ((predicate.op == Op::Equal || predicate.op == Op::NotEqual) && predicate.left->type.has_byte_offsets()) || IsTextRange(predicate);
   if (pair || text || predicate.op == Op::And || predicate.op == Op::Or ||
       predicate.op == Op::Not || predicate.op == Op::IsIn) {
-    if (auto matched = SelectCompound(predicate, input, begin, count, {rows, active}, all))
+    if (auto matched = SelectCompound(predicate, input, begin, count, {rows, static_cast<size_t>(active)}, all))
       return *matched;
   }
   if ((predicate.op == Op::IsNull || predicate.op == Op::IsNotNull) &&
@@ -288,9 +373,10 @@ std::span<const uint32_t> SelectRows(KernelScratch& scratch, const BoundPlan& pl
   ProfileScope filter_scope(filter);
   if (selection.size() < count) {
     // Discard old indices and reserve directly; growth must not double scratch capacity.
+    const auto needed = CheckedSize(count);
     selection.clear();
-    selection.reserve(count);
-    selection.resize(count);
+    selection.reserve(needed);
+    selection.resize(needed);
   }
   uint64_t active = prefix ? prefix->rows : count;
   if (!active) return {};
@@ -320,11 +406,11 @@ std::span<const uint32_t> SelectRows(KernelScratch& scratch, const BoundPlan& pl
       else std::ranges::copy(before, selection.begin());
       for (const bool can_fail : {false, true})
         for (const auto& condition : rest) AddConditions(*condition, can_fail, conditions);
-      return {selection.data(), NarrowAgain(scratch, conditions, input, begin, count, selection.data(), active)};
+      return {selection.data(), static_cast<size_t>(NarrowAgain(scratch, conditions, input, begin, count, selection.data(), active))};
     }
     all = active == count;
   }
-  return {selection.data(), active};
+  return {selection.data(), static_cast<size_t>(active)};
 }
 
 Column GatherColumn(const std::shared_ptr<QueryBudget>& budget, const Field& field,
@@ -434,10 +520,42 @@ std::optional<Column> StoredField(const BoundExpr& expr, std::span<const Column>
 }
 }  // namespace
 
+// For ChosenText() of a column that holds numbers of dictionary entries: the numbers stay, and only the rows that are NULL are new.
+// Text itself is copied, because a result must not take along that of the rows which the condition rejects.
+static Column ChooseNumbers(const std::shared_ptr<QueryBudget>& budget, KernelScratch& scratch, const Field& field, const BoundExpr& expr,
+                            std::span<const Column> input, uint64_t begin, uint64_t count, Selection selection) {
+  scratch.next = 0;
+  Vector holds;
+  if (!EvaluateCondition(scratch, *expr.left, input, begin, count, selection, holds)) holds = Evaluate(scratch, *expr.left, input, begin, count, selection);
+  if (const auto row = FirstError(holds, {}, count, selection, false)) ThrowFailure(scratch, *expr.left, input, begin, count, *row);
+  auto column = input[expr.right->column];
+  column.offset += begin;
+  const auto rows = selection ? selection->size() : count;
+  auto validity = MutableBuffer::Allocate(budget, (rows + 7) / 8);
+  auto* kept = reinterpret_cast<uint8_t*>(validity.data());
+  std::memset(kept, 0, validity.size());
+  const auto* valid = column.validity.size() ? reinterpret_cast<const uint8_t*>(column.validity.data()) : nullptr;
+  uint64_t all = 0;
+  VisitValues(holds, [&](auto get) {
+    for (uint64_t i = 0; i < rows; ++i) {
+      const uint64_t row = selection ? (*selection)[i] : i;
+      const bool keep = get(row) && IsValid(holds, row) && (!valid || bits::GetBit(valid, column.offset + row));
+      kept[i / 8] |= static_cast<uint8_t>(keep << (i % 8));
+      all += keep;
+    }
+  });
+  // The bits begin at the first row, so the numbers have to as well.
+  if (selection) column = GatherColumn(budget, field, column, *selection, true);
+  column.values = column.values.Slice(column.offset * sizeof(uint32_t), rows * sizeof(uint32_t));
+  column.offset = 0;
+  column.validity = all < rows ? std::move(validity).Freeze() : Buffer{};
+  return column;
+}
+
 Batch Project(const std::shared_ptr<QueryBudget>& budget, BudgetResource* resource,
     KernelScratch& scratch, const BoundPlan& plan, std::span<const Column> input,
     uint64_t begin, uint64_t count, Selection selection, bool preserve_storage,
-    std::optional<Column> row_positions, bool checked) {
+    std::optional<Column> row_positions, bool checked, bool takes_numbers) {
   const bool filtered = selection.has_value();
   const auto rows = filtered ? selection->size() : count;
   const ReuseScope reuse(scratch, ReuseScope::Outputs(scratch), begin, count, selection);
@@ -489,6 +607,11 @@ Batch Project(const std::shared_ptr<QueryBudget>& budget, BudgetResource* resour
       }));
       continue;
     }
+    if (const auto* chosen = ChosenText(expr); chosen && Dictionary(input[chosen->column])) {
+      columns.push_back(ChooseNumbers(budget, scratch, plan.schema.fields[c], expr, input, begin, count, selection));
+      passed[c] = true;
+      continue;
+    }
     if (expr.type.has_byte_offsets() && expr.op != Op::Column) {
       scratch.next = 0;
       // MakeStrings checks the cumulative offsets of the selected output.
@@ -523,9 +646,9 @@ Batch Project(const std::shared_ptr<QueryBudget>& budget, BudgetResource* resour
   }
   if (row_positions) columns.push_back(std::move(*row_positions));
   if (checked && !filtered) {
-    return MakeProjectedBatch(budget, plan.schema, rows, columns, passed, preserve_storage);
+    return MakeProjectedBatch(budget, plan.schema, rows, columns, passed, preserve_storage || takes_numbers);
   }
-  return preserve_storage ? MakeSinkBatch(budget, plan.schema, rows, columns) :
-                            MakeBatch(budget, plan.schema, rows, columns);
+  return preserve_storage || takes_numbers ? MakeSinkBatch(budget, plan.schema, rows, columns) :
+                                             MakeBatch(budget, plan.schema, rows, columns);
 }
 }  // namespace quixote::detail

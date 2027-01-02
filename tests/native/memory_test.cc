@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#include <algorithm>
 #include <barrier>
 #include <array>
 #include <cstring>
@@ -10,6 +11,7 @@
 #include <exception>
 #include <latch>
 #include <thread>
+#include <utility>
 #include <vector>
 #ifndef _WIN32
 #include <sys/wait.h>
@@ -539,6 +541,20 @@ void VectorFailureAndRollback() {
   CHECK(ledger->stats().active_reserved_bytes == 0);
 }
 
+void ShrinksOnlyWithMemoryForACopy() {
+  auto ledger = std::make_shared<MemoryLedger>();
+  const auto budget = std::make_shared<QueryBudget>(ledger, 256);
+  BudgetResource resource(budget);
+  std::pmr::vector<int64_t> values({13, 29, 47}, &resource), others(&resource);
+  values.reserve(16);
+  others.reserve(14);  // Now 16 bytes are left, and the copy takes 24.
+  ShrinkIfPossible(values);
+  CHECK(values.capacity() == 16 && std::ranges::equal(values, std::array{13, 29, 47}));
+  std::pmr::vector<int64_t>(&resource).swap(others);
+  ShrinkIfPossible(values);
+  CHECK(std::ranges::equal(values, std::array{13, 29, 47}) && ledger->stats().working_live_bytes == 24);
+}
+
 void SharedAllocationHandoff() {
   auto ledger = std::make_shared<MemoryLedger>();
   auto upstream = std::make_shared<FailingResource>();
@@ -928,6 +944,31 @@ void ReservationFailureAndClose() {
   CHECK(failed && ledger->stats().working_live_bytes == 0);
 }
 
+// Who takes spare memory back waits for the threads that read it. So if one of these asks for memory nevertheless, it gets an
+// error, and does not wait for itself.
+void AReaderOfSpareMemoryDoesNotTakeItBack() {
+  auto ledger = std::make_shared<MemoryLedger>();
+  auto budget = std::make_shared<QueryBudget>(ledger, 256);
+  BudgetResource resource(budget);
+  struct Owner {
+    BudgetResource& resource;
+    void* memory = resource.allocate(192);
+    void GiveBack() noexcept { if (memory) resource.deallocate(std::exchange(memory, nullptr), 192); }
+  } owner{resource};
+  budget->state()->AddSpare(&owner, [](void* self) noexcept { static_cast<Owner*>(self)->GiveBack(); });
+  const auto before = BudgetState::asked_while_reading.load();
+  ++spare_readings;
+  CHECK(!resource.TryAllocate(128, 64) && BudgetState::asked_while_reading == before);
+  bool failed = false;
+  try { resource.deallocate(resource.allocate(128), 128); }
+  catch (const EngineError& error) { failed = error.code() == ErrorCode::ResourceLimit; }
+  --spare_readings;
+  CHECK(failed && owner.memory && BudgetState::asked_while_reading == before + 1);
+  resource.deallocate(resource.allocate(128), 128);
+  CHECK(!owner.memory && BudgetState::asked_while_reading == before + 1);
+  budget->state()->RemoveSpare(&owner);
+}
+
 void LedgerLifetimeDuringForeignRelease() {
   std::weak_ptr<MemoryLedger> lifetime;
   bool released = false, ledger_live_at_release = false;
@@ -1076,6 +1117,7 @@ void TableInputLeaseOwnsOriginalBuffers() {
 int main() {
   try {
     RUN(VectorFailureAndRollback());
+    RUN(ShrinksOnlyWithMemoryForACopy());
     RUN(SharedAllocationHandoff());
     RUN(OwnerOutlivesRuntime());
     RUN(WaitingBufferOutlivesItsQuery());
@@ -1090,6 +1132,7 @@ int main() {
     RUN(InvalidRequests());
     RUN(OwnedFailureAndMetadataLifetime());
     RUN(ReservationFailureAndClose());
+    RUN(AReaderOfSpareMemoryDoesNotTakeItBack());
     RUN(LedgerLifetimeDuringForeignRelease());
     RUN(BatchValidation());
     RUN(BatchOwnership());

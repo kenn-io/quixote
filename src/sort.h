@@ -46,6 +46,11 @@ struct SortStepRows {
   std::size_t piece = 256 << 10;
   // The addresses of all input batches, for the output, take this part of the free memory at most. Zero makes no list of them.
   double addresses = 1.0 / 16;
+  // A sort that just misses its memory divides its batches to write only the last rows to disk. To divide smaller batches than this, on
+  // average, takes longer than to write all rows. So it does that then.
+  std::size_t divided = 32 << 10;
+  // For tests: once the texts of the keys have their ranks (see TextRanks), the first index for the rows gets no memory.
+  bool refuses_ranked = false;
 };
 // The rows in a sample, one of every `stride`. Each lies somewhere else in its stretch of rows. Otherwise a key that repeats
 // at the same distance could show the sample only one of its values.
@@ -56,10 +61,17 @@ inline uint64_t SampledRow(uint64_t index, double stride) {
   return static_cast<uint64_t>((double(index) + double(mixed >> 32) * 0x1p-32) * stride);
 }
 inline thread_local SortStepRows sort_step_rows;
+// The most bytes that the marks of a sort have taken (see SortState::Mark), for tests.
+std::atomic<uint64_t>& MostBytesOfMarks();
 // The least memory of a query in which each context keeps a heap of its own, if the sort can use the disk. With texts it takes
 // four times as much, as nobody knows how long they are. Each sort reads it once. Tests set less.
 std::atomic<uint64_t>& HeapsBytes();
 
+// How often a sort has kept the first rows in memory and written the others to disk, for tests.
+std::atomic<uint64_t>& SortsSplit();
+// How many batches the sorts have looked at to add up their rows or bytes, or to find one that takes memory, for tests. There can be very
+// many, so a sort must not do that for each step.
+std::atomic<uint64_t>& BatchesAddedUp();
 Batch MaterializeRows(const std::shared_ptr<QueryBudget>& budget, std::pmr::memory_resource* resource,
                       const Schema& schema, std::span<const Batch> batches,
                       std::span<const SortRow> rows, bool preserve_narrow_decimals = false);
@@ -236,6 +248,12 @@ class RowOrder {
   bool pair_ = false;
 };
 
+// Whether a sort and the limit after it run as one top-K stage, which then also
+// leaves out the rows before an offset.
+bool FusesTopK(const BoundPlan& sort, const BoundPlan& limit);
+// A top-K that gives out more rows than this reads all columns of the scan below it at once.
+inline constexpr uint64_t kLateTopKMaxRows = 16384;
+
 // Orders rows by sort keys without comparing them pairwise. For the first key
 // it copies an order-preserving 8-byte word of each row's value next to the
 // row's index and sorts the words with a stable radix sort. Rows whose words
@@ -264,7 +282,14 @@ class RowOrder {
 // Each step or slice visits at most `quantum` rows or batches.
 class KeyOrder {
  public:
-  struct Key { std::size_t column; Type type; bool descending, nulls_first; };
+  struct Key {
+    std::size_t column;
+    Type type;
+    bool descending, nulls_first;
+    // If a text key has TextRanks: for each batch the rank of each entry of its dictionary, and the greatest of all.
+    std::span<const uint32_t* const> ranks = {};
+    uint32_t most_rank = 0;
+  };
   struct Entry { uint64_t word; uint32_t batch, row; };
   enum class Status : uint8_t { Working, Parallel, Sorted, TooLarge };
   // Whether every key has a type this sorts.
@@ -309,7 +334,7 @@ class KeyOrder {
  private:
   // Rows to order by word `part` of `key`.
   struct Range { std::size_t begin, end; uint32_t key, part; };
-  enum class Kind : uint8_t { Signed, Unsigned, Float32, Float64, WideDecimal, Text };
+  enum class Kind : uint8_t { Signed, Unsigned, Float32, Float64, WideDecimal, Text, Rank };
   struct KeyState {
     Key key;
     Kind kind;
@@ -324,7 +349,7 @@ class KeyOrder {
   };
   enum class Phase : uint8_t { Inspect, Measure, Number, OrderBatches, Build, Walk, Fill, Count, Scatter, Copy, Find, Runs, Done };
 
-  static uint64_t IntegerWord(const KeyState& state, const Column& column, uint64_t row);
+  static uint64_t IntegerWord(const KeyState& state, std::size_t batch, const Column& column, uint64_t row);
   static void Measure(KeyState& state, const Column& column, uint64_t begin, uint64_t end);
   void Pack();
   // Calls visit(batch, row, count) for these rows of the source order.

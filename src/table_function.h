@@ -12,6 +12,7 @@ namespace quixote::detail {
 struct HostTableFunction {
   std::string name;
   TableFunction function;
+  std::vector<std::string> parameter_types;
 };
 
 // The arguments of a call, one for each parameter. Nothing stands for one that the call left out, and

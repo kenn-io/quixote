@@ -1,7 +1,8 @@
 """Random programs whose tables have a day in some place as their time, on data around the nights in which the clocks change.
 
 `random_programs.py` writes them into its files `days_*.test`. A day counts from its end, which is what docs/design/sancho.md proves most lines about.
-Mostly a day is over at midnight. Here are the places and nights in which a date came back after midnight, never came, or had 23, 25 or 27 hours."""
+Mostly a day is over at midnight. Here are the places and nights in which a date came back after midnight, never came, or had 23, 25 or 27 hours. Some are at the
+end of a week, a month or a year: of a February with 28 days, and of periods whose last day is longer, comes back or never came."""
 from __future__ import annotations
 
 import datetime
@@ -11,17 +12,22 @@ from . import zones
 from .later_data import SECOND, ticks, written
 
 NIGHTS = {
-    "America/New_York": ["2024-11-03", "2024-03-10"], "Asia/Tokyo": ["2024-06-05"], "Europe/Paris": ["2025-10-26"], "Australia/Lord_Howe": ["2024-04-07"],
+    "America/New_York": ["2024-11-03", "2024-03-10"], "Asia/Tokyo": ["2024-06-05", "2026-02-28", "2025-12-31"], "Europe/Paris": ["2025-10-26", "2021-10-31"], "Australia/Lord_Howe": ["2024-04-07"],
     # Midnight comes twice, or not at all.
     "America/Havana": ["2024-11-03"], "America/Sao_Paulo": ["2018-11-04"],
     # A date comes back after the next one has begun.
-    "America/St_Johns": ["2006-10-29", "1988-10-30"], "America/Goose_Bay": ["2005-10-30"], "America/Moncton": ["2004-10-31"], "Antarctica/Casey": ["2010-03-05"],
+    "America/St_Johns": ["2006-10-29", "1988-10-30", "2009-11-01"], "America/Goose_Bay": ["2005-10-30"], "America/Moncton": ["2004-10-31"], "Antarctica/Casey": ["2010-03-05"],
     # A date is missing.
-    "Pacific/Apia": ["2011-12-30"],
+    "Pacific/Apia": ["2011-12-30"], "Pacific/Kiritimati": ["1994-12-31"],
 }
 HOUR = 3600 * SECOND
 LENGTHS = {"30 s": 30 * SECOND, "1 min": 60 * SECOND, "1 h": HOUR, "2 h": 2 * HOUR, "3 h": 3 * HOUR, "24 h": 24 * HOUR, "25 h": 25 * HOUR}
 DAY = datetime.timedelta(1)
+UNITS = ["day", "week", "week", "month", "month", "quarter", "year"]
+PERIOD_ENDS = [("Asia/Tokyo", "2026-02-28", "month"), ("Asia/Tokyo", "2025-12-31", "year"), ("Europe/Paris", "2021-10-31", "month"), ("America/St_Johns", "2009-11-01", "month"),
+               ("Pacific/Kiritimati", "1994-12-31", "quarter"), ("America/New_York", "2024-03-10", "week")]
+# Days after the first one that lie in the same period, and some that do not always. As many times 24 hours can also be a little too much.
+AFTER = {"day": [0, 1], "week": [5, 6, 7], "month": [27, 28, 30], "quarter": [89, 90, 91], "year": [364, 365]}
 
 
 def number(day: datetime.date) -> int:
@@ -32,8 +38,9 @@ class Place:
     """A time zone and some days around a night."""
     def __init__(self, random: random_module.Random):
         self.random = random
-        self.zone = random.choice(sorted(NIGHTS))
-        self.night = datetime.date.fromisoformat(random.choice(NIGHTS[self.zone]))
+        zone = random.choice(sorted(NIGHTS))
+        self.zone, night, self.unit = random.choice(PERIOD_ENDS) if random.random() < 0.3 else (zone, random.choice(NIGHTS[zone]), None)  # A period that ends in that night.
+        self.night = datetime.date.fromisoformat(night)
         self.days = [self.night + DAY * away for away in range(-4, 4)]
         self.ends = {day: zones.end(self.zone, number(day)) for day in self.days}
 
@@ -169,7 +176,66 @@ class Program:
         return "\n".join(self.text)
 
 
+class Periods(Program):
+    """A program whose tables go by weeks, months and other periods, and by periods of these. Its cuts lie where a period ends, or a little too late."""
+    def __init__(self, place: Place, inputs: list[Input]):
+        super().__init__(place, inputs)
+        self.place = place
+        self.units = {}  # Of the tables that have a period.
+
+    def floor(self, time: str, days: bool, unit: str) -> str:
+        return f"floor({time}, 1 {unit})" if days else f"floor({time}, 1 {unit}, {self.zone})"
+
+    def group(self, name: str, source: tuple) -> tuple:
+        pick, (of, time, days, _) = self.random.choice, source
+        unit = pick([self.place.unit, self.place.unit, pick(UNITS)]) or pick(UNITS)
+        keys = [(self.floor(time, days, unit), days, unit)] * 4
+        if not days:
+            keys += [(self.floor(f"date({time}, {self.zone})", True, unit), True, unit), (f"date({time}, {self.zone})", True, None), (f"floor({time}, 5 h)", False, None)]
+        key, days, self.units[name] = pick(keys)
+        self.text += [f"table {name}: each group of {of} by sym, start = {key}", "  rows = count()", "  price = last(" + of + ".price)", ""]
+        return name, "start", days, ["rows", "price", "start"]
+
+    def cut(self, name: str, days: bool) -> str:
+        """A cut into a table of days or of moments."""
+        pick, here = self.random.choice, self.time
+        unit = pick([self.units.get(name), self.units.get(name), self.unit, pick(UNITS)]) or pick(UNITS)
+        after = pick(AFTER[self.unit or pick(UNITS)])
+        day = here if self.of_days else f"date({here}, {self.zone})"
+        by = [] if self.of_days else [f"known by {here}"] * 2
+        if days:
+            first, length = self.floor(day, True, unit), pick([unit, unit, "day", pick(UNITS)])
+            forms = [f"before {first}"] * 2 + [f"{pick(['through', 'at'])} {first} - 1 {length}", f"before {first} + 1 {length}", f"{pick(['before', 'through', 'at'])} {day}"]
+            forms += [f"before {here} + 1 {length}", *[f"through {here} + {after} days"] * 3] if self.of_days else [f"through date({here} - {pick([24, 150, 160, 168, 175, 744, 775])} h, {self.zone})"]
+            return pick(forms + by)
+        if self.of_days:
+            return pick([f"before midnight({here} + 1 {unit}, {self.zone})", f"through midnight({day}, {self.zone})", f"known by midnight({here} + 1 {unit}, {self.zone})"])
+        first = self.floor(here, False, unit)
+        return pick(by + [f"before {first}"] * 2 + [f"{pick(['through', 'at'])} {first}", f"through {first} - {pick([1, 24])} h", *[f"{pick(['through', 'before'])} {here} + {24 * after + pick([-1, 0, 23, 24])} h"] * 2])
+
+    def find(self, number_: int, tables: list[tuple]) -> list[str]:
+        pick, (name, _, days, columns) = self.random.choice, self.random.choice(tables)
+        if name not in ("trades", "daily") and self.random.random() < 0.2:
+            at = self.floor(self.time if self.of_days else f"date({self.time}, {self.zone})", True, pick(UNITS)) if days else self.floor(self.time, False, pick(UNITS)) if not self.of_days else self.time
+            return [f"  v{number_} = {name}[sym, {pick([at, self.time] if days == self.of_days else [at])}].{pick(columns)}"]
+        cut = self.cut(name, days)
+        if not days and not self.of_days and self.random.random() < 0.4:
+            return [f"  let many_{number_} = {name} of sym from {self.time} - {pick([30, 200, 800])} h {cut}", f"  v{number_} = {pick(['count', 'max'])}(many_{number_}.{pick(columns)})"]
+        return [f"  v{number_} = last({name} of sym {cut}).{pick(columns)}"]
+
+    def write(self) -> str:
+        pick, inputs, form = self.random.choice, self.tables, self.random.randrange(4)
+        for number_ in range(pick([1, 2, 2, 3]) if form > 1 else 1):
+            self.tables = [*self.tables, self.group(f"t{number_}", pick(self.tables))]
+        # A row of a period that looks for the last one of its data, a trade that looks for the last period, or any row of any other table.
+        source, tables = (self.tables[-1], inputs) if form == 0 else (inputs[0], self.tables[-1:]) if form == 1 else (pick([inputs[0], *self.tables]), self.tables)
+        name, self.time, self.of_days, _ = source
+        self.unit = self.units.get(name)
+        lines = [line for number_ in range(pick([1, 1, 2]) if form > 1 else 1) for line in self.find(number_, tables)]
+        return "\n".join([*self.text, f"table result: each row of {name}", *lines])
+
+
 def day_programs(random: random_module.Random, count: int) -> tuple[Place, list[Input], list[str]]:
     place = Place(random)
     inputs = [Input(place, "trades", False), Input(place, "daily", True)]
-    return place, inputs, [Program(place, inputs).write() for _ in range(count)]
+    return place, inputs, [(Periods if random.random() < 0.5 else Program)(place, inputs).write() for _ in range(count)]

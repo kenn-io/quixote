@@ -4,6 +4,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <initializer_list>
 #include <optional>
 #include <span>
@@ -76,6 +77,17 @@ std::size_t ThreadCacheBytes();
 // cores that this process may use: their part of all such caches, but no more than one whole cache. 4 MiB if the system
 // does not say.
 std::size_t LastCacheBytes(std::size_t threads);
+// How many cores the process may use, or fewer if its container has less time than that. 0 if the system does not say.
+std::size_t PhysicalCores();
+// A test answers in place of the system. 0 for the system itself.
+std::atomic<std::size_t>& CoresForTests();
+// The cores that these CPUs are threads of, if the function gives a list with all threads of the core of a CPU. 0 if one makes no sense.
+std::size_t CountCores(std::span<const std::size_t> cpus, const std::function<std::string(std::size_t)>& threads_of_core);
+#ifdef __linux__
+// Linux physical-core count from a sysfs CPU directory (e.g. /sys/devices/system/cpu), bounded by cgroup_cpu_limit.
+std::size_t CountPhysicalCores(const std::string& sys_cpu_dir, std::span<const std::size_t> cpus,
+                               std::optional<std::size_t> cgroup_cpu_limit);
+#endif
 std::size_t LastCacheBytes(std::size_t threads, std::span<const std::size_t> caches);
 // The CPUs of a list as Linux writes it, such as "0-3,8". Empty if it is not one.
 std::vector<std::size_t> ParseCpuList(std::string_view text);

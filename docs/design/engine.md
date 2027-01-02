@@ -334,7 +334,38 @@ small part of the memory. A grouping looks at the order too if it takes the firs
 last of rows that tie. SQL does not ask for this: there a join promises no order.
 A downstream limit stops the stages in its own input subtree.
 
-A grouping with `count(DISTINCT x)` and other aggregates runs in one step, with a set of
+`count(DISTINCT x)` without a key has one set of values, and with a key of 64 bits one set
+of pairs of key and `x`. A small set is a table in each context. Once one of these has more
+than 8,192 rows, all move to `DistinctParts`, where a hash divides them into partitions. A
+context sends each partition its rows in blocks, and the blocks wait there. From time to
+time a context makes a pass: it adds the rows that the partition keeps to a lookup, adds
+those that wait, and keeps the new ones. The lookup stays with the context and serves one
+partition after the other, so it fits into the cache. A table of its own for each partition
+took two to three times the memory, and to let it grow took longer than all the rest.
+
+A pass is worth it only if it finds repeats, about as many as there are different rows.
+Nobody knows that before, but the hash divides the rows evenly. So one partition in 32 is a
+scout that makes its passes early, and the others go by what it finds. If nearly all rows
+differ, they wait until the input ends, and then each of them goes into a lookup once. From a
+file or a table with a dictionary, a context takes the text of an entry only the first time.
+
+A context puts texts one after the other into large blocks, whatever their partition, and a
+pass moves only those that are new. At the end their number is enough, so nothing moves. A
+block has texts of many partitions and is free only when all of them have made a pass. So the
+first partition that is due begins a round for all. Texts take far more memory than numbers,
+so the longer they are, the fewer repeats it takes for a pass.
+
+Sets that can go to disk ask for memory before they grow (`GrowthRoom`), and an eighth of the
+limit stays free to write them. So a count that fits stays in memory. For texts this works
+because a slice of rows for a context never has more of them than a sixteenth of its share.
+When those that wait take a quarter of what is free, a few rows are enough for a pass. Some
+sets of texts do not ask and go to disk once they have a quarter of the limit: if the texts
+are computed or have a key beside them, and with less than 16 MiB for each context. The same
+holds once a single text is longer than a slice may be, because then there has to be room for
+the next one.
+
+For a count beside other keys or aggregates there are two ways. A grouping with
+`count(DISTINCT x)` and other aggregates runs in one step, with a set of
 values for each group, or in two: by the keys and `x` first, and then by the keys
 (`distinct_steps.h`). With many groups two steps take a fraction of the time, and with few
 they take longer. Only for whole numbers can the statistics of a file tell that there are
@@ -352,22 +383,74 @@ the file or the table, because the texts that the look does not see can be longe
 knows the length of a text that an expression makes, or that comes from a dictionary in a
 file without the sizes of its texts. Beside the keys, such a text means one step.
 
+If half of the limit may not be enough, one step can still need more than two. Each thread has
+a table of its own there, so a group with many rows is in all of them, each time with a set.
+What counts is the part of a thread's rows that start a group in its table. If that is two
+fifths or more, two steps take a fifth to two thirds of the memory of one step, by measurement
+with 2 to 128 threads. With texts in `x`, `min()` or `max()` it has to be half, and then they
+take up to as much. With a third or less they can take up to four times as much.
+
+The keys of the rows that a look reads can all differ and come again elsewhere, for instance if
+each of many devices has a row for each minute. So the query looks once more, at a thousand or
+more random places of 32 rows, and takes the lower of the two answers. That works only for a
+table in memory: in a file it would read too much. With a filter, with nested keys, and with
+texts of more than about 170 bytes for a row in `x`, `min()` and `max()` together, it stays
+with one step.
+
 Two steps must give exactly what one step gives. The sum of a part can leave 64 bits where
 the whole does not, so the first step can keep it in 128 (`BoundExpr::exact_sum`). The
 second one checks the whole, with the same error as in one step. An average divides the
 exact sum once at the end, so that it is rounded once. Sums and averages of floating-point
 numbers depend on the order of the rows and stay in one step.
 
-If `count(DISTINCT x)` is the only aggregate, the first step makes the pairs of keys and `x`
-distinct, and the keys alone choose the partition of a pair (`RadixGroupState::DivideByPrefix`).
-So each partition counts its pairs for good, and the second step passes the counts on. A key
-with very many pairs would then keep one context busy while the others wait. Its partition is
-crowded: from then on its rows go to further partitions, which all columns of the pair choose.
-Then a pair can be in both. So at the end all contexts look up the pairs of the crowded
-partitions in the further ones, and those that are there too count only there. That copies no
-pair, which matters if the keys are long texts. Then the counts of both are added up. A key can
-become frequent at any time, so nothing here relies on a sample. Without memory for the counts,
-the pairs go on to the second step, which then counts them.
+A list such as `list(DISTINCT x)` or `string_agg(DISTINCT x, ',')` always takes the two steps,
+whatever the number of groups, because one step keeps every row of a group until the end
+(`CollectsEachOnce`). The first step leaves one row for each value, and the second one collects
+these. What makes the list then need not look for equal values again, if it takes `x` itself.
+Something made of `x`, as in `count(DISTINCT x), list(DISTINCT x % 2)`, can be the same for two
+of them (`TakesArgument`). Without keys the two steps are a grouping by `x` and a reduction.
+
+A list stays in one step if it needs more than `x`, such as an order or a filter by another
+column, or if there is a second distinct argument beside it. The same goes for a filter, an
+order or a value that differs for equal `x` (`SameForEqual`): the first step keeps one of 0.0
+and -0.0, and their texts are not the same. The key itself is 0.0 for both. So the list takes
+`any_value(x)` of the first step instead, which is a value that is there.
+
+If there are very many small groups and nearly all values differ, two steps take up to a third
+longer. A look at some rows, as for `count(DISTINCT x)`, could find such a query. But it can be
+wrong, above all if the same rows come again further on, and then one step takes up to hundreds
+of times as long. That is too much to lose for a third.
+
+If `count(DISTINCT x)` is the only aggregate, one step is also faster with one key that is a
+number, as long as the statistics promise no more than a group for 64 rows. Each context
+adds up the pairs of all partitions that it finishes in one table. With more groups, the
+tables of all contexts have most of them, and to put these together takes longer than two
+steps. Then the first step makes the pairs of keys and `x`
+distinct. There are two ways to divide them into partitions, and a sample chooses. If at least
+a tenth of its pairs have a key that no other pair has, there are many keys. Then the keys
+alone choose the partition of a pair (`RadixGroupState::DivideByPrefix`), each partition counts
+its pairs for good, and the second step passes the counts on. Else the whole pair chooses the
+partition, its rows wait until the input ends if there is memory for them, and the second step
+adds up what the partitions have counted for each key.
+
+If the keys choose, a key with very many pairs would keep one context busy while the others
+wait. Its partition is crowded: from then on its rows go to further partitions, which all
+columns of the pair choose. Then a pair can be in both. So at the end all contexts look up the
+pairs of the crowded partitions in the further ones, and those that are there too count only
+there. That copies no pair, which matters if the keys are long texts. Then the counts of both
+are added up. A key can become frequent at any time, so this does not rely on the sample.
+Without memory for the counts, the pairs go on to the second step, which then counts them.
+
+If the keys choose and only the keys with the most different `x` are wanted, as in
+`ORDER BY count(DISTINCT x) DESC LIMIT 10`, the rows wait until the input ends if there is
+memory for them. A key cannot have more values than rows. So each partition first counts the
+rows of each key, and makes groups only for those with the most
+(`RadixGroupState::GroupTheBestPrefixes`). That gives it ten keys and the number of values of
+each. Another key can only win if it has more rows than the last of the ten has values. Those
+that do have their turn in a second round, and nobody else can win then. With a second sort
+key, as many rows are enough. The best of one partition spare the others work, too. Where
+every key has as many rows, a partition sees that from the counts and makes all groups. A key
+with very many rows ends the waiting, so that its partition can become crowded.
 
 With two or three different arguments of `count(DISTINCT)`, each gets a grouping of its own
 in two steps, and an inner join by the keys puts them together (`distinct_join.h`). All
@@ -459,6 +542,13 @@ memory for its index while the rows come in, so that a scan does not count on it
 What is missing then, the sorts and joins of a query add up (`BudgetState::will_need`).
 Once any stage of the query has written to disk, a third of Q is the limit again.
 
+A sort with a limit has few rows, but the pages of the scan below it can take more than
+that third all the time. So it goes to disk only if that frees more than an eighth of what
+is free already. For this it counts whole allocations, because a few rows can keep a large
+page in memory. If that eighth is less than 2 MiB, the third decides alone. With k up to
+16384, such a sort first looks for a bound and drops the rows after it. If that does not
+help, it goes on with a heap.
+
 A stage above can need the memory while the sort still has all its rows, and it
 does not ask before: a list that is full asks for twice its size at once. So
 before each batch of output the sort looks whether twice what the query has taken
@@ -466,6 +556,18 @@ since the first one is still free. If not, it writes the rows that are left as o
 run and reads that. A sort that never had more than a third of Q does not do that.
 A run takes the memory to order it in one step, and if there is not enough, a part
 of the rows goes first.
+
+A sort that just misses its memory writes only the rows that come last in the
+order. When the memory gets short for the first time, it takes a row from a sample
+as a bound, like one with a large limit does. All contexts divide the batches there:
+the rows after the bound go to disk, and the others stay. Later batches are divided
+in the same way. At the end the rows in memory go out as if nothing was on disk, and
+the files follow. So these rows can still go to disk too while they go out. If the
+memory gets short once more and few rows after the bound are there, the sort writes
+all rows. It keeps half of them at first. But if the source says how many rows will
+come (`OutputState::all_rows`), it keeps as many as will fit, and with more than twice
+as many it does not divide them at all. A sort with a limit does not do this, nor one
+with rows of a table, which take no memory of the query.
 
 A merge compares rows by a 64-bit word for each of their first four keys
 (`KeyWords`), whose order is that of the keys. It makes the words only for the row
@@ -592,6 +694,57 @@ an Arrow array or scalar object at each operator boundary. Retain coarse shared
 ownership where independent consumers need it; no new intrusive pointer scheme
 or general allocator is justified by current measurements.
 
+A text column in a stored table is always text. If its rows came with a dictionary,
+from a Parquet file, an Arrow table or another stored table, it also says which entry
+each row has (`TextEntries`). The statement that makes the table takes these numbers
+from its scans and joins as a grouping does, and its last step writes the texts out and
+keeps the numbers beside them (`StoreTexts`). Nothing is hashed for that. Equal
+dictionaries become one, and others stay apart, so a number means something only
+together with its dictionary. Groupings, extremes, joins and comparisons read the
+numbers where these are enough. Everything else may ignore them: slices keep them, a
+column that is computed or copied has none, and none leave the engine. The one danger
+is a number that does not fit its text, so builds with assertions compare both for each
+batch that a query reads.
+
+The numbers must earn their memory. `TextEntries::WorthKeeping` has the limits for a
+dictionary, and all numbers and dictionaries of a table together take at most a tenth of
+it, the longest texts first. Beyond that, a column keeps numbers that take at most 2/7
+of its own texts and offsets: 2 bytes beside 3 characters. Without this, a table of
+one or two narrow columns had no numbers, and a grouping was four times faster once it had
+one more column. That is decided when the rows of a statement are all there.
+Until then the numbers are memory that the query gives up before anything fails
+(`BudgetState::AddSpare`). A sort writes texts only, because its rows mix dictionaries.
+
+A sort in memory compares such texts as numbers (`TextRanks`). It puts the entries of all
+dictionaries in one order first and gives each its rank among the different texts there.
+So ranks of two dictionaries can be compared, and the order of the rows is that of the
+texts. It does so if all rows of a key come with a dictionary, if there are 16 rows or
+more for each entry, and if there is memory for it. Ranks never leave the sort: runs on
+disk have texts. No row may have asked for an entry before, and one of the application can
+lead out of its texts. So `EntriesAreValid` looks at all entries of a dictionary first.
+
+A Parquet scan gives such numbers to a grouping, and to a sort that keeps all of its rows
+(`OutputState::sorts_all`). Each part of a file that a context reads has a dictionary of
+its own. In a sort it stays until the rows have gone out, so there can be as many as there
+are parts. The reader decides for each batch (`ColumnReader::PaysCoded`): for a sort, the
+dictionary and 4 bytes for each row may not be more than the texts of that part with their
+offsets. A sort with a limit gets texts, as its few rows could keep all dictionaries.
+What goes to disk or to the caller has its texts.
+
+A scan can compute a function of a text once for each entry of its dictionary
+(`ReadEntryValues`). A query that groups by `upper(t)` then asks the scan for one more
+column. It has the numbers of `t` and a dictionary of its own, or plain values for a
+function such as `length(t)`, so no step behind the scan knows of it. So far only Arrow
+tables do this. The allowed functions are in a list, because a value has to be the same
+for the same text at any time. An expression that can make a text more than 16 times as
+long, or 1 KiB longer, is left to the query. The values for all entries are made when
+enough rows want them, and if all that a scan has made take at most a sixteenth of the
+memory limit. Until then the scan computes only what the rows of a step need, and an entry
+that no row has never fails a query. Two entries can get the same value, as `A` and `a`
+do from `lower`. So different numbers can stand for equal texts. Every step that reads
+numbers has to look at the texts of the entries, or to check the dictionary for equal
+ones first, as `DictCanonicalizer` does.
+
 Parquet page views retain their backing allocation. A refill may reclaim that
 allocation only when it has one owner, belongs to the same active query budget,
 has sufficient capacity and has never been exported. Reclamation consumes the
@@ -643,13 +796,35 @@ and escaping projection output need their own complete bounds.
 
 On a successful stream pull, atomically transfer the delivered allocation's
 charge from that query's working bytes to H. Its active reservation, Q or a
-certified prepared bound, stays in A for continued work. Transfer only
+certified prepared bound, stays in A for continued work, unless it is idle. Transfer only
 independently owned, export-ready storage. Count full retained allocations once
 across aliases and slices, and materialize if output shares mutable working
 storage. The query can reuse its freed working capacity immediately, without
 waiting for the caller to release earlier batches. Consumer backpressure is
 waiting for the next pull from a bounded queue, never for exported-buffer
 release.
+
+**Who does nothing keeps only what it uses.** A stream is idle when no context has anything to do
+and nobody reads: its output is full, and its reader may never come back. If a request does not fit,
+idle streams return their unused reservation, no more of them than it takes, and none if that is not
+enough. So a stream alone keeps its reservation.
+
+- A stream takes the whole back before a context of it runs again. Finished batches are delivered without
+  that. It waits for active queries and comes before queued ones.
+- A new stream must leave room for the largest amount that one idle stream has to take back, unless the two
+  can never fit together. So a stream can go on, whatever was started after it, unless several of them begin
+  with little and keep much later. To count what they may keep later would admit no more of them than
+  without this. Queries that end by themselves need not leave that room.
+- If all other reservations belong to idle streams and the whole is still not free, the stream goes on with what
+  is there. An allocation beyond that takes more as soon as it is free, or fails with `ResourceLimit`.
+- The thread that waits cannot read at the same time. So streams that it has read last are idle at once, and
+  those of other threads after 30 seconds without a read. Their readers can come back before, and a stream can
+  then need its whole reservation, for example for the later part of a `UNION ALL`. If more of them had begun than fit, one could
+  fail that would only have waited otherwise. So threads with a stream each are admitted as if nothing was returned.
+- Of several streams that want to go on, each that fits does. Only if none of the others runs or will be read does the oldest
+  go on with what is there.
+- If only readers can free memory and none has read for 30 seconds, a queued request fails with `ResourceLimit` and
+  names the open results. It never waits for ever. The thread that waits looks at both times, so there is no timer.
 
 **H + A may exceed R after streaming handoffs, and H itself may exceed R.**
 `Runtime.memory_limit` governs admission and active working reservations, not a
@@ -685,11 +860,13 @@ times R/4. So a second and a third query begin as if the first had not grown.
 The three quarters are for other processes, which do not know of each other: what one was
 promised shows only when it uses it. By default four queries together have 80 % of the
 machine, in one process or in four. So a query gets more only if it can be alone on the
-machine, and less than a half if other programs use much memory. Memory is never taken back,
+machine, and less than a half if other programs use much memory. What a query uses is never taken back,
 because a stage that has decided to stay in memory cannot always go to disk later. That is
-why a query must come to its end by itself to get more. A stream can stay open for ever, and code of the
-application can start another query and wait for it. Whatever is chosen when the pipeline is
-prepared goes by the first budget.
+why a query that runs code of the application gets no more: the code can start another query and wait for it.
+A stream can stay open for ever, but an idle one returns what it does not use. It can still use all of
+it, so it gets up to 7/16, and each step must leave R/4 for the next query, R/16 for what callers hold,
+and all that idle streams have lent. So however streams grow, a further query finds its R/4, and an idle stream gets
+back what it was promised. Whatever is chosen when the pipeline is prepared goes by the first budget.
 
 Track compressed input, decoded pages, scratch, blocking-operator state, queued
 output and prepared writer pages separately. Spilling comes later.
@@ -785,6 +962,13 @@ seconds without a request. A thread that watches for this runs only while
 something is kept, and has ended when `Close()` returns. After a fork the
 child's copy takes no lock, gives nothing back and leaves its lists alone, since
 another thread may have been changing them.
+
+With a limit of zero the heap still serves the queries: without it, glibc would
+keep what they free, and a process became larger with zero than by default. While
+queries run, K is then at most 4 MiB for each thread, and the last query that ends
+gives all of it back before its caller goes on. To give back each block at once
+made a short join take three times as long as by default. This way it takes twice
+as long.
 
 Under the address sanitizer nothing is kept by default, so that the C++ allocator
 can hold freed blocks back and find a use after free. The heap's own tests switch
@@ -938,6 +1122,10 @@ One thread at a time fills the next group from the input. Any thread takes a col
 of any full group, the oldest first, and leaves the result with the group. All
 columns that are ready go to the file together, in its order. So the order of the
 rows, the size of the groups and the bytes do not depend on the threads.
+
+If the plan says how many rows come at most, the writer takes no more threads than
+there are columns in all of its groups. To wake 128 threads for a file with a few
+rows takes several times as long as to write it.
 
 Rows cannot be given back once the writer has them. So a further group begins only
 if there is room for what all of them can need, and the stages below can still take

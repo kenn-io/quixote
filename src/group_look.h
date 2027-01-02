@@ -17,6 +17,7 @@ namespace quixote::detail {
 struct QueryData;
 struct PreparedPipeline;
 struct OutputState;
+class QueryBudget;
 
 // Of a grouping with count(DISTINCT x) and other aggregates. Whether one step or two are faster (DistinctInTwoSteps) depends on how
 // many groups there are, and no metadata tell that for a text, for several keys or for an expression. So the query looks at a few
@@ -31,6 +32,11 @@ struct GroupLook {
   uint64_t piece_rows = 0, all_rows = 0, end = 0;  // No position reaches `end`. A file can have rows that are hidden, and these count only there.
   bool filtered = false;  // Then the query first counts the rows that the filter leaves.
 };
+// A query takes nearly as long for a batch with a few rows as for one with thousands. So this copies the wanted columns of these batches
+// into one. Nothing, before it copies any, if they take more than so many bytes in all, because nobody counts them as memory of the query.
+// And nothing if one is nested or a dictionary.
+constexpr uint64_t kMostBytesInOneBatch = 4 << 20;
+std::optional<Batch> InOneBatch(const std::shared_ptr<QueryBudget>&, const Schema&, const std::vector<bool>& wanted, std::span<const Batch>);
 // The columns of the input that these values need, and those that the filters need.
 std::vector<bool> ColumnsFor(const Input& input, const BoundPlan& values, bool filters = true);
 // Null if there are too few rows to matter, or if it takes too long to read some that are spread over all of them.
@@ -46,8 +52,15 @@ struct GroupGuess {
   double rows = 0;       // that the grouping reads, after its filters,
   double groups = 0;     // that it makes of them,
   double key_bytes = 0;  // and what the texts of the keys of a row take. Without end for lists, structs and maps: nobody has counted.
+  double density = 0;    // How many groups there are for each of the few rows that it has seen.
+  double least = 0;      // So many groups there are at least, if they have about as many rows each.
 };
 GroupGuess Guess(const GroupLook& look, const Table& result);
+// Another look at as many rows of a table in memory, from a thousand random places. Null for a file. The same keys often come again and
+// again in the same order, such as one row for each of many devices. At a few places, or at regular ones, they all look different.
+std::shared_ptr<const GroupLook> LookAround(const GroupLook& look);
+// In one step each thread has a table of its own. Which part of its rows starts a group there, by both looks. Less rather than more.
+double NewInEachTable(const GroupGuess& first, const GroupGuess& around, size_t contexts);
 // Fewer rows are grouped before a better plan could save the time of the look. Tests set less.
 std::atomic<uint64_t>& RowsForGroupLook();
 

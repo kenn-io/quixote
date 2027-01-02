@@ -52,6 +52,15 @@ void LoadBlock(const Vector& from, const LaneRows& rows, Block<std::string_view>
   }
   // The bytes under a null are never read, only their place.
   const auto& column = *from.string_column;
+  if (Dictionary(column)) {
+    const StringColumnView view(column);
+    const uint64_t base = from.offset - column.offset;
+    for (uint64_t i = 0; i < rows.count; ++i) {
+      const auto sv = view.Get(base + rows[i]);
+      to[i] = sv.value_or(std::string_view{});
+    }
+    return;
+  }
   const auto* bytes = reinterpret_cast<const char*>(column.values.data());
   for (uint64_t i = 0; i < rows.count; ++i) {
     const auto row = from.offset + rows[i];
@@ -92,11 +101,7 @@ RowBits ReadBits(const uint8_t* bitmap, uint64_t offset, const LaneRows& rows, b
       for (uint64_t i = 0; i < count; ++i) word |= uint64_t{bits::GetBit(bitmap, offset + rows[at + i])} << i;
       continue;
     }
-    // Up to nine bytes, of which none after the last row is read.
-    const auto first = offset + rows[at], shift = first % 8, bytes = (shift + count + 7) / 8;
-    std::memcpy(&word, bitmap + first / 8, std::min<uint64_t>(8, bytes));
-    word >>= shift;
-    if (bytes == 9) word |= uint64_t{bitmap[first / 8 + 8]} << (64 - shift);
+    word = ValidityMask(bitmap, offset + rows[at], static_cast<unsigned>(count));
   }
   return to;
 }

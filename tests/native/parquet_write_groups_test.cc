@@ -13,6 +13,8 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <random>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -20,20 +22,27 @@
 
 #include "check.h"
 #include "chosen_order.h"
+#include "parquet/file.h"
 #include "parquet/write.h"
+#include "parquet_files.h"
 #include "query.h"
 #include "quixote/error.h"
+#include "quixote/parquet.h"
 #include "quixote/sql.h"
 #include "run_test.h"
 #include "runtime.h"
 #include "runtime_factory.h"
 #include "show_row.h"
+#include "stands_at_wakes.h"
 #include "test_platform.h"
+#include "utf8.h"
 
 using namespace quixote;
 using namespace quixote::detail;
 
 namespace {
+const uint64_t kUsualRows = RowsPerContext();  // Before a ChosenOrder changes it.
+
 // The memory of a query that says no to `times` requests from number `first` on, and to number `again`.
 struct Refused { size_t first = SIZE_MAX, times = 0, again = SIZE_MAX; };
 struct Refusing final : BudgetState {
@@ -43,9 +52,12 @@ struct Refusing final : BudgetState {
       if (optional) return {};
       throw EngineError(ErrorCode::ResourceLimit, "refused by the test");
     }
-    return BudgetState::Reserve(bytes, optional);
+    const auto granted = BudgetState::Reserve(bytes, optional);
+    if (stands && after_wake) after_wake();
+    return granted;
   }
   size_t asked = 0;
+  bool stands = false;  // See Setting::stand.
   Refused refused;
 };
 
@@ -92,6 +104,7 @@ struct Outcome {
   // be there when the next one begins.
   size_t alone = 0;
   uint64_t spilled = 0;
+  size_t ahead = 0;  // How many row groups of a file had been read before the one in front of them.
 };
 
 struct Setting {
@@ -100,20 +113,29 @@ struct Setting {
   Refused refused = {};
   size_t broken = SIZE_MAX, cancel = SIZE_MAX;  // The call of the file that fails, and after how many steps somebody cancels.
   uint32_t group_rows = 500, page_rows = 128;
+  ParquetCompression compression = ParquetWriteOptions().compression;
   std::filesystem::path disk = {};  // For a sort that does not fit.
+  const Table* table = nullptr;     // Instead of Rows().
+  size_t odds = 1;                  // See ChosenOrder::LetSomeWait().
+  size_t stand = 0;  // If not 0: at one in so many requests for memory, a context stands still with it while the others go on.
+  std::shared_ptr<const test::Bytes> copied = nullptr;  // A Parquet file, as table `file`. Each of its reads is a step of its own.
 };
 
 Outcome Write(const std::string& sql, const Setting& setting) {
   Outcome out;
-  auto [runtime, order] = ChosenOrder::Make({setting.threads, 1, 256 << 20, setting.disk});
+  auto [runtime, order] = ChosenOrder::Make({setting.threads, 1, 256 << 20, setting.disk}, setting.copied ? ChosenOrder::Calls::AreSteps : ChosenOrder::Calls::HaveThreads);
   order->Seed(setting.seed);
+  order->LetSomeWait(setting.odds);
+  order->StandAtWakes(setting.stand);
   std::shared_ptr<Refusing> state;
   auto file = std::make_shared<File>();
   file->broken = setting.broken;
   {
     Session session(runtime, 128 << 20);
-    session.RegisterTable("t", Rows());
+    session.RegisterTable("t", setting.table ? *setting.table : Rows());
+    if (setting.copied) session.RegisterQuery("file", ScanParquet(session, {{.file = std::make_shared<test::Remote>(setting.copied)}}));
     ParquetWriteOptions options;
+    options.compression = setting.compression;
     options.row_group_rows = setting.group_rows;
     options.page_rows = std::min(setting.group_rows, setting.page_rows);
     try {
@@ -121,6 +143,7 @@ Outcome Write(const std::string& sql, const Setting& setting) {
         if (state) return;
         state = std::make_shared<Refusing>(budget.state()->ledger, setting.limit, budget.state()->reservation);
         state->refused = setting.refused;
+        state->stands = setting.stand;
         const_cast<std::shared_ptr<BudgetState>&>(budget.state()) = state;
       });
       if (setting.cancel == SIZE_MAX) {
@@ -133,17 +156,23 @@ Outcome Write(const std::string& sql, const Setting& setting) {
       }
       const auto profile = write.Finish();
       for (const auto& step : profile->operators) out.spilled += step.spill_bytes_written;
-      std::vector<std::pair<uint64_t, uint64_t>> spans;
-      for (const auto& span : profile->spans)
-        if (std::string_view(span.name) == "ParquetWrite.RowGroup") spans.emplace_back(span.start_ns, span.end_ns);
-      std::ranges::sort(spans);
+      // When each row group began and ended.
+      const auto groups = [&](std::string_view name) {
+        std::vector<std::pair<uint64_t, uint64_t>> spans;
+        for (const auto& span : profile->spans)
+          if (span.name == name) spans.emplace_back(span.start_ns, span.end_ns);
+        std::ranges::sort(spans);
+        return spans;
+      };
       std::vector<uint64_t> open;
-      for (const auto& [start, end] : spans) {
+      for (const auto& [start, end] : groups("ParquetWrite.RowGroup")) {
         std::erase_if(open, [&](uint64_t other) { return other <= start; });
         open.push_back(end);
         out.groups = std::max(out.groups, open.size());
         out.alone += open.size() < 3;
       }
+      uint64_t before = 0;
+      for (const auto& [start, end] : groups("ParquetScan.RowGroup")) out.ahead += end < std::exchange(before, end);
       CHECK(file->finished);
       out.bytes = std::move(file->bytes);
     } catch (const EngineError& error) {
@@ -227,7 +256,7 @@ void SameBytes() {
 }
 
 void RefusedRequests() {
-  size_t request = 0, runs = 0, failed = 0, single = 0, alone = 0;
+  size_t request = 0, runs = 0, failed = 0;
   for (const auto& sql : kSources) {
     const auto expected = Alone(sql);
     for (const size_t threads : {1, 6}) {
@@ -236,13 +265,18 @@ void RefusedRequests() {
         for (size_t first = 1; first <= asked; first += all ? 1 : 1 + asked / 5) {
           if (request++ % parts != part) continue;
           const bool complete = Same(sql, {threads, 3, 64 << 20, {first, times}}, expected, {ErrorCode::ResourceLimit});
-          ++runs, failed += !complete, single += times == 1, alone += !complete && times == 1;
+          ++runs, failed += !complete;
         }
     }
   }
-  std::cout << "  " << runs << " runs, " << failed << " with the memory error, " << alone << " of them after one of " << single << " single requests" << std::endl;
-  // An encoder begins its column again. Only the stages before it and the small requests of a finished column need theirs.
-  CHECK(alone < single / 3);
+  // An encoder begins its column again. Only the stages before it and the small requests of a finished column need theirs. In a write with
+  // many requests, that is about one in thirty.
+  const auto expected = Alone(kSources[0]);
+  const auto asked = Write(kSources[0], {6, 3}).asked;
+  size_t ended = 0;
+  for (size_t i = 0; i < 24; ++i) ended += !Same(kSources[0], {6, 3, 64 << 20, {1 + asked * i / 24, 1}}, expected, {ErrorCode::ResourceLimit});
+  std::cout << "  " << runs << " runs, " << failed << " with the memory error. Of 24 single requests, " << ended << " end the write" << std::endl;
+  CHECK(ended < 6);
 }
 
 // At the end there is one group, and there are more threads than it has columns. If one of them is refused memory, it may be one
@@ -272,7 +306,8 @@ void BackToManyGroups() {
   const struct { size_t threads, once, twice; } cases[]{{4, 16, 45}, {16, 7, 28}};
   for (const auto& c : cases) {
     size_t once = 0, anew = 0, twice = 0;
-    for (uint64_t seed = 0; seed < (all ? 20 : 1); ++seed) {
+    // Which of the three ways a refusal leads to depends on the sizes of a system. Hardly any order lacks one of them.
+    for (uint64_t seed = 0; seed < 20 && (all || !(once && anew && twice)); ++seed) {
       const auto usual = Write(sql, write(c.threads, seed, {}));
       CHECK(!usual.error && usual.groups > 3 && usual.alone < 4);
       for (const size_t times : {1, 3}) for (const size_t later : {0, 60, 70, 80, 300, 400, 500}) {
@@ -295,6 +330,30 @@ void BackToManyGroups() {
     }
     CHECK(once && anew && twice);
   }
+}
+
+// Row groups of 64 KiB and then two of 2 MiB, whose texts no codec makes smaller. One thread needs nearly 7 MiB for them. When the
+// first large one is refused memory, the one before it can still be on its way to the file, and threads that have nothing to do
+// have the buffers of the last column. All of that has to come back before the write may fail.
+void LongTextsAfterShort() {
+  std::vector<size_t> ends{0};
+  for (size_t row = 0; row < 112; ++row) ends.push_back(ends.back() + (row < 96 ? 8 << 10 : 256 << 10));
+  std::vector<uint64_t> words(ends.back() / 8);
+  std::mt19937_64 random(7);
+  for (auto& word : words) word = random();
+  const std::string_view bytes(reinterpret_cast<const char*>(words.data()), ends.back());
+  const auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), uint64_t{1} << 30);
+  const auto texts = MakeStrings(budget, ends.size() - 1, 4, [&](size_t row) { return StringValue(bytes.substr(ends[row], ends[row + 1] - ends[row])); });
+  const Schema schema{{{"x", Type::Binary(), true, {}}}, {}};
+  const auto table = Table::FromBatches(schema, {MakeBatch(budget, schema, ends.size() - 1, std::span(&texts, 1))});
+  const std::string sql = "SELECT * FROM t";
+  const auto expected = Write(sql, {.group_rows = 8, .table = &table}).bytes;
+  CHECK(expected.size() > ends.back());
+  for (const uint64_t limit : {15 << 19, 9 << 20, 12 << 20})
+    for (const size_t threads : all ? std::vector<size_t>{1, 2, 8, 16} : std::vector<size_t>{8})
+      for (uint64_t seed = 0; seed < (all ? 60 : 8); ++seed)
+        CHECK(Same(sql, {.threads = threads, .seed = seed, .limit = limit, .group_rows = 8, .table = &table, .odds = seed % 2 ? size_t{100} : 1}, expected,
+                   {ErrorCode::ResourceLimit}));
 }
 
 // Rows cannot be given back. So a further group must not begin if the stages before the writer, or the encoders of the groups that
@@ -374,6 +433,100 @@ void Cancelled() {
     CHECK(cancelled > 8);
   }
 }
+
+// What a file needs for the list of its columns grows with it. If there is no memory for a list twice as long, one that is a little longer
+// has to do. So a ninth row group, for which the list with eight places has to grow, takes hardly more than the eighth. And with little
+// more than that, a write fits in whatever order its threads come. How many batches wait for the writer depends on it.
+void LongerLists() {
+  const auto numbers = [](int groups) {
+    Session session(MakeTestRuntime({1, 1, 256 << 20}), 128 << 20);
+    return session.Sql("SELECT range AS i FROM range(" + std::to_string(groups * 4096) + ")").Collect();
+  };
+  const auto fits = [](const Table& table, uint64_t limit, uint64_t seed = 0, size_t stand = 0) {
+    return !Write("SELECT i FROM t", {.threads = 8, .seed = seed, .limit = limit, .group_rows = 4096, .page_rows = 257,
+                                      .compression = ParquetCompression::Uncompressed, .table = &table, .stand = stand}).error;
+  };
+  const auto eight = numbers(8), nine = numbers(9);
+  uint64_t low = 1024, high = 64 << 10;
+  while (high - low > 8) {
+    const auto middle = (low + high) / 2;
+    (fits(eight, middle) ? high : low) = middle;
+  }
+  std::cout << "  eight row groups need " << high << " bytes" << std::endl;
+  CHECK(fits(nine, high + 600));  // To double the list, it would be about 1,400 more.
+  for (const size_t stand : {2, 8})
+    for (uint64_t seed = 0; seed < 8; ++seed) CHECK(fits(nine, high + 1000, seed, stand));
+}
+
+// Each column of a row group is work for one thread. A write takes no more than that, since to wake 100 threads takes longer than to
+// write a small file.
+void ThreadsForSmallFiles() {
+  const auto few = [] {
+    Session session(MakeTestRuntime({1, 1, 256 << 20}), 128 << 20);
+    session.RegisterTable("t", Rows());
+    return session.Sql("SELECT * FROM t WHERE a < 120").Collect();
+  }();
+  struct Usual {
+    ~Usual() { RowsPerContext() = 1; }  // As ChosenOrder leaves it.
+  } const restore;
+  const auto contexts = [&](const std::string& sql, uint32_t group_rows) {
+    const auto [runtime, order] = ChosenOrder::Make({64, 1, uint64_t{4} << 30});
+    RowsPerContext() = kUsualRows;
+    Session session(runtime, uint64_t{2} << 30);
+    session.RegisterTable("t", few);
+    ParquetWriteOptions options;
+    options.row_group_rows = group_rows;
+    options.page_rows = std::min<uint32_t>(group_rows, 16);
+    auto write = parquet_write::StartWrite(session.Sql(sql), std::make_shared<File>(), options, {}, nullptr, {});
+    const auto waiting = order->waiting();
+    order->RunAll();
+    write.Finish();
+    return waiting;
+  };
+  // One context reads the table and one writes to the file. So three columns make five.
+  CHECK(contexts("SELECT a, b, f FROM t", 120) == 5);
+  CHECK(contexts("SELECT a, b, f FROM t", 60) == 8);
+  CHECK(contexts("SELECT a, b, f FROM t", 59) == 11);  // The third row group has two rows.
+  CHECK(contexts("SELECT a, b, f FROM t WHERE b > 1", 120) == 5);
+  CHECK(contexts("SELECT a, b, f FROM t LIMIT 10", 16) == 5);
+  CHECK(contexts("SELECT a, b, f FROM t UNION ALL SELECT a, b, f FROM t", 120) == 8);
+  CHECK(contexts("SELECT a, count(*) OVER () AS b, f FROM t", 120) == 5);
+  // A struct has a column of the file for each field.
+  CHECK(contexts("SELECT a, {'x': b, 'y': [f], 'z': {'u': a, 'v': c}} AS s FROM t", 120) == 7);
+  // Here all of them have something to do, or nobody knows.
+  CHECK(contexts("SELECT a, b, f FROM t", 4) == 64);
+  CHECK(contexts("SELECT a, unnest(e) AS e FROM t", 120) == 64);
+}
+
+// A copy of a file reads the next row groups while an earlier one is not complete, also with not much more memory than a scan needs to
+// read ahead at all. The writer finds out by itself how many of its own fit beside them. Each read is a step of its own here. A file by
+// its path would not do: if the system has it in memory, a context reads a whole row group in one step, and nobody can overtake it.
+void CopiesReadAhead() {
+  std::shared_ptr<const test::Bytes> file;
+  {
+    const test::Directory folder;
+    const auto path = folder.dir / "rows.parquet";
+    Session session(MakeTestRuntime({1, 1, 256 << 20}), 128 << 20);
+    session.RegisterTable("t", Rows());
+    WriteParquet(session.Sql("SELECT a, b, c, d, f FROM t WHERE a < 1200"), path.string(), {.row_group_rows = 50, .page_rows = 10});
+    file = test::Load(path);
+  }
+  // With the usual ones, the limit would have to be much larger than such a small file.
+  struct Smaller {
+    ~Smaller() { ReadAheadSettings().query_bytes = query; parquet_scan::HostReadAhead().window = window; }
+    const uint64_t query = ReadAheadSettings().query_bytes.exchange(2 << 20);
+    const int64_t window = parquet_scan::HostReadAhead().window.exchange(4096);
+  } const smaller;
+  const std::string sql = "SELECT * FROM file";
+  const auto expected = Write(sql, {.group_rows = 50, .copied = file}).bytes;
+  size_t ahead = 0;
+  for (uint64_t seed = 0; seed < 6; ++seed) {
+    const auto got = Write(sql, {.threads = 4, .seed = seed, .limit = 9 << 20, .group_rows = 50, .odds = 6, .copied = file});
+    CHECK(!got.error && got.bytes == expected);
+    ahead += got.ahead;
+  }
+  CHECK(ahead >= 30);  // Of 24 row groups in each run. Without reading ahead it is 3 in all six runs together.
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -386,10 +539,14 @@ int main(int argc, char** argv) {
   if (mine()) RUN(SameBytes());
   if (mine()) RUN(LastColumns());
   if (mine()) RUN(BackToManyGroups());
+  if (mine()) RUN(LongTextsAfterShort());
   if (mine()) RUN(RoomForTheRows());
   if (mine()) RUN(RoomForTheFooter());
   if (mine()) RUN(WideTable());
   if (mine()) RUN(SortOnDisk());
   if (mine()) RUN(BrokenFiles());
   if (mine()) RUN(Cancelled());
+  if (mine()) RUN(LongerLists());
+  if (mine()) RUN(ThreadsForSmallFiles());
+  if (mine()) RUN(CopiesReadAhead());
 }

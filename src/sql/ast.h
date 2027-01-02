@@ -233,7 +233,11 @@ struct SelectItemAst {
   std::vector<std::string> replace;
 };
 
-enum class TableRefKind : uint8_t { Table, Subquery, TableFunc, Join };
+enum class TableRefKind : uint8_t {
+  Table, Subquery,
+  Summary,  // SUMMARIZE: a row for each column of `subquery`, or of the table in `left`, which can have columns that cannot be read
+  TableFunc, Join
+};
 
 struct TableRefAst {
   TableRefKind kind = TableRefKind::Table;
@@ -265,6 +269,7 @@ struct TableRefAst {
   detail::TreePtr<TableRefAst> right;
   JoinType join_type = JoinType::Inner;
   bool comma_join = false;
+  bool asof = false;  // each row meets at most one of the other table, the nearest one in time
   std::optional<ExprAst> on;
   std::vector<std::string> using_cols;
   bool natural = false;  // USING every column name both inputs have, known once they are planned
@@ -477,10 +482,15 @@ struct CopyAst {
   std::string compression;  // Empty: the format's default.
   std::optional<int> compression_level;
   bool overwrite = true;
+  std::vector<std::string> bloom_filter_columns;
+  std::optional<double> bloom_filter_false_positive_ratio;
+  std::optional<uint32_t> bloom_filter_max_bytes;
 };
 
 struct ShowTablesAst {
   Position pos{};
+  std::string scope_first;
+  std::string scope_second;
 };
 
 struct DescribeAst {
@@ -505,13 +515,12 @@ using StatementBody = std::variant<
     UpdateAst,
     MergeAst>;
 
-// A parameter after LIMIT, OFFSET or FETCH, from 1.
-struct LimitParam {
-  int64_t index = 0;
-  Position pos{};
+// What stands after LIMIT, OFFSET or FETCH, if it is not a plain number: a parameter or another constant expression.
+struct OpenLimit {
+  std::shared_ptr<const ExprAst> value;
   const char* clause = "";
 };
-// The numbers for them, by the index of the parameter minus 1. None is NULL, which means no limit.
+// The numbers for them, in the same order. None is NULL, which means no limit.
 using LimitValues = std::vector<std::optional<uint64_t>>;
 
 struct StatementAst {
@@ -522,7 +531,7 @@ struct StatementAst {
   std::string_view source_text;         // the part of it that is this statement
   Position source_pos{};
   // If there are any, the queries of `body` lack these limits. The planner parses the text again with the values.
-  std::vector<LimitParam> limit_params;
+  std::vector<OpenLimit> open_limits;
 };
 
 // Whether a name in lower case is one of the host's aggregate functions. Empty if there are none.
@@ -538,6 +547,13 @@ std::vector<StatementAst> ParseScript(std::string_view script, HostAggregateName
 // thread that parses; tests lower it there to reach the rejection with small
 // inputs instead of copying a million nodes.
 inline thread_local size_t sql_max_grouping_nodes = size_t{1} << 20;
+
+// Whether PlanStatement() gives a query for it, whose rows can come as a stream. All others need ExecuteStatement().
+inline bool ProducesRows(const StatementAst& statement) {
+  const auto* const explain = std::get_if<ExplainAst>(&statement.body);
+  return std::holds_alternative<QueryAst>(statement.body) || std::holds_alternative<ShowTablesAst>(statement.body) ||
+         std::holds_alternative<DescribeAst>(statement.body) || (explain && !explain->analyze);
+}
 
 // Prepared parameter binding (used by ADBC prepared statements).
 struct BoundParam {
@@ -574,7 +590,7 @@ Query PlanText(const Session& session, std::string_view text, const std::map<std
 
 SqlExecutionResult ExecuteStatement(Session& session, const StatementAst& stmt,
                                     const std::map<std::string, Query>& tables,
-                                    ExecutionOptions options,
+                                    const ExecutionOptions& options,
                                     const std::vector<BoundParam>& params = {},
                                     const std::function<bool()>& cancelled = {},
                                     const TableResolver& resolver = {},
@@ -583,7 +599,7 @@ SqlExecutionResult ExecuteStatement(Session& session, const StatementAst& stmt,
 // Runs the statements one after the other, each of which commits on its own. Returns the result of the last. Only a
 // single statement can have parameters.
 SqlExecutionResult ExecuteScript(Session& session, std::string_view text, const std::map<std::string, Query>& tables,
-                                 ExecutionOptions options, const TableResolver& resolver = {}, const ParamValues& params = {});
+                                 const ExecutionOptions& options, const TableResolver& resolver = {}, const ParamValues& params = {});
 
 // EXPLAIN ANALYZE in two parts, for callers that run the profiled query as their
 // own stream: the query an EXPLAIN statement describes, and the one-row "plan"

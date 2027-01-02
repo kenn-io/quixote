@@ -76,7 +76,8 @@ table result: one group of each_trade
 n int64  later int64  all_ int64  since int64
 7228     7161         14430       -7541
 
-# The row that is valid at the beginning belongs to them. It can be of any age, or not too old. Nothing does where the beginning is behind the end.
+# The row that is valid at the beginning belongs to them. It can be of any age, or not too old: of exactly 500 ms, as the quotes come each second. Nothing does
+# where the beginning is behind the end.
 program
 input trades
   key id : int
@@ -98,6 +99,8 @@ table each_trade: each row of trades
   d = sum(near.bid - price)
   let fresh = quotes of sym valid from ts - 500 ms through ts for up to 700 ms
   m = count(fresh where fresh.bid < price)
+  let edge = quotes of sym valid from ts - 500 ms through ts for up to 500 ms
+  e = count(edge where edge.bid < price)
   let old = quotes of sym valid after since through ts
   k = sum(old.bid - price)
   let odd = quotes of sym valid from since through ts - 17 s
@@ -107,11 +110,12 @@ table result: one group of each_trade
   n = sum(n)
   d = sum(d)
   m = sum(m)
+  e = sum(e)
   k = sum(k)
   j = sum(j)
 ----
-n int64  d int64  m int64  k int64  j int64
-134      109      100      -8802    -4630
+n int64  d int64  m int64  e int64  k int64  j int64
+134      109      100      100      -8802    -4630
 
 # Rows that become known later than their time.
 program

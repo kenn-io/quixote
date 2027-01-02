@@ -86,6 +86,8 @@ std::vector<Shape> SmallShapes() {
       {"a boolean and a number", 8000, "i // 2 % 3000", "CASE WHEN g % 5 > 0 THEN g % 2 = 0 END AS k0, CASE WHEN g % 40 > 1 THEN g // 3 END AS k1"},
       {"a text", 8000, "i * 7919 % 3000", kText + " AS k0"},
       {"texts in runs", 8000, "i // 5 % 1400", kText + " AS k0"},
+      {"NULL and an empty text in runs of 300", 8000, "CASE i // 300 % 3 WHEN 0 THEN 1 WHEN 1 THEN 2 ELSE i END", kText + " AS k0"},
+      {"the same text in runs of 300, without NULL", 8000, "CASE i // 300 % 3 WHEN 0 THEN -1 WHEN 1 THEN 0 ELSE i END", "CASE WHEN g < 0 THEN '' ELSE 'text ' || g END AS k0"},
       {"different texts, then few", 8000, "CASE WHEN i < 4000 THEN i ELSE i % 300 END", "'customer ' || g AS k0"},
       {"bytes", 8000, "i % 3000", "CAST('a' || chr(0) || g % 1500 AS BLOB) AS k0, g // 1500 AS k1"},
       {"few combinations", 8000, "i * 7919 % 60", "CASE WHEN g % 6 > 0 THEN 'tag ' || g % 6 END AS k0, CAST(g // 6 AS SMALLINT) AS k1, g % 2 = 0 AS k2"},
@@ -518,7 +520,14 @@ class Checker {
         if (!bytes) step = 2, less.memory *= 2;  // That was too much at once.
         else if (!(spilled = *bytes > 0)) less.memory /= step;
       }
-      if (!spilled && groups > 400 && !limits.file) Fail(sql, less, "nothing went to disk");  // To read a file can already take too much.
+      // The last limit was too small, and with twice as much everything fits. So those that need the disk are between them.
+      if (groups > 400 && !limits.file) {  // To read a file can already take too much.
+        for (const auto least = less.memory; !spilled && less.memory < 2 * least;) {
+          less.memory += least / 4;
+          spilled = Run(sql, columns, expected, less).value_or(0) > 0;
+        }
+        if (!spilled) Fail(sql, less, "nothing went to disk");
+      }
       if (spilled && spills_++ % 3 == 0) Stop(sql, {limits.threads, less.memory, true});
       less.memory = 16 << 10;
       Run(sql, columns, expected, less);

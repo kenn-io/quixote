@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: MIT
 #pragma once
+#include <atomic>
 #include <exception>
 #include <filesystem>
+#include <memory>
+#include <mutex>
+#include <vector>
 
 #include "batch.h"
 
@@ -14,18 +18,69 @@ using SpillHandle = intptr_t;
 using SpillHandle = int;
 #endif
 
+class SpillDirectory;
+
+#if !defined(_WIN32)
+// One temporary file in place of many, for when a process has too many files open. Each of its users gets regions of it, as many as it needs, and gives
+// them back at the end for others. The file has holes where a region is not full. It ends with the last region that somebody has, so the disk gets back
+// what is behind that.
+class SharedSpillFile {
+ public:
+  explicit SharedSpillFile(const SpillDirectory& directory);
+  ~SharedSpillFile();
+  SharedSpillFile(const SharedSpillFile&) = delete;
+  int fd() const { return fd_; }
+  // The regions of one user, which stand for one file after the other.
+  class Regions {
+   public:
+    explicit Regions(SharedSpillFile& file) : file_(file) {}
+    ~Regions() { KeepFirst(0); }
+    // Where the bytes from `offset` on are, and how many of them lie together. Several threads may ask for it. It takes the regions that are missing.
+    struct Place { uint64_t offset, bytes; };
+    Place At(uint64_t offset);
+    // Gives back what is behind this many bytes.
+    void KeepFirst(uint64_t bytes);
+
+   private:
+    SharedSpillFile& file_;
+    std::mutex mutex_;
+    std::vector<uint32_t> numbers_;
+  };
+
+ private:
+  const int fd_;
+  const uint64_t region_bytes_;
+  const uint64_t epoch_;  // See CurrentForkEpoch(). A child only has a copy of `taken_`, and the file itself belongs to its parent.
+  std::mutex mutex_;
+  std::vector<bool> taken_;  // For each region up to the last one that somebody has.
+};
+#endif
+
+// For tests.
+struct SpillLimits {
+  std::atomic<uint64_t> own_files{UINT64_MAX};       // How many temporary files of their own the process may have, if less than a quarter of its limit.
+  std::atomic<uint64_t> region_bytes{16 << 20};
+};
+SpillLimits& TestSpillLimits();
+
 // Keep the directory open so all runs use the same directory object.
 class SpillDirectory {
  public:
   explicit SpillDirectory(const std::filesystem::path& path);
   ~SpillDirectory();
   SpillDirectory(const SpillDirectory&) = delete;
-  // Sets `full` if it fails because the disk or a quota is full.
-  SpillHandle Create(bool* full = nullptr) const;
+  // Sets `full` if it fails because the disk or a quota is full. If the process can open no more files, it only fails without `crowded`, and sets that
+  // otherwise.
+  SpillHandle Create(bool* full = nullptr, bool* crowded = nullptr) const;
+#if !defined(_WIN32)
+  // The one for all who do not get a file of their own. Nothing if the process may not write such a long one.
+  SharedSpillFile* Shared() const;
+#endif
  private:
   std::filesystem::path path_;
 #if !defined(_WIN32)
   int fd_ = -1;
+  std::unique_ptr<SharedSpillFile> shared_;  // Open from the start, as there may be no room for it later.
 #endif
 };
 
@@ -46,16 +101,22 @@ class SpillFile {
   // The same for several threads at once. Returns where the bytes are. Nobody else may append meanwhile.
   uint64_t AppendShared(std::span<const std::byte> bytes, uint64_t rows);
   void Read(uint64_t offset, std::span<std::byte> bytes) const;
+  // Whether these rows go to disk so that the others of their sort can stay in memory. Then the query does not count as one
+  // that goes to disk.
+  bool keeps_others = false;
   // Drops what was appended after the file had this size.
   void Truncate(uint64_t size, uint64_t rows);
  private:
   friend class SpillWriter;
-  SpillFile(std::shared_ptr<MemoryLedger> ledger, SpillHandle file);
+  SpillFile(std::shared_ptr<MemoryLedger> ledger, bool* full);
   void Discard() noexcept;
   template <class Full, class Failed>
   uint64_t WriteAt(uint64_t offset, std::span<const std::byte> bytes, const Full& full, const Failed& failed);
   std::shared_ptr<MemoryLedger> ledger_;
-  SpillHandle fd_;
+  SpillHandle fd_ = -1;
+#if !defined(_WIN32)
+  std::unique_ptr<SharedSpillFile::Regions> regions_;  // If `fd_` is the shared one.
+#endif
   struct ProfileSlot* profile_;
   uint64_t size_ = 0;
   uint64_t rows_ = 0;

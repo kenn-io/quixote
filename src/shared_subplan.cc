@@ -2,11 +2,13 @@
 #include "shared_subplan.h"
 #include "column_pruning.h"
 #include "distinct_join.h"
+#include "entry_values.h"
 #include "filter_pushdown.h"
 #include "known_totals.h"
 #include "late_overflow.h"
 #include "host_function.h"
 #include "iterate.h"
+#include "join_conditions.h"
 #include "scan_predicate.h"
 #include "semi_joins.h"
 #include "needed_parts.h"
@@ -185,15 +187,27 @@ void SourceReplay::Claim(Input& input, const std::shared_ptr<QueryBudget>& budge
 }
 
 bool SourceReplay::Stopped() const {
-  return std::ranges::all_of(readers_, [](const Reader& r) { return r.output->stopped.load(); });
+  return std::ranges::all_of(readers_, [](const Reader& r) {
+    return r.output->stopped.load(std::memory_order_acquire) ||
+           r.output->input_stopped.load(std::memory_order_acquire);
+  });
 }
 
-void SourceReplay::Cancel(BatchSource& source) {
-  if (claimed_ && !cancelled_.exchange(true)) source.RequestCancel();
+void SourceReplay::Cancel(Input& input) {
+  if (input.poll_source) {
+    std::shared_ptr<PollLease> lease;
+    {
+      std::lock_guard lock(mutex_);
+      lease = std::exchange(poll_lease_, nullptr);
+    }
+    RetirePollLease(lease);
+  }
+  if (claimed_ && !cancelled_.exchange(true)) input.CancelSource();
 }
 
-void SourceReplay::StopReader(BatchSource& source) {
-  if (Stopped()) Cancel(source);
+void SourceReplay::StopReader(Input& input) {
+  const bool stopped = Stopped();
+  if (stopped) Cancel(input);
   std::optional<Batch> pending;  // Freed after the lock, because that can run host code.
   std::lock_guard lock(mutex_);
   if (batches_) DropConsumed();
@@ -202,7 +216,7 @@ void SourceReplay::StopReader(BatchSource& source) {
 
 bool SourceReplay::Consumed(size_t ordinal) const {
   return std::ranges::all_of(readers_, [ordinal](const Reader& r) {
-    return r.output->stopped || r.position > ordinal;
+    return r.output->stopped || r.output->input_stopped || r.position > ordinal;
   });
 }
 
@@ -213,10 +227,11 @@ void SourceReplay::DropConsumed() {
   }
 }
 
-bool SourceReplay::Pull(QueryState& query, const std::shared_ptr<Input>& input, std::optional<Batch>& batch) {
+bool SourceReplay::Pull(QueryState& query, const std::shared_ptr<Input>& input, std::optional<Batch>& batch,
+                        bool& run_poll) {
   std::unique_lock lock(mutex_);
   auto& reader = readers_[input->replay_reader];
-  if (reader.output->stopped) return false;
+  if (reader.output->stopped || reader.output->input_stopped) return false;
   const auto ordinal = reader.position;
   if (ordinal - begin_ < batches_->size()) {
     batch = (*batches_)[ordinal - begin_];
@@ -254,6 +269,14 @@ bool SourceReplay::Pull(QueryState& query, const std::shared_ptr<Input>& input, 
     return true;
   }
   if (eof_) return true;
+  if (input->poll_source) {
+    if (poll_failed_ || reading_) return false;
+    if (poll_lease_ && poll_lease_->state.load(std::memory_order_acquire) != PollLease::kWoken) return false;
+    reading_ = true;
+    poll_lease_ = std::make_shared<PollLease>(query.WeakSelf());
+    run_poll = true;
+    return false;
+  }
   if (std::exchange(reading_, true)) return false;
   lock.unlock();
   query.StartHostCall([this, input, &query] {
@@ -279,6 +302,134 @@ bool SourceReplay::Pull(QueryState& query, const std::shared_ptr<Input>& input, 
     query.Wake();
   });
   return false;
+}
+
+InvokeResult SourceReplay::RunPoll(QueryState& query, const std::shared_ptr<Input>& input) {
+  std::shared_ptr<PollLease> lease;
+  {
+    std::lock_guard guard(mutex_);
+    lease = poll_lease_;
+  }
+  if (!lease) return InvokeResult::Ready;
+  BatchPoll polled = BatchEnd{};
+  try {
+    polled = input->poll_source->PollNext(PollLease::MakeWake(lease));
+  } catch (const EngineError& error) {
+    lease->state.store(PollLease::kDone, std::memory_order_release);
+    const bool stopped = Stopped();
+    const bool cancelled_stop = error.code() == ErrorCode::Cancelled && stopped;
+    {
+      std::lock_guard guard(mutex_);
+      poll_lease_.reset();
+      reading_ = false;
+      if (cancelled_stop) eof_ = true;
+      else poll_failed_ = true;
+    }
+    if (cancelled_stop) {
+      query.Wake();
+      return InvokeResult::Ready;
+    }
+    throw;
+  } catch (...) {
+    lease->state.store(PollLease::kDone, std::memory_order_release);
+    std::lock_guard guard(mutex_);
+    poll_lease_.reset();
+    reading_ = false;
+    poll_failed_ = true;
+    throw;
+  }
+
+  if (auto* batch = std::get_if<Batch>(&polled)) {
+    lease->state.store(PollLease::kDone, std::memory_order_release);
+    if (batch->schema() != input->schema) {
+      {
+        std::lock_guard guard(mutex_);
+        poll_lease_.reset();
+        reading_ = false;
+        poll_failed_ = true;
+      }
+      throw EngineError(ErrorCode::Type, "source batch schema changed");
+    }
+    std::optional<Batch> next;
+    try {
+      if (batch->num_rows() > 0) next = ImportBatch(query.budget(), resource_.get(), *batch);
+    } catch (...) {
+      std::lock_guard guard(mutex_);
+      poll_lease_.reset();
+      reading_ = false;
+      poll_failed_ = true;
+      throw;
+    }
+    {
+      std::lock_guard guard(mutex_);
+      if (!Stopped() && next) {
+        pending_ = std::move(next);
+        next.reset();
+      }
+      poll_lease_.reset();
+      reading_ = false;
+    }
+    query.Wake();
+    return InvokeResult::Ready;
+  }
+
+  if (std::holds_alternative<BatchEnd>(polled)) {
+    lease->state.store(PollLease::kDone, std::memory_order_release);
+    {
+      std::lock_guard guard(mutex_);
+      eof_ = true;
+      poll_lease_.reset();
+      reading_ = false;
+    }
+    query.Wake();
+    return InvokeResult::Ready;
+  }
+
+  // BatchPending{}.
+  if (!query.BeginExternalWait()) {
+    lease->state.store(PollLease::kDone, std::memory_order_release);
+    std::lock_guard guard(mutex_);
+    poll_lease_.reset();
+    reading_ = false;
+    return InvokeResult::Waiting;
+  }
+  uint8_t expected = PollLease::kInPoll;
+  if (lease->state.compare_exchange_strong(expected, PollLease::kWaiting, std::memory_order_acq_rel,
+                                           std::memory_order_acquire)) {
+    bool retire = false;
+    {
+      std::lock_guard guard(mutex_);
+      reading_ = false;
+      if (Stopped()) {
+        poll_lease_.reset();
+        retire = true;
+      }
+    }
+    if (retire) RetirePollLease(lease);
+    return InvokeResult::Waiting;
+  }
+  query.EndExternalWait();
+  if (expected == PollLease::kWokenEarly) {
+    lease->state.store(PollLease::kDone, std::memory_order_release);
+    {
+      std::lock_guard guard(mutex_);
+      poll_lease_.reset();
+      reading_ = false;
+    }
+    query.Wake();
+    return InvokeResult::Ready;
+  }
+  lease->state.store(PollLease::kDone, std::memory_order_release);
+  {
+    std::lock_guard guard(mutex_);
+    poll_lease_.reset();
+    reading_ = false;
+    if (expected == PollLease::kAbandonedEarly) poll_failed_ = true;
+  }
+  if (expected == PollLease::kAbandonedEarly) {
+    throw EngineError(ErrorCode::Invalid, "poll source returned pending without keeping or waking SourceWake");
+  }
+  return InvokeResult::Waiting;
 }
 
 namespace {
@@ -422,7 +573,7 @@ bool EvaluatesOnce(const QueryData& node) {
     const auto& plan = *node.input->iterate;
     return AnyChangingPart(*plan.step, plan.kept, EvaluatesOnce);
   }
-  if (!node.left) return node.input->source || node.input->open;
+  if (!node.left) return node.input->HasSource() || node.input->open;
   return !node.right && OrderDependentStages(*node.plan) > OrderDependentStages(*node.left->plan);
 }
 
@@ -901,7 +1052,7 @@ class LookFinder {
     for (const auto* stage = &plan; stage; stage = stage->upstream.get()) {
       if (stage->row_limit == 0) return;  // Programs ask in this way which columns a query has. That should take no time.
       if (stage->row_limit) limited = true;
-      if (stage->look && !limited && HasMemoryFor(*stage->look, limit_)) {
+      if (stage->look && !limited && !AlwaysInTwoSteps(*stage) && HasMemoryFor(*stage->look, limit_)) {
         if (!DistinctInTwoSteps(*stage, input).empty()) Add(*stage, input);
         else for (const auto& grouping : GroupingsByArgument(*stage, input)) Add(grouping, input);
       }
@@ -959,12 +1110,15 @@ PreparedPipeline PrepareQuery(const QueryData& data, std::shared_ptr<OutputState
   auto [root, producers] = BuildPlan(data, collect, contexts, spill_enabled ? std::nullopt : std::optional(RoomForParts(limit)));
   ReadFieldsAlone(root, producers);
   ComputeOverflowsAboveJoins(root, producers);
+  FilterBelowJoins(root, producers);
   PushFiltersBelowGroupings(root, producers);
+  LeaveKeysOut(root, producers, contexts, limit);
   PruneColumns(root, producers);
   ReadNeededParts(root, producers);
   MoveFiltersIntoUnions(root, producers);
   TakeKnownTotals(root, producers);
   UseSemiJoins(root, producers);
+  ReadEntryValues(root, producers);
   auto looks = LooksOf(root, producers, limit);
   auto prepare = [=, root = std::move(root), producers = std::move(producers)](const StageChoices& choices) mutable {
     JoinDistinctCounts(root, producers, choices);
@@ -1057,10 +1211,24 @@ bool CallsApplication(const QueryData& query) {
     left.pop_back();
     if (!seen.insert(node).second) continue;
     const auto& input = *node->input;
-    if (input.source || input.open || (input.scan && input.scan->ReadsHostFiles())) return true;
+    if (input.HasSource() || input.open || (input.scan && input.scan->ReadsHostFiles())) return true;
     for (const auto* step = node->plan.get(); step; step = step->upstream.get()) if (step->call) return true;
     ForEachInput(*node, [&](const QueryData& below) { left.push_back(&below); });
     if (node->IsRecursion()) left.push_back(input.iterate->step.get());
+  }
+  return false;
+}
+
+bool HasJoin(const QueryData& query) {
+  std::unordered_set<const QueryData*> seen;
+  std::vector<const QueryData*> left{&query};
+  while (!left.empty()) {
+    const auto* node = left.back();
+    left.pop_back();
+    if (!seen.insert(node).second) continue;
+    if (node->input->join) return true;
+    ForEachInput(*node, [&](const QueryData& below) { left.push_back(&below); });
+    if (node->IsRecursion()) left.push_back(node->input->iterate->step.get());
   }
   return false;
 }

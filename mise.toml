@@ -1,0 +1,53 @@
+min_version = "2026.11.16"
+
+[settings]
+locked = true
+lockfile = true
+lockfile_platforms = ["linux-x64", "linux-arm64", "macos-x64", "macos-arm64", "windows-x64", "windows-arm64"]
+
+# The versions are exact because the tools below build the wheels and the SDKs.
+[tools]
+cmake = "4.4.5"
+ninja = "1.13.2"
+
+# The image of the wheels has glibc 2.28, and build_wheels.py mounts ccache and mold into it. On ARM the usual ccache and
+# mold 3 need a newer glibc. Two names, because Renovate reads only the first of several versions of one tool.
+mold = { version = "3.0.0", os = ["linux/x64"] }
+"github:rui314/mold" = { version = "2.42.0", os = ["linux/arm64"] }
+
+[tools."github:ccache/ccache"]
+version = "4.14.2"
+
+[tools."github:ccache/ccache".platforms]
+linux-x64 = { asset_pattern = "ccache-*-linux-x86_64-glibc.tar.xz" }
+linux-arm64 = { asset_pattern = "ccache-*-linux-aarch64-musl-static.tar.xz" }
+macos-x64 = { asset_pattern = "ccache-*-darwin.tar.gz" }
+macos-arm64 = { asset_pattern = "ccache-*-darwin.tar.gz" }
+windows-x64 = { asset_pattern = "ccache-*-windows-x86_64.zip" }
+windows-arm64 = { asset_pattern = "ccache-*-windows-aarch64.zip" }
+
+# Only for the native tests in ci.yml. This is the oldest version that the TBB executor accepts.
+[tools."github:uxlfoundation/oneTBB"]
+version = "2023.1.0"
+asset_pattern = "oneapi-tbb-*-lin.tgz"
+os = ["linux/x64"]
+
+# clang-cl and lld-link for the Windows builds.
+[tools."github:llvm/llvm-project"]
+version = "23.1.6"
+version_prefix = "llvmorg-"
+os = ["windows"]
+
+[tools."github:llvm/llvm-project".platforms]
+windows-x64 = { asset_pattern = "*-x86_64-pc-windows-msvc.tar.xz" }
+windows-arm64 = { asset_pattern = "*-aarch64-pc-windows-msvc.tar.xz" }
+
+# mise needs Go to install kennlint, and does not find it in the tools of a task.
+[tools.go]
+version = "1.27.5"
+
+[tasks.check-frontmatter]
+description = "Check the frontmatter of changed Markdown; takes a base commit"
+tools = { "go:go.kenn.io/kit/cmd/kennlint" = "0.71.0" }
+shell = "bash -c"
+run = "scripts/check-frontmatter.sh"

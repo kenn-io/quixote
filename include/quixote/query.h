@@ -9,6 +9,7 @@
 #include <optional>
 #include <string>
 #include <type_traits>
+#include <variant>
 #include <vector>
 #include "quixote/batch.h"
 #include "quixote/cancel_token.h"
@@ -17,13 +18,69 @@
 #include "quixote/value.h"
 
 namespace quixote {
-namespace detail { struct Input; struct CallPlan; }
+namespace detail { struct Input; struct CallPlan; struct PollLease; }
 class QUIXOTE_EXPORT BatchSource {
  public:
   BatchSource() = default;
   virtual ~BatchSource() = default;
   virtual const Schema& schema() const = 0;
   virtual std::optional<Batch> Next() = 0;
+  virtual void RequestCancel() noexcept = 0;
+ private:
+  friend struct detail::Input;
+  std::atomic<bool> used_{false};
+};
+
+// EXPERIMENTAL: this class, PollBatchSource, BatchPending, BatchEnd, BatchPoll and
+// Session::FromSource(std::shared_ptr<PollBatchSource>) can still change.
+// Move-only, one-shot wake token passed to PollBatchSource::PollNext().
+// Thread-safe: Wake() may be called from any thread, before or after PollNext() returns.
+// After Wake(), the token is empty (`!wake`) and another Wake() does nothing.
+// Dropping `wake` without calling Wake() is allowed if PollNext() returned a Batch or
+// BatchEnd{}, or after RequestCancel(). Dropping a live SourceWake without calling Wake()
+// after PollNext() returned BatchPending{} (when not cancelled) fails the query
+// asynchronously on an engine worker thread, never on the caller's thread.
+class QUIXOTE_EXPORT SourceWake {
+ public:
+  SourceWake() = default;
+  SourceWake(SourceWake&& other) noexcept;
+  SourceWake& operator=(SourceWake&& other) noexcept;
+  SourceWake(const SourceWake&) = delete;
+  SourceWake& operator=(const SourceWake&) = delete;
+  ~SourceWake();
+
+  void Wake() noexcept;
+  explicit operator bool() const noexcept;
+
+ private:
+  friend struct detail::PollLease;
+  explicit SourceWake(std::shared_ptr<detail::PollLease> lease) noexcept;
+  std::shared_ptr<detail::PollLease> lease_;
+};
+
+struct BatchPending {};
+struct BatchEnd {};
+using BatchPoll = std::variant<BatchPending, Batch, BatchEnd>;
+
+// EXPERIMENTAL: this class and Session::FromSource(std::shared_ptr<PollBatchSource>) can
+// still change. Non-blocking, wake-driven batch source mirroring BatchSource.
+// Each instance can be used by one execution only; a second execution fails with
+// ErrorCode::Invalid. Unlike BatchSource (whose Next() runs on a dedicated waiting thread
+// and may block), PollNext() runs on an engine worker thread without holding any engine
+// lock and must not block. When no batch is ready yet, retain `wake` and return
+// BatchPending{}; the query parks without holding a thread until `wake.Wake()` is called.
+//
+// Memory: while waiting on BatchPending{}, the query keeps its memory reservation. By
+// default a query reserves a quarter of the runtime's memory, so four or five idle
+// waiting queries block every other query (including `SELECT 1`). Set
+// ExecutionOptions::memory_limit low (or use a small session limit) when many poll
+// queries may wait at the same time.
+class QUIXOTE_EXPORT PollBatchSource {
+ public:
+  PollBatchSource() = default;
+  virtual ~PollBatchSource() = default;
+  virtual const Schema& schema() const = 0;
+  virtual BatchPoll PollNext(SourceWake wake) = 0;
   virtual void RequestCancel() noexcept = 0;
  private:
   friend struct detail::Input;
@@ -59,12 +116,19 @@ struct CallRequest {
   // there is an evaluator, so watching one of the two is enough.
   CancelToken cancel = {};
 };
+// EXPERIMENTAL: this can still change. Optional documentation a host attaches
+// to a registered function for Session::ListFunctions() and quixote_functions().
+struct FunctionMetadata {
+  std::optional<std::string> description{};
+  std::vector<std::string> examples{};
+};
 // What Session::RegisterFunction registers.
 struct ScalarFunction {
   std::vector<Type> arguments;
   Type result;
   // Returns a new evaluator each time. May wait, for example to connect.
   std::function<std::shared_ptr<FunctionEvaluator>(const CallRequest& request)> open;
+  FunctionMetadata metadata{};
 };
 // What one execution needs from a table registered with
 // Session::FromSource(schema, open).
@@ -77,7 +141,7 @@ struct ScanRequest {
   // EXPERIMENTAL: these two structs can still change.
   struct Bound {
     Value value;
-    bool inclusive = true;         // Whether `value` itself can pass. So far always.
+    bool inclusive = true;         // Whether `value` itself can pass.
   };
   // What a row needs in one column to pass the query's filter, and with
   // SourceOptions::allow_join_bounds, to find a match in its joins. Each member is a condition
@@ -85,14 +149,18 @@ struct ScanRequest {
   // use only some members or none: the query checks every row again. A later release can
   // give conditions for more types, so ignore a filter on a column whose type you do not
   // handle. Values have the type of the column and are not NULL. Compare them as they are:
-  // texts byte by byte, zeros included, and dates by as_int64(), since the bound of a Date64
-  // can lie within a day. If conditions of the query contradict each other, some of them are
-  // left out.
+  // texts byte by byte, zeros included, and dates and unzoned timestamps by as_int64() in
+  // the unit of the column, since the bound of a Date64 or timestamp can lie within a day or
+  // second. For Float32 and Float64, read bounds with as_double(); `inclusive` describes the
+  // emitted endpoint (adjusted to a representable value of the column's type and never NaN
+  // or -0.0), -0.0 equals 0.0, and NaN is greater than every number (including +inf), so a
+  // row with NaN passes min (for example `x > 5`) and fails max. If conditions of the query
+  // contradict each other, some of them are left out.
   struct Filter {
     enum class Nulls : uint8_t { Any, None, Only };
     std::size_t column;            // Position in the registered schema, not in `columns`, which has it too.
     Nulls nulls = Nulls::Any;      // None if a null cannot pass, so also beside each condition below. Only stands alone.
-    std::optional<Bound> min, max; // For integers but UInt64, and dates. min <= max.
+    std::optional<Bound> min, max; // For integers (except UInt64), dates, unzoned timestamps, Float32, and Float64. min <= max.
     // For text. No value comes twice, and at most one of the two lists has values.
     std::vector<Value> one_of;     // The value is one of these. Empty if there is no such condition.
     std::vector<Value> none_of;    // The value is none of these. There can be more that cannot pass.
@@ -111,6 +179,11 @@ struct ExecutionOptions {
   std::optional<uint64_t> memory_limit;
   std::optional<std::size_t> max_contexts;
   bool profile = false;
+  // Optional caller-supplied label reported in ExecutionInfo::tag while the query runs.
+  std::string tag{};
+  // EXPERIMENTAL: this field can still change.
+  // Cancels only this execution when its CancelSource cancels, leaving the rest of the session running.
+  CancelToken cancel = {};
 };
 enum class JoinType : uint8_t { Inner, Left, LeftSemi, LeftAnti, Cross, Right, Full, RightSemi, RightAnti };
 // One end of a window frame, counted from the current row: a negative offset lies
@@ -189,6 +262,9 @@ class QUIXOTE_EXPORT ResultStream {
   std::optional<Batch> Next();
   bool WaitFor(std::chrono::milliseconds duration);
   void Close();
+  // Unique identifier of this execution within its runtime (starts at 1; 0 if moved-from).
+  // Remains valid after EOF or Close().
+  uint64_t execution_id() const noexcept;
   std::optional<QueryProfile> profile() const;
  private:
   friend class Query;

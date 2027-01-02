@@ -8,8 +8,6 @@ import shutil
 import subprocess
 import sys
 import tomllib
-import tarfile
-from compression import zstd
 
 import pytest
 
@@ -41,51 +39,35 @@ def test_every_exported_requirement_has_a_hash(monkeypatch):
     assert 'pyarrow' in exported and [line for line in requirements if not line.endswith('\\')] == []
 
 
-def test_native_capsule_retires_only_ordinary_passing_images(tmp_path, monkeypatch):
+def test_record_of_native_tests_names_each_program_and_library(tmp_path, monkeypatch):
     root = Path(__file__).resolve().parents[2]
     monkeypatch.syspath_prepend(str(root / 'scripts'))
     spec = importlib.util.spec_from_file_location('qualify_install', root / 'scripts/qualify_install.py')
     qualifier = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(qualifier)
-    source = tmp_path / 'source'
+    source, build = tmp_path / 'source', tmp_path / 'build'
     source.mkdir()
-    program = source / 'pass.py'
-    program.write_text(f'#!/usr/bin/env -S uv run --no-project --python {sys.executable} python\n'
-                       'print("passed")\n')
-    program.chmod(0o755)
-    (source / 'CMakeLists.txt').write_text(f'''
+    (source / 'CMakeLists.txt').write_text('''
 cmake_minimum_required(VERSION 3.28)
-project(capsule NONE)
+project(record NONE)
 enable_testing()
-file(MAKE_DIRECTORY "${{CMAKE_BINARY_DIR}}/tests/consumer")
-foreach(name ordinary calibration control)
-  configure_file("{program}" "${{CMAKE_BINARY_DIR}}/${{name}}" COPYONLY)
-  add_test(NAME ${{name}} COMMAND "${{CMAKE_BINARY_DIR}}/${{name}}")
+foreach(name first tests/consumer/second)
+  file(CONFIGURE OUTPUT "${CMAKE_BINARY_DIR}/${name}" CONTENT "program ${name}" @ONLY)
 endforeach()
-configure_file("{program}" "${{CMAKE_BINARY_DIR}}/tests/consumer/query_consumer" COPYONLY)
-add_test(NAME sdk COMMAND "${{CMAKE_BINARY_DIR}}/tests/consumer/query_consumer")
+file(WRITE "${CMAKE_BINARY_DIR}/data.txt" "data")
+add_test(NAME first COMMAND "${CMAKE_BINARY_DIR}/first" "${CMAKE_BINARY_DIR}/data.txt" "${CMAKE_SOURCE_DIR}/CMakeLists.txt")
+add_test(NAME second COMMAND "${CMAKE_BINARY_DIR}/tests/consumer/second")
 ''')
-    build = tmp_path / 'build'
     subprocess.run(['cmake', '-S', source, '-B', build], check=True)
-    subprocess.run(['ctest', '--test-dir', build, '--output-on-failure'], check=True)
-    fixture = build / ('fixture.dylib' if sys.platform == 'darwin' else 'fixture.so')
-    fixture.write_bytes(b'fixture library bytes')
-    qualifier.seal_native_tests(build, tmp_path / 'native')
-    with zstd.open(tmp_path / 'native.tar.zst', 'rb') as stream:
-        with tarfile.open(fileobj=stream, mode='r|') as archive:
-            actual = {member.name: archive.extractfile(member).read() for member in archive}
-    assert set(actual) == {'calibration', 'control', 'tests/consumer/query_consumer', fixture.name}
-    assert actual['calibration'] == program.read_bytes()
-    assert actual[fixture.name] == b'fixture library bytes'
+    library = 'plugin.dylib' if sys.platform == 'darwin' else 'plugin.so'
+    (build / library).write_bytes(b'library')
+    (build / 'unused').write_bytes(b'no test runs this')
+    qualifier.record_native_tests(build, tmp_path / 'native.json')
     record = json.loads((tmp_path / 'native.json').read_text())
-    assert record['retired_images'] == {
-        'ordinary': {'sha256': hashlib.sha256(program.read_bytes()).hexdigest(),
-                     'size': program.stat().st_size}}
-    assert (build / 'ordinary').is_file()
-    qualifier.seal_native_tests(build, tmp_path / 'sdk', retain_executables=True)
-    sdk = json.loads((tmp_path / 'sdk.json').read_text())
-    assert set(sdk['members']) == set(actual) | {'ordinary'}
-    assert sdk['retired_images'] == {}
+    assert [test['name'] for test in record['tests']['tests']] == ['first', 'second']
+    content = {'first': b'program first', 'tests/consumer/second': b'program tests/consumer/second', 'data.txt': b'data', library: b'library'}
+    assert record['files'] == {name: {'sha256': hashlib.sha256(data).hexdigest(), 'size': len(data)} for name, data in content.items()}
+    assert sorted(path.name for path in tmp_path.iterdir()) == ['build', 'native.json', 'source']
 
 
 def test_sdk_inventory_records_installed_library_and_header_before_relocation(tmp_path, monkeypatch):
@@ -104,7 +86,7 @@ install(TARGETS sdk ARCHIVE DESTINATION lib COMPONENT Development)
 install(FILES sdk.h DESTINATION include COMPONENT Development)
 ''')
     build, prefix = tmp_path / 'build', tmp_path / 'installed'
-    ccache = shutil.which('ccache') or str(root / 'prefix/ccache/ccache')
+    ccache = shutil.which('ccache')
     subprocess.run(['cmake', '-S', source, '-B', build, '-G', 'Ninja',
                     f'-DCMAKE_CXX_COMPILER_LAUNCHER={ccache};max_size={qualify_install.CCACHE_MAX_SIZE};compiler_check=content'],
                    check=True)
@@ -180,8 +162,8 @@ find_package(Python COMPONENTS Interpreter Development.Module REQUIRED)
 Python_add_library(_rebuild_probe MODULE WITH_SOABI probe.cc)
 install(TARGETS _rebuild_probe LIBRARY DESTINATION .)
 ''')
-    ccache = shutil.which('ccache') or str(root / 'prefix/ccache/ccache')
-    assert Path(ccache).is_file(), 'Native tooling regression requires the configured ccache'
+    ccache = shutil.which('ccache')
+    assert ccache, 'Native tooling regression requires the configured ccache'
     environment = os.environ.copy()
     # Keep the installed build tools and their shared caches; isolate artifacts.
     environment['CMAKE_BUILD_PARALLEL_LEVEL'] = '2'
@@ -223,9 +205,8 @@ PyMODINIT_FUNC PyInit__rebuild_probe() { return PyModule_Create(&module); }
 def test_staged_nanobind_avoids_rebuilds_and_ccache_misses_across_venvs(tmp_path):
     """Ephemeral build/test venvs must share staged nanobind paths for Ninja and ccache."""
     root = Path(__file__).resolve().parents[2]
-    ccache_name = 'prefix/ccache/ccache.exe' if sys.platform == 'win32' else 'prefix/ccache/ccache'
-    ccache = shutil.which('ccache') or str(root / ccache_name)
-    assert Path(ccache).is_file(), 'Native tooling regression requires the configured ccache'
+    ccache = shutil.which('ccache')
+    assert ccache, 'Native tooling regression requires the configured ccache'
     nanobind_pkg = Path(subprocess.check_output(
         [sys.executable, '-c', 'import nanobind, pathlib; print(pathlib.Path(nanobind.__file__).parent)'],
         text=True).strip())

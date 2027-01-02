@@ -236,6 +236,80 @@ void CheckMaskOfOpenRows() {
   }
 }
 
+// Ranges of texts go by the first eight bytes, and look further only where these are equal. What could go wrong there are texts that are
+// shorter, have a zero byte or one above 127, or begin alike for eight bytes and more. So this compares each with each.
+void CheckTextRanges() {
+  using namespace quixote;
+  const std::string zero(1, '\0'), url = "https://www.example.com/";
+  const std::vector<std::string> texts{
+      "", zero, zero + zero, "a", "a" + zero, "a" + zero + "b", "ab", "abc", "b", "B", "\x7f", "\x80", "\xff", std::string(8, '\xff'), std::string(9, '\xff'), std::string(8, '\x80'),
+      "1234567", "1234567" + zero, "1234567" + zero + "9", "12345678", "12345678" + zero, "123456789", "12345679", "2012-06-01", "2012-06-02", url, url + "a", url + "a" + zero, url + "b", "\xc3\xa9t\xc3\xa9", "zzzzzzzz"};
+  const size_t n = texts.size(), rows = 3 * n + 7;
+  const size_t offset = 3, begin_row = 2, skipped = offset + begin_row;  // The column is a slice, and the batch begins later still.
+  const auto at = [&](size_t row) -> const std::string& { return texts[row * 7 % n]; };
+  const auto ledger = std::make_shared<MemoryLedger>();
+  auto valid = std::make_shared<std::vector<std::byte>>(rows / 8 + 1);
+  for (size_t i = 0; i < valid->size(); ++i) (*valid)[i] = std::byte(0b11101101 ^ (i % 3));
+  auto narrow = std::make_shared<std::vector<int32_t>>(1);
+  auto wide = std::make_shared<std::vector<int64_t>>(1);
+  auto numbers = std::make_shared<std::vector<uint32_t>>();
+  std::string all;
+  for (size_t row = 0; row < rows; ++row) {
+    all += at(row);
+    narrow->push_back(static_cast<int32_t>(all.size()));
+    wide->push_back(static_cast<int64_t>(all.size()));
+    numbers->push_back(static_cast<uint32_t>(rows - 1 - row));  // For a column with a dictionary: the same texts in the other direction.
+  }
+  const auto budget = std::make_shared<QueryBudget>(ledger, uint64_t{1} << 28);
+  GuardPage page;  // To read behind the last text is a fault.
+  auto* const begin = page.end - all.size();
+  std::memcpy(begin, all.data(), all.size());
+  const auto bytes = [&] { return Buffer::Import(ledger, std::make_shared<int>(), {begin, all.size()}); };
+  const auto numbers_of = [&](const auto& list) { return Buffer::Import(ledger, list, std::as_bytes(std::span(*list))); };
+  const Schema schema{{{"s", Type::Utf8, true, {}}}};
+  const auto s = Col("s");
+  enum class Form { Narrow, Wide, Coded };
+  for (const bool nulls : {false, true}) for (const auto form : {Form::Narrow, Form::Wide, Form::Coded}) {
+    const auto validity = nulls ? Buffer::Import(ledger, valid, *valid) : Buffer();
+    Column column{bytes(), validity, offset, 0, form == Form::Wide ? numbers_of(wide) : numbers_of(narrow), uint8_t(form == Form::Wide ? 8 : 4)};
+    if (form == Form::Coded) {
+      column.validity = {};
+      column.offset = 0;
+      auto entries = NestedColumns::MakeDictionary(budget, Type::Utf8, rows, column);
+      column = Column(numbers_of(numbers), validity, offset);
+      column.children = std::move(entries);
+    }
+    const std::vector<Column> columns{column};
+    const auto check = [&](const Expr& expr, const auto& holds) {
+      const auto plan = BindFilter(BindInput(schema), expr);
+      PredicateMask predicate;
+      CHECK(plan.predicates.size() == 1 && predicate.Bind(*plan.predicates[0], columns, begin_row));
+      for (size_t first = 0; first < rows - skipped; first += 61) {
+        const auto count = static_cast<unsigned>(std::min<size_t>(61, rows - skipped - first));
+        uint64_t want = 0;
+        for (unsigned i = 0; i < count; ++i) {
+          const auto row = skipped + first + i;
+          const bool known = !nulls || std::to_integer<bool>((*valid)[row / 8] >> (row % 8) & std::byte{1});
+          want |= uint64_t{known && holds(at(form == Form::Coded ? rows - 1 - row : row))} << i;
+        }
+        for (const uint64_t open : {UINT64_MAX, UINT64_C(0x0101010101010101), UINT64_C(0)}) CHECK(predicate.Mask(first, count, open) == (want & open));
+      }
+    };
+    for (const auto& a : texts) {
+      const auto literal = LitUtf8(a);
+      check(s.Less(literal), [&](const auto& x) { return x < a; });
+      check(s.LessEqual(literal), [&](const auto& x) { return x <= a; });
+      check(s.Greater(literal), [&](const auto& x) { return x > a; });
+      check(s.GreaterEqual(literal), [&](const auto& x) { return x >= a; });
+      check(s.Less(literal).Not(), [&](const auto& x) { return !(x < a); });
+      for (const auto& b : {texts[5], texts[19], texts[26]}) {
+        check(ExprAccess::Between(s, literal, LitUtf8(b)), [&](const auto& x) { return a <= x && x <= b; });
+        check(ExprAccess::Between(s, literal, LitUtf8(b), true).Not(), [&](const auto& x) { return !(std::min(a, b) <= x && x <= std::max(a, b)); });
+      }
+    }
+  }
+}
+
 void CheckCompaction() {
   GuardPage page;
   for (unsigned n = 0; n <= 129; ++n) {
@@ -552,6 +626,65 @@ void CheckWideProductPrefix() {
 }
 #endif
 
+// A NULL in one operand or in both is one in the result, whatever number stands in its place. All others have to be right, and one
+// that is too large still fails.
+void CheckDecimalNulls() {
+  using quixote::Type;
+  GuardPage left_bits, right_bits;  // To read a byte behind the last bit is a fault.
+  const auto operand = std::make_shared<BoundExpr>(BoundExpr{Op::Column, Type::Decimal128(19, 0), true});
+  BoundExpr expr{Op::Multiply, Type::Decimal128(38, 0), true};
+  expr.left = expr.right = operand;
+  KernelScratch::Slot slot(std::pmr::get_default_resource());
+  constexpr size_t most = 150;
+  for (const size_t rows : {size_t{1}, size_t{31}, size_t{64}, size_t{67}, most}) {
+    for (unsigned offset = 0; offset < 9; ++offset) {
+      const unsigned other = (offset * 5 + 2) % 9;
+      std::array<int64_t, most + 9> a;
+      std::array<int32_t, most + 9> b;
+      const auto bytes = [&](unsigned skip) { return (skip + rows + 7) / 8; };
+      auto* const a_bits = reinterpret_cast<uint8_t*>(left_bits.end - bytes(offset));
+      auto* const b_bits = reinterpret_cast<uint8_t*>(right_bits.end - bytes(other));
+      const auto a_valid = [](size_t i) { return i % 11 != 3; };
+      const auto b_valid = [](size_t i) { return i % 7 != 5; };
+      for (size_t i = 0; i < offset + rows; ++i) bits::SetBitTo(a_bits, i, i >= offset && a_valid(i - offset));
+      for (size_t i = 0; i < other + rows; ++i) bits::SetBitTo(b_bits, i, i >= other && b_valid(i - other));
+      for (size_t i = 0; i < rows; ++i) {
+        // Some products need more than 32 bits of the first number, so both ways to multiply have their turn.
+        a[offset + i] = a_valid(i) ? (i % 2 ? -1 : 1) * (i / 32 % 2 ? int64_t{1} << 40 : 9000) - int64_t(i) : INT64_MIN;
+        b[other + i] = b_valid(i) ? int32_t(i % 13) - 6 : INT32_MAX;
+      }
+      for (const auto op : {Op::Add, Op::Subtract, Op::Multiply}) {
+        expr.op = op;
+        for (const int nulls : {1, 2, 3}) {
+          const Vector left{Vector::Decimal64, reinterpret_cast<const std::byte*>(a.data()), a_bits, offset};
+          const Vector right{Vector::Decimal32, reinterpret_cast<const std::byte*>(b.data()), b_bits, other};
+          const Vector three{.kind = Vector::DecimalScalar, .decimal = 3};
+          const auto check = [&](const Vector& x, const Vector& y) {
+            CHECK(TryDecimal64(expr, x, y, rows, slot));
+            for (size_t i = 0; i < rows; ++i) {
+              const bool valid = (&x == &three || a_valid(i)) && (&y == &three || b_valid(i));
+              CHECK(bits::GetBit(slot.validity.data(), i) == valid);
+              if (!valid) continue;
+              const int64_t m = &x == &three ? 3 : a[offset + i], n = &y == &three ? 3 : b[other + i];
+              CHECK(slot.values[i] == (op == Op::Add ? m + n : op == Op::Subtract ? m - n : m * n));
+            }
+          };
+          if (nulls == 1) check(left, three);
+          else if (nulls == 2) check(three, right);
+          else check(left, right);
+        }
+      }
+      // The same numbers fail if they are no NULL.
+      bits::SetBitTo(a_bits, offset + rows - 1, true);
+      bits::SetBitTo(b_bits, other + rows - 1, true);
+      a[offset + rows - 1] = INT64_MIN;
+      b[other + rows - 1] = INT32_MAX;
+      CHECK(!TryDecimal64(expr, {Vector::Decimal64, reinterpret_cast<const std::byte*>(a.data()), a_bits, offset},
+                          {Vector::Decimal32, reinterpret_cast<const std::byte*>(b.data()), b_bits, other}, rows, slot));
+    }
+  }
+}
+
 void CheckDecimalBlockBoundaries() {
   using quixote::Type;
   const auto operand = std::make_shared<BoundExpr>(BoundExpr{Op::Column, Type::Decimal128(38, 0), false});
@@ -581,6 +714,7 @@ void CheckDecimalBlockBoundaries() {
 
 int main() {
   RUN(CheckDecimalProducts());
+  RUN(CheckDecimalNulls());
   RUN(CheckDecimalBlockBoundaries());
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
   RUN(CheckWideProductPrefix());
@@ -601,6 +735,7 @@ int main() {
   CheckFilters<int64_t>();
   RUN(CheckCompoundMask());
   RUN(CheckMaskOfOpenRows());
+  RUN(CheckTextRanges());
   RUN(CheckCompaction());
   CheckPairMasks<int32_t>();
   CheckPairMasks<int64_t>();

@@ -103,9 +103,9 @@ CONFIGURATIONS = {
     # It also remembers how large the hash tables of a join were, and orders the joins of
     # the next run accordingly. That is the default, and both keep it. Two rounds each, with it and without:
     #
-    #   TPC-H SF 100, 64 threads   ClickHouse 26.12.9   30.0, 30.2 s   31.7, 31.6 s
+    #   TPC-H SF 100, 64 threads   ClickHouse 26.12.11  30.2, 30.2 s   31.8, 31.7 s
     #                              chDB 4.6.0           32.0, 31.5 s   33.7, 33.5 s
-    #   TPC-H SF 10, 12 threads    ClickHouse 26.12.9   10.4, 10.3 s   10.8, 10.8 s
+    #   TPC-H SF 10, 12 threads    ClickHouse 26.12.11  10.7, 10.4 s   10.9, 10.9 s
     #                              chDB 4.6.0           10.3, 10.3 s   11.1, 11.1 s
     #
     # In some sessions Q09 alone takes 5.7 s and not 1.9 s with what ClickHouse remembers. With 26.12.7

@@ -2,7 +2,7 @@
 type: Reference
 title: "Sancho reference"
 description: "Complete language rules for Sancho: grammar, types, roles, tables, lookups, windows, operators, missing values, and calling from Python, C++, and ADBC."
-generated: { by: antigravity/gemini-4-neon-high, at: "2026-12-29T08:00:00Z" }
+generated: { by: claude-code/claude-opus-5-6, at: "2026-12-29T08:00:00Z" }
 ---
 
 # Sancho reference
@@ -69,6 +69,9 @@ is rounded or converted from text.
   a trade could then find a quote that came just after it.
 - **`?` behind a type says that values can be missing**, as in `int?`. It does no harm if none is. Without it, a missing
   value is an error when the program runs, but only if the result needs that column.
+- **A column that has no value at all fits every type with `?`,** whatever its own type is. PyArrow and Polars give such
+  a column the type `null`, and pandas reads it from a CSV file as numbers. So a program does not stop because a
+  column is empty for a day. A wrong type in the program can therefore go unnoticed until the first value comes. `NaN` is a value.
 - An `int` above 9223372036854775807 and an instant outside of the years 1677 to 2262 are
   errors too.
 
@@ -282,8 +285,9 @@ the current row. The same holds for an argument by itself, as in `arg_max(q.bid,
 A lookup finds the rows with the same series, those within its cut, and those that a `==` or a range of numbers and times in its `where` allows. It goes through these for
 each row of the table, and through no others. So with many rows two things take long:
 
-- **A condition of another kind compares every row with every row:** `o.a == a or o.b == b`, a range of texts such as `o.name > name`, or `abs(o.price - price) < 5`. With
-  20,000 rows on both sides that takes seconds. Write the last one as `o.price > price - 5 and o.price < price + 5`, which takes milliseconds.
+- **A condition of another kind compares every row with every row:** `o.a == a or o.b == b`, or a range of texts such as `o.name > name`. With 20,000 rows on both
+  sides that takes seconds. A distance is a range and takes milliseconds: `abs(o.price - price) < 5` or `ts - o.ts < 5 min`. Only if both numbers are decimals, write
+  `o.price > price - 5 and o.price < price + 5`.
 - **A long range together with the current row:** `count(near where near.price > price)` and `sum(near.price - price)` go through the whole range again for each row. A few
   minutes are quick, also for a million rows. A range that has half of a long series is not. Aggregates that read only the other table, such as `mean(near.price)`,
   `median(near.price)` or `arg_max(near.price, near.size)`, mostly need no second look at a row.
@@ -356,6 +360,11 @@ another order.
 
 - **A whole number or a decimal that does not fit is an error,** and never a wrong number. A float
   that is too large is infinite, as in IEEE 754.
+- **One odd row of other data does not stop a program.** In `sum(near.size * near.size)`, the size of another
+  symbol, or outside of the times of `near`, can be as large as it likes: a sum, difference or product of ints that does not fit is an
+  error only in a row that is picked. But `trades of sym as t where t.size * t.size > 100` has to compute the product for every trade to
+  know which ones it picks. So what decides that, and every other calculation with such a row, can be computed for all rows of the
+  table, and an error there ends the program.
 - **`/` divides exactly:** `7 / 2` is 3.5. Dividing by 0 is missing. So the result has a `?`, unless
   the divisor is a number that is written out, as in `price / 2`.
 - **A calculation of decimals beside a float needs `float(…)`:** `price * 0.75` is fine, but
@@ -453,8 +462,8 @@ These belong to the language, and the message for them ends with `is not support
 - **Declarations:** a [table with parameters](reuse.md#tables-with-parameters) that is made without a name of its own
 - **Tables:** sessions (`split when`), pairs of rows, a table made from several tables, a row for each point in time
 - **Lines:** `expect`
-- **Functions:** `single`, `any`, `every`, `rank`, `place`, `decayed_mean`, [`time_mean`](functions.md#time_mean) over a group, a window or days, and `distinct`, `weight:` or `down` inside of a function.
-  For a weighted mean, write `sum(price * size) / sum(size)`. For different values, make
+- **Functions:** `single`, `rank`, `place`, `decayed_mean`, [`time_mean`](functions.md#time_mean) over a group, a window or days, `distinct` in another function than `count`, and `weight:` or `down` inside of a function.
+  For a weighted mean, write `sum(price * size) / sum(size)`. For the sum of different values, make
   [a table of groups](functions.md#count).
 - **Lookups:** by a `float`, `last(T through ts)` for a table without a series
   ([write this](#many-rows)), and a `where` for a single row

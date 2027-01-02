@@ -16,6 +16,9 @@
 #include <string>
 #include <thread>
 #include <vector>
+#ifndef _WIN32
+#include <sys/resource.h>
+#endif
 
 #include "array_fixture.h"
 #include "batches_source.h"
@@ -30,6 +33,7 @@
 #include "radix_group.h"
 #include "run_test.h"
 #include "runtime_factory.h"
+#include "string_ops_view.h"
 #include "swiss_table.h"
 #include "test_platform.h"
 #include "utf8.h"
@@ -333,8 +337,10 @@ void SummariesTakeWhatIsExpected() {
 // A context says what it takes with its next batch: first for a set of its own, and then for the chunks of rows that wait for
 // a partition. Here the sets of the partitions get no room, so nothing else takes any.
 void ContextsSayWhatTheyTakeNext() {
-  const Schema schema{{{"k", Type::Int64, false, {}}, {"v", Type::Int64, false, {}}}, {}};
-  for (const auto& keys : {std::vector<Expr>{}, std::vector<Expr>{Col("k")}}) {
+  const std::vector<Expr> none, by_key{Col("k")};
+  const Session values(MakeTestRuntime({1, 1, uint64_t{1} << 30}), uint64_t{1} << 28);
+  for (const auto& [keys, texts] : {std::pair(none, false), std::pair(by_key, false), std::pair(none, true)}) {
+    const Schema schema{{{"k", Type::Int64, false, {}}, {"v", texts ? Type::Utf8 : Type::Int64, false, {}}}, {}};
     std::shared_ptr<const BoundPlan> plan = std::make_shared<BoundPlan>(BindGroupBy(BindInput(schema), keys, {Col("v").CountDistinct(), CountRows()}));
     while (plan && !DistinctState::HasDistinct(*plan)) plan = plan->upstream;
     CHECK(plan);
@@ -351,11 +357,11 @@ void ContextsSayWhatTheyTakeNext() {
     uint64_t asked_then = 0, live_then = 0;  // Since there are partitions.
     for (int64_t step = 0; step < 40; ++step) {
       constexpr int64_t rows = 1500;
-      std::vector<std::vector<Cell>> values(2);
-      for (int64_t i = step * rows; i < (step + 1) * rows; ++i) values[0].push_back(i % 100), values[1].push_back(i * 7919);
-      const auto batch = FixtureBatch(schema, values);
+      const auto table = values.Sql("SELECT i % 100 AS k, " + std::string(texts ? "repeat('x', 90) || (1000000000 + i * 7919)" : "i * 7919") + " AS v FROM range(" + std::to_string(step * rows) + ", " + std::to_string((step + 1) * rows) + ") t(i)").Collect();
+      const auto& batch = table.batches().front();
+      CHECK(batch.num_rows() == rows);
       const auto partitions = state.NumPartitions(0);
-      const uint64_t asked = state.OwnGrowthBytes(0, rows), before = memory.live();
+      const uint64_t asked = state.OwnGrowthBytes(0, rows, texts ? rows * 100 : 0), before = memory.live();
       memory.Mark();
       state.IngestBatch(0, scratch, Columns(batch), 0, rows, {});
       const auto took = memory.most() - before;
@@ -374,6 +380,89 @@ void ContextsSayWhatTheyTakeNext() {
     }
     CHECK(alone > 3 && divided > 10);
   }
+}
+
+// The same for several columns of texts. They share the bytes of a batch, but each can begin a larger block for its part, and leave the end of the last
+// one empty. Here also with partitions from the second batch on.
+void ColumnsOfTextsSayWhatTheyTakeNext() {
+  const Session session(MakeTestRuntime({1, 1, uint64_t{1} << 30}), uint64_t{1} << 29);
+  DistinctState::SmallSetRows() = 10;
+  for (const bool divided : {false, true}) {
+    DistinctState::OwnTextBytes() = divided ? 0 : 1 << 30;
+    for (const size_t columns : {2, 5})
+      for (const auto& [text, rows, few] : {std::tuple<std::string, size_t, size_t>{"repeat('x', 90)", 900, 4}, {"repeat('x', 900)", 290, 4}, {"repeat('x', 900)", 580, 4},
+                                            {"repeat('x', 21900)", 150, 20}, {"repeat('x', CASE WHEN i % 2 = 0 THEN 33000 ELSE 1 END)", 60, 20},
+                                            {"repeat('x', CASE WHEN i < 4 THEN 0 ELSE 900 END)", 580, 4}}) {
+        Schema schema;
+        std::vector<Expr> counts;
+        std::string select;
+        for (size_t c = 0; c < columns; ++c) {
+          const auto name = "c" + std::to_string(c);
+          schema.fields.push_back({name, Type::Utf8, false, {}});
+          counts.push_back(Col(name).CountDistinct());
+          select += (c ? ", " : "") + text + " || (1000000000 + i * 7919) AS " + name;
+        }
+        std::shared_ptr<const BoundPlan> plan = std::make_shared<BoundPlan>(BindGroupBy(BindInput(schema), {}, counts));
+        while (plan && !DistinctState::HasDistinct(*plan)) plan = plan->upstream;
+        CHECK(plan);
+        const auto storage = DistinctStoragePlan(plan);
+        const auto operands = DistinctOperands(*plan, *storage);
+        const auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), uint64_t{1} << 30);
+        Measured memory;
+        std::pmr::unsynchronized_pool_resource pool;
+        DistinctState state(&memory, budget, *plan, operands, 2);
+        state.KeepFree(uint64_t{1} << 30);
+        KernelScratch scratch(&pool);
+        size_t steps = 0;
+        bool begun = false;
+        for (size_t from = 0; from < 50 * rows && memory.live() < columns * (6 << 20);) {
+          // First a few rows: later the room to move them to partitions would be as much as the others take.
+          const auto to = from + (from ? rows : few);
+          const auto table = session.Sql("SELECT " + select + " FROM range(" + std::to_string(std::exchange(from, to)) + ", " + std::to_string(to) + ") t(i)").Collect();
+          for (const auto& batch : table.batches()) {
+            uint64_t bytes = 0;
+            for (const auto& column : Columns(batch))
+              for (size_t row = 0; row < batch.num_rows(); ++row) bytes += StringColumnView(column).Get(row)->size();
+            const auto partitions = state.NumPartitions(0);
+            const uint64_t asked = state.OwnGrowthBytes(0, batch.num_rows(), bytes), before = memory.live();
+            memory.Mark();
+            state.IngestBatch(0, scratch, Columns(batch), 0, batch.num_rows(), {});
+            if (!std::exchange(begun, true) || partitions != state.NumPartitions(0)) continue;  // As above.
+            CHECK(divided == (partitions > 0));
+            const auto took = memory.most() - before;
+            // One batch can begin some chunks of rows more than its share. With some MiB of text, the last block of each column can be larger than it
+            // says. And after the first few rows it does not ask for far too much.
+            if (took > asked + (64 << 10) + (bytes > 2 << 20 ? bytes / 6 : 0) || (!steps++ && asked > 4 * bytes + columns * (1 << 20)))
+              throw std::runtime_error(std::to_string(columns) + " columns of " + text + (divided ? " with" : " without") + " partitions: asked for " + std::to_string(asked) + " bytes and took " + std::to_string(took));
+          }
+        }
+        CHECK(steps);
+      }
+  }
+  // The order of the columns does not matter. Here one has blocks of 1 MiB so far, and the other one small ones.
+  const auto texts = session.Sql("SELECT repeat('x', 900) || (1000000000 + i) AS u, 'w' || i AS w FROM range(6000) t(i)").Collect();
+  std::vector<uint64_t> asked;
+  DistinctState::OwnTextBytes() = 0;
+  for (const auto& [first, second] : {std::pair{0, 1}, std::pair{1, 0}}) {
+    const Schema schema{{{"a", Type::Utf8, false, {}}, {"b", Type::Utf8, false, {}}}, {}};
+    std::shared_ptr<const BoundPlan> plan = std::make_shared<BoundPlan>(BindGroupBy(BindInput(schema), {}, {Col("a").CountDistinct(), Col("b").CountDistinct()}));
+    while (plan && !DistinctState::HasDistinct(*plan)) plan = plan->upstream;
+    const auto storage = DistinctStoragePlan(plan);
+    const auto operands = DistinctOperands(*plan, *storage);
+    const auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), uint64_t{1} << 30);
+    std::pmr::unsynchronized_pool_resource pool;
+    DistinctState state(&pool, budget, *plan, operands, 2);
+    KernelScratch scratch(&pool);
+    for (const auto& batch : texts.batches()) {
+      const std::array<Column, 2> columns{Columns(batch)[first], Columns(batch)[second]};
+      state.IngestBatch(0, scratch, columns, 0, batch.num_rows(), {});
+    }
+    CHECK(state.NumPartitions(0) && state.NumPartitions(1));
+    asked.push_back(state.OwnGrowthBytes(0, 500, 500'000));
+  }
+  CHECK(asked[0] == asked[1]);
+  DistinctState::SmallSetRows() = 8192;
+  DistinctState::OwnTextBytes() = 16 << 20;
 }
 
 // A lookup that grows several times with one batch, by one step or by two.
@@ -543,6 +632,115 @@ void SetsThatFitStayInMemory() {
   CHECK(!rows.WrittenBy("SELECT sum(a), count(*), max(n) FROM (SELECT v % 40000 AS k, count(DISTINCT u) AS a, count(*) AS n FROM t GROUP BY k)", 72 << 20));
 }
 
+// The next rows have so many bytes of texts in all columns together. So two columns do not take twice as much. And in the end one context
+// gets the texts of all others.
+void TextsOfTwoColumnsCountOnce() {
+  const Session session(MakeTestRuntime({1, 1, uint64_t{1} << 30}), uint64_t{1} << 28);
+  const auto table = session.Sql("SELECT repeat('x', 90) || (1000000000 + i) AS u, repeat('y', 90) || (1000000000 + i) AS w FROM range(40000) t(i)").Collect();
+  const Schema schema{{{"u", Type::Utf8, false, {}}, {"w", Type::Utf8, false, {}}}, {}};
+  std::shared_ptr<const BoundPlan> plan = std::make_shared<BoundPlan>(BindGroupBy(BindInput(schema), {}, {Col("u").CountDistinct(), Col("w").CountDistinct()}));
+  while (plan && !DistinctState::HasDistinct(*plan)) plan = plan->upstream;
+  CHECK(plan);
+  const auto storage = DistinctStoragePlan(plan);
+  const auto operands = DistinctOperands(*plan, *storage);
+  const auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), uint64_t{1} << 30);
+  std::pmr::unsynchronized_pool_resource pool;
+  DistinctState state(&pool, budget, *plan, operands, 3);
+  KernelScratch scratch(&pool);
+  const auto& first = table.batches().front();
+  CHECK(first.num_rows() >= 8000);
+  state.IngestBatch(0, scratch, Columns(first), 0, 3000, {});
+  state.IngestBatch(1, scratch, Columns(first), 3000, 3000, {});
+  // Only the texts of the second context move: 2,000 more rows of the first one add nothing but their places, and 1,000 long ones of the second one
+  // add all of their bytes.
+  const auto last_merge = [&] { return state.WorkToFinish().tasks.front().bytes; };
+  const auto before = last_merge();
+  state.IngestBatch(0, scratch, Columns(first), 6000, 2000, {});
+  CHECK(before >= 3000 * 100 && last_merge() < before + 2000 * 50);
+  const auto long_texts = session.Sql("SELECT repeat('x', 2000) || i AS u, repeat('y', 2000) || i AS w FROM range(1000) t(i)").Collect();
+  const auto with_own = last_merge();
+  state.IngestBatch(1, scratch, Columns(long_texts.batches().front()), 0, 1000, {});
+  CHECK(last_merge() >= with_own + 1000 * 2000 && last_merge() < with_own + 1000 * 2400);
+  // Two texts of 22,000 bytes leave a third of their block empty.
+  const auto larger_texts = session.Sql("SELECT repeat('x', 22000) || i AS u, repeat('y', 22000) || i AS w FROM range(50) t(i)").Collect();
+  const auto with_long = last_merge();
+  state.IngestBatch(1, scratch, Columns(larger_texts.batches().front()), 0, 50, {});
+  CHECK(last_merge() >= with_long + 50 * 30'000);
+  // Until there are partitions, short texts take hardly more than their bytes.
+  CHECK(!state.NumPartitions(0) && state.OwnGrowthBytes(0, 1000, 8 << 20) < state.OwnGrowthBytes(0, 1000) + (9 << 20));
+  for (const auto& batch : table.batches()) state.IngestBatch(0, scratch, Columns(batch), 0, batch.num_rows(), {});
+  CHECK(state.NumPartitions(0) && state.NumPartitions(1));
+  const auto without = state.OwnGrowthBytes(0, 1000), with = state.OwnGrowthBytes(0, 1000, 8 << 20);
+  CHECK(with >= without + (7 << 20) && with < without + (12 << 20));
+  // The third context has none yet. Of 100,000 bytes it begins two blocks of 64 KiB for one column, and then one for the other.
+  const auto few = state.OwnGrowthBytes(2, 1000, 100'000) - state.OwnGrowthBytes(2, 1000);
+  CHECK(few >= 128 << 10 && few < 1 << 20);
+}
+
+// The texts of a column, too. Here are 45,000 of 300 bytes in 100,000 rows, for two threads with 48 MiB. They need more than the quarter of it that
+// sets may have which do not say what they take. But all rows would fit as they come, 34 MiB. So it does not matter when a thread looks for repeats,
+// or whether the system stops it in the middle of that.
+void TextsThatFitStayInMemory() {
+  Rows rows(2, false, 100'000);
+  const std::string count = "SELECT count(DISTINCT u), count(*), sum(v) FROM t";
+  const auto hold = [&](const std::string& text, const std::string& where = "true") {
+    rows.answers.clear();
+    rows.stored = rows.session.Sql("SELECT v, " + text + " AS u FROM stored WHERE " + where + " ORDER BY v").Collect();
+  };
+  hold("repeat('x', 291) || (100000000 + v * 7919 % 45007)");
+  CHECK(!rows.WrittenBy(count, 48 << 20));
+  CHECK(rows.WrittenBy(count, 31 << 20));  // With less than 16 MiB for each thread a few long texts are too much.
+  CHECK(!rows.WrittenBy("SELECT count(DISTINCT u), count(DISTINCT v % 100), count(*) FROM t", 48 << 20));
+  CHECK(rows.WrittenBy("SELECT count(DISTINCT u || 'x'), count(*), sum(v) FROM t", 48 << 20));  // Nobody knows how long a computed text is.
+  // The same with two columns, each of which has 20,000 texts of 250 bytes in 45,000 rows.
+  rows.answers.clear();
+  rows.stored = rows.session.Sql("SELECT v, repeat('x', 241) || (100000000 + v * 7919 % 20011) AS u, repeat('y', 241) || (100000000 + v * 104729 % 20011) AS w FROM stored WHERE v < 45000 ORDER BY v").Collect();
+  CHECK(!rows.WrittenBy("SELECT count(DISTINCT u), count(DISTINCT w), count(*) FROM t", 56 << 20));
+  // What does not fit goes to disk. If one comes at the end that is very long, the others have to go there before it. It exists twice while it is
+  // written itself.
+  hold("repeat('x', 291) || (100000000 + v)");
+  CHECK(rows.WrittenBy(count, 32 << 20));
+  hold("CASE WHEN v < 60000 THEN repeat('x', 291) || (100000000 + v) ELSE repeat('y', 12000000) END", "v <= 60000");
+  CHECK(rows.WrittenBy(count, 32 << 20));
+}
+
+// A text that is longer than a slice of rows may be waits until the sets are on disk, if they have more than a quarter of the memory. But what stays
+// after that can be more as well: here are 40 counts of short texts, and for each of them both threads keep a table of 384 KiB. Then nothing waits.
+// If it did, the query would write nothing again and again.
+void ALongTextWaitsOnlyForSetsWithRows() {
+#ifndef _WIN32
+  // Each count has files of its own, 16 or more. A process on macOS may open only 256 at first.
+  rlimit files{};
+  CHECK(!getrlimit(RLIMIT_NOFILE, &files));
+  if (files.rlim_cur < 2048) {
+    files.rlim_cur = std::min<rlim_t>(2048, files.rlim_max);
+    CHECK(!setrlimit(RLIMIT_NOFILE, &files));
+  }
+#endif
+  Rows rows(2, false, 60'000);
+  std::string columns, counts;
+  for (int c = 0; c < 40; ++c) {
+    columns += ", 'w' || (v * v + " + std::to_string(c) + ") % 65521 * 31 % 2503 AS c" + std::to_string(c);
+    counts += "count(DISTINCT c" + std::to_string(c) + ") + ";
+  }
+  rows.stored = rows.session.Sql("SELECT v" + columns + ", CASE WHEN v > 59990 THEN repeat('y', 4000000) ELSE 'short' END AS z FROM stored ORDER BY v").Collect();
+  auto& writes = NumericPartitionHooks().set_writes;
+  writes = 0;
+  std::atomic<bool> done{false};
+  std::thread ends_it([&] {
+    while (!done && writes < 1000) std::this_thread::yield();
+    if (!done) rows.session.Cancel();
+  });
+  std::string error;
+  try {
+    (void)rows.WrittenBy("SELECT " + counts + "count(DISTINCT z), count(*), max(v) FROM t", 100 << 20);
+  } catch (const std::exception& e) { error = e.what(); }
+  done = true;
+  ends_it.join();
+  CHECK(writes > 1 && writes < 60);  // There are not many more slices.
+  if (!error.empty()) throw std::runtime_error(error);
+}
+
 void SetsReachTheDisk(size_t threads, bool source) {
   Rows rows(threads, source, 100'000);
   size_t in_memory = 0, on_disk = 0;
@@ -558,12 +756,74 @@ void SetsReachTheDisk(size_t threads, bool source) {
 }
 
 // A sort sees that the memory in use is that of the waiting rows, and does not begin to write its own few rows to disk.
+// There are so many files that each set fits into memory when it comes back. A file that does not fit is divided and written
+// once more. A number takes 13 bytes on disk, and a pair 18 and up to 9 for the groups beside it.
+void SetsAreWrittenOnce() {
+  constexpr size_t count = 400'000;
+  Rows rows(4, false, count);
+  // With another aggregate beside it, there is one set of pairs and not a grouping by both first.
+  const std::string by = "SELECT sum(a), count(*), max(n) FROM (SELECT v % 1000 AS k, count(DISTINCT u) AS a, count(*) AS n FROM t GROUP BY k)";
+  for (const uint64_t limit : {2 << 20, 3 << 20, 4 << 20})
+    for (const auto& sql : {kDistinct, by}) {
+      const auto written = rows.WrittenBy(sql, limit);
+      if (!written || written > (sql == kDistinct ? 18 : 33) * count) throw std::runtime_error(sql + " wrote " + std::to_string(written) + " bytes with " + std::to_string(limit));
+    }
+}
+
 // At the end each context can get most groups of the others into its own table. That can take far more than the sets, which are
 // small here.
 void SetsAreAddedUpAtAnyLimit() {
   Rows rows(16, false);
   for (uint64_t limit = 12 << 20; limit < 80 << 20; limit += limit / 4)
     rows.WrittenBy("SELECT sum(a), count(*), sum(b) FROM (SELECT v // 20 AS k, sum(DISTINCT u) AS a, sum(DISTINCT v) AS b FROM t GROUP BY k)", limit);
+}
+
+// Once values repeat, most of them are known, and new ones do not go on to come as often as at first. More files than they need make each piece
+// that is written small. So 16 files are enough unless something has many different values, or long ones.
+void SetsThatRepeatNeedFewFiles() {
+  Rows many(4, false, 400'000), fewer(4, false, 100'000);
+  const auto files_of = [](Rows& rows, const std::string& sql, uint64_t limit) {
+    auto &first = NumericPartitionHooks().first_set_files, &last = NumericPartitionHooks().last_set_files;
+    first = last = 0;
+    CHECK(rows.WrittenBy(sql, limit));
+    return std::pair(first.load(), last.load());
+  };
+  const auto two_sets = [&](Rows& rows, const std::string& first, const std::string& second) {
+    return files_of(rows, "SELECT count(DISTINCT " + first + "), count(DISTINCT " + second + "), max(v) FROM t", 2 << 20);
+  };
+  // A value under a missing key is another pair than the same one under zero. So nothing repeats here.
+  CHECK(files_of(many, "SELECT sum(a), count(*), max(n) FROM (SELECT CASE WHEN v % 2 = 1 THEN 0 END AS k, count(DISTINCT v // 2) AS a, count(*) AS n FROM t GROUP BY k)", 3 << 20).first > 16);
+  // Each of two sets has the files that it needs. A missing value is no repeat.
+  const auto large_first = two_sets(many, "u", "v % 3"), large_last = two_sets(many, "v % 3", "CASE WHEN v % 4 > 0 THEN u END");
+  CHECK(large_first.first > 16 && large_first.second == 16 && large_last.first == 16 && large_last.second > 16);
+  // Here are 5,000 texts of 200 bytes, in no order and 20 times each.
+  CHECK(files_of(fewer, "SELECT count(DISTINCT repeat('x', 200) || u * u % 1000003 % 5000), count(*), max(v) FROM t", 2 << 20).first == 16);
+  // Long texts need more files, but they do not make the numbers in the other set any larger.
+  const auto texts_first = two_sets(fewer, "CASE WHEN v % 16 = 0 THEN repeat('x', 3000) || v END", "u");
+  if (texts_first.first <= 16 || texts_first.second != 16) throw std::runtime_error(std::to_string(texts_first.first) + " files for the long texts, and " + std::to_string(texts_first.second) + " for the numbers");
+}
+
+// Values that come in turn do not repeat before the first write, so they get many files, and what is written at once has a small piece for each. Each
+// task that reads them back takes many of these, because its way to an I/O thread and back takes longer than the piece.
+void ATaskReadsManyPiecesOfASet() {
+  Rows rows(4, false, 200'000);
+  auto& hooks = NumericPartitionHooks();
+  for (const std::string value : {"repeat('x', 100) || v % 20000", "v * 7919 % 150001"}) {
+    hooks.first_set_files = hooks.set_reads = 0;
+    constexpr uint64_t limit = 2 << 20;
+    const auto written = rows.WrittenBy("SELECT count(DISTINCT " + value + "), count(*), max(v) FROM t", limit);
+    const size_t files = hooks.first_set_files, reads = hooks.set_reads, full = written / (limit / 64);
+    CHECK(files >= 16 && reads >= full && reads <= full + 3 * files);  // At the end of a file there is less to read.
+  }
+}
+
+// The same where nobody reads the number of rows. Then the set is all that knows the groups until the input ends.
+void GroupsThatOnlyTheSetKnowsAreAddedUpAtAnyLimit() {
+  Rows rows(16, false);
+  size_t in_memory = 0, on_disk = 0;
+  for (uint64_t limit = 12 << 20; limit < 80 << 20; limit += limit / 4)
+    ++(rows.WrittenBy("SELECT sum(a), count(*), sum(b) + count(c) FROM (SELECT v // 5 AS k, count(DISTINCT u) AS a, sum(DISTINCT u) AS b, avg(DISTINCT u) AS c, count(*) AS n FROM t GROUP BY k)", limit) ? on_disk : in_memory);
+  CHECK(in_memory && on_disk);
 }
 
 // Each context that adds up sets can get most groups. So with little memory, only some of them do it at the same time: here
@@ -663,6 +923,7 @@ void LaterRowsTakeMore(size_t threads, bool source) {
 }  // namespace
 
 int main() {
+  quixote::detail::PrepareMergeHooks().all_begin = true;  // These tests say which context gets which rows, or count on tables in all of them.
   try {
     RUN(TablesThatAskTogetherDoNotGetTheSameBytes());
     RUN(ChangedRoomIsNeverFree());
@@ -671,6 +932,7 @@ int main() {
     RUN(GroupsOfSeveralThreadsAreCounted());
     RUN(SummariesTakeWhatIsExpected());
     RUN(ContextsSayWhatTheyTakeNext());
+    RUN(ColumnsOfTextsSayWhatTheyTakeNext());
     RUN(LookupsAskForEverySize());
     RUN(WaitingRowsAskForEnough());
     RUN(GroupsThatFitStayInMemory());
@@ -681,11 +943,18 @@ int main() {
     RUN(TheDiskIsInReachAtAnyLimit(2, false));
     RUN(TheDiskIsInReachAtAnyLimit(4, true));
     RUN(SetsThatFitStayInMemory());
+    RUN(TextsOfTwoColumnsCountOnce());
+    RUN(TextsThatFitStayInMemory());
+    RUN(ALongTextWaitsOnlyForSetsWithRows());
     RUN(SetsReachTheDisk(2, false));
     RUN(SetsReachTheDisk(4, true));
+    RUN(SetsAreWrittenOnce());
+    RUN(SetsThatRepeatNeedFewFiles());
+    RUN(ATaskReadsManyPiecesOfASet());
     RUN(SetsAreAddedUpAtAnyLimit());
-    RUN(FewContextsAddUpWithLittleMemory(8, 20 << 20, 6));
-    RUN(FewContextsAddUpWithLittleMemory(32, 108 << 20, 18));
+    RUN(GroupsThatOnlyTheSetKnowsAreAddedUpAtAnyLimit());
+    RUN(FewContextsAddUpWithLittleMemory(8, 16 << 20, 7));
+    RUN(FewContextsAddUpWithLittleMemory(32, 60 << 20, 12));
     RUN(ThreadsWithTablesOfTheirOwn());
     RUN(LaterRowsTakeMore(2, true));
     RUN(LaterRowsTakeMore(4, false));

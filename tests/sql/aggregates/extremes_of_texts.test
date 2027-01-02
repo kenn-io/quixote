@@ -1,0 +1,41 @@
+# The least and the greatest text of each group. If a column comes as numbers of dictionary entries and many rows share them, the engine puts the entries
+# in order and compares only their places. Here some begin alike for more than eight bytes, one is empty, and one begins with a byte above 127.
+
+statement ok
+CREATE TABLE t AS SELECT i, CASE i % 6 WHEN 0 THEN 'common start b' WHEN 1 THEN 'common start a' WHEN 2 THEN 'common' WHEN 3 THEN '' WHEN 5 THEN 'é' END AS t FROM range(60) AS r(i)
+
+query
+SELECT i % 2 AS g, min(t) AS a, max(t) AS b, count(t) AS n FROM t GROUP BY g ORDER BY g
+----
+g int64  a utf8  b utf8          n int64
+0        common  common start b  20
+1        ""      é               30
+
+# A condition drops the empty text, and with it the least one of a group.
+query
+SELECT i % 3 AS g, min(t) AS a, max(t) AS b, count(t) AS n FROM t WHERE i % 6 <> 3 GROUP BY g ORDER BY g
+----
+g int64  a utf8          b utf8          n int64
+0        common start b  common start b  10
+1        common start a  common start a  10
+2        common          é               20
+
+# A group with NULLs alone has none, and neither has one of which a FILTER leaves no row.
+query
+SELECT i % 6 AS g, min(t) AS a, max(t) FILTER (WHERE i % 6 < 2) AS b, count(t) AS n FROM t GROUP BY g ORDER BY g
+----
+g int64  a utf8          b utf8          n int64
+0        common start b  common start b  10
+1        common start a  common start a  10
+2        common          NULL            10
+3        ""              NULL            10
+4        NULL            NULL            0
+5        é               NULL            10
+
+# These two differ in the last letter alone, and each group has both.
+query
+SELECT i // 30 AS g, min(t) AS a, max(t) AS b, count(t) AS n FROM t WHERE i % 6 < 2 GROUP BY g ORDER BY g
+----
+g int64  a utf8          b utf8          n int64
+0        common start a  common start b  10
+1        common start a  common start b  10

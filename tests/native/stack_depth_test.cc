@@ -84,6 +84,8 @@ const std::vector<Form>& Forms() {
       {"case with many branches", [](size_t n) { return "SELECT " + Join(n / 100 + 1, "", [n](size_t) { return "CASE" + Repeat(" WHEN false THEN 1", std::min<size_t>(n, 100)) + " ELSE "; }) + "1 % 0" + Repeat(" END", n / 100 + 1) + " FROM t WHERE k < 0"; }, 90},
       {"correlated comparison", [](size_t n) { return "SELECT k FROM t a WHERE a.k > (SELECT min(b.k) FROM t b WHERE b.k <> a.k" + Repeat(" + 1", n) + ")"; }, 100},
       {"conditions of an outer join", [](size_t n) { return "SELECT a.k FROM t a LEFT JOIN t b ON a.k < b.k" + Join(n, "", [](size_t i) { return " AND a.k + b.k <> " + std::to_string(i + 9); }); }, 1500},
+      {"conditions on one table of a left join", [](size_t n) { return "SELECT a.k FROM t a LEFT JOIN t b ON a.k = b.k" + Join(n, "", [](size_t i) { return " AND a.k <> " + std::to_string(i + 9); }); }, 5000},
+      {"conditions on one table of a full join", [](size_t n) { return "SELECT a.k FROM t a FULL JOIN t b ON a.k = b.k" + Join(n, "", [](size_t i) { return (i % 2 ? " AND a.k <> " : " AND b.k <> ") + std::to_string(i + 9); }); }, 5000},
       {"ordered aggregates", [](size_t n) { return "SELECT list(k ORDER BY k" + Repeat(" + 1", n) + ") FILTER (WHERE k" + Repeat(" + 1", n) + " > 0), median(k" + Repeat(" + 1", n) + ") FROM t"; }, 100},
       {"derived tables", [](size_t n) { return "SELECT k FROM " + Repeat("(SELECT k FROM ", n) + "t" + Repeat(") q", n); }, 20},
       {"union all", [](size_t n) { return Join(n + 1, " UNION ALL ", [](size_t) { return "SELECT k FROM t"; }); }, 100, 450},
@@ -559,6 +561,11 @@ void SanchoTest(std::span<const size_t> sizes = kSizes) {
   refused("days after days of an unknown name", [&](size_t n) { return row("nope" + Repeat(" + 1 day", n)); });
   refused("midnights of an unknown name", [&](size_t n) { return row(Repeat("midnight(date(", n) + "nope" + Repeat(", \"UTC\"), \"UTC\")", n)); });
   refused("lookups before days that are too late", [&](size_t n) { return last("t of s before midnight(date(ts, \"UTC\")" + Repeat(" + 1 day", n) + ", \"UTC\")"); });
+  // Each of them is a shallow definition of its own, and all together say where a month begins.
+  refused("lookups before months that are too late", [&](size_t n) {
+    return input + "table m: each group of t by s, month = floor(date(ts, \"UTC\"), 1 month)\n  x = sum(x)\n\ntable r: each row of t\n  let a0 = floor(date(ts, \"UTC\"), 1 month)" +
+           Join(n, "", [](size_t i) { return "\n  let a" + std::to_string(i + 1) + " = a" + std::to_string(i) + " + 1 month"; }) + "\n  y = last(m of s before a" + std::to_string(n) + ").x\n";
+  });
   for (const auto* open : {"(", "- ", "max(", "t of (", "t of ", "last(t of s through ", "not ", "1 if x > 2 else ", "1 if ", "x in (", "x otherwise ", "x < ", "prior(", "max(history of ", "count(where ", "sum(x within (", "t[", "exists(t as o where ", "x ^ ", "x ^ -", "greatest(x, ", "concat(s, ", "round(", "midnight(date("})
     refused(open, [&](size_t n) { return row(Repeat(open, n)); });
 }

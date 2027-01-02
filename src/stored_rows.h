@@ -21,6 +21,7 @@ struct StoredRows {
   std::pmr::vector<Piece> pieces;
   std::pmr::vector<Batch> rest;  // the last rows, for which the disk had no more room
   std::pmr::vector<uint64_t> rest_first;  // where each of these batches starts, counted from the first row of all
+  size_t readers = 1;  // How many stages go through them. They can do so at the same time.
 };
 
 // Collects what the last stage of a shared part hands over. The rows stay in memory until that leaves too little for

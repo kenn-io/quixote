@@ -97,8 +97,11 @@ class RowStore {
       took = true;
       if (source_->num_rows()) {
         auto piece = OwnPiece(budget, frame_bytes);
-        waiting_bytes_ += RangeBytes(piece, 0, piece.num_rows()) + HeaderBytes(piece);
+        const auto rows = piece.num_rows(), bytes = RangeBytes(piece, 0, rows) + HeaderBytes(piece);
         batches_->push_back(std::move(piece));
+        // Not before, since this can fail for want of memory, too. Then these rows are still to be taken.
+        source_row_ += rows;
+        waiting_bytes_ += bytes;
       }
       if (source_row_ == source_->num_rows()) {
         copied.swap(source_);
@@ -138,17 +141,12 @@ class RowStore {
   // since such a batch can be larger than the limit.
   Batch OwnPiece(const std::shared_ptr<QueryBudget>& budget, uint64_t frame_bytes) {
     auto rows = source_->num_rows() - source_row_;
-    if (Charged(*source_, *budget)) {
-      source_row_ += rows;
-      return *source_;
-    }
+    if (Charged(*source_, *budget)) return *source_;
     const auto most = std::max(frame_bytes, budget->state()->Available() / 8);
     while (rows > 1 && RangeBytes(*source_, source_row_, rows) > most) rows /= 2;
     for (;; rows -= rows / 2) {
       try {
-        auto piece = OwnSharedBuffers(budget, resource_.get(), Slice(budget, resource_.get(), *source_, source_row_, rows));
-        source_row_ += rows;
-        return piece;
+        return OwnSharedBuffers(budget, resource_.get(), Slice(budget, resource_.get(), *source_, source_row_, rows));
       } catch (const EngineError& error) {
         // The copy needs some memory for each row besides, which counts for narrow ones.
         if (error.code() != ErrorCode::ResourceLimit || rows == 1) throw;
@@ -221,29 +219,33 @@ class RowStore {
     return room;
   }
 
+  // If there is no memory for this, another context can come here before the query has ended, and has to find everything as it was. So
+  // all of that memory comes first.
   void Finish(const std::shared_ptr<QueryBudget>& budget) {
-    done_ = true;
     reserve_ = {};
     std::pmr::vector<Batch> rest(resource_.get());
     rest.reserve(batches_->size());
-    for (auto& batch : *batches_) {
-      rest.push_back(first_ ? Slice(budget, resource_.get(), batch, first_, batch.num_rows() - first_) : std::move(batch));
-      first_ = 0;
+    for (const auto& batch : *batches_)
+      rest.push_back(rest.empty() && first_ ? Slice(budget, resource_.get(), batch, first_, batch.num_rows() - first_) : batch);
+    {
+      std::lock_guard lock(part_->output->mutex);
+      if (stored_) {
+        stored_->rest_first.reserve(rest.size());
+        auto row = stored_->file.rows();
+        for (const auto& batch : rest) {
+          stored_->rest_first.push_back(row);
+          row += batch.num_rows();
+        }
+        stored_->rest = std::move(rest);
+        stored_->readers = std::max<size_t>(1, part_->readers.size());
+        part_->stored = std::move(stored_);
+      } else {
+        part_->output->table = MakeTable(schema_, resource_, std::move(rest));
+      }
     }
     batches_.reset();
-    std::lock_guard lock(part_->output->mutex);
-    if (stored_) {
-      stored_->rest_first.reserve(rest.size());
-      auto row = stored_->file.rows();
-      for (const auto& batch : rest) {
-        stored_->rest_first.push_back(row);
-        row += batch.num_rows();
-      }
-      stored_->rest = std::move(rest);
-      part_->stored = std::move(stored_);
-    } else {
-      part_->output->table = MakeTable(schema_, resource_, std::move(rest));
-    }
+    first_ = 0;
+    done_ = true;
   }
 
   std::mutex mutex_;
@@ -270,10 +272,14 @@ class State final : public ScanState {
         const ScanProjection& projection, size_t contexts)
       : schema_(schema), rows_(std::move(rows)), budget_(std::move(budget)), resource_(budget_),
         outputs_(projection.outputs), first_(projection.filtering ? projection.filters : projection.outputs) {
-    // Each context holds the piece that it works on. With little memory, fewer of them read.
+    // Each context holds the piece that it works on. With little memory, fewer of them read. All readers can be at work at the
+    // same time, and then a context holds a piece for each. It needs as much again for what it makes of the rows, and more if
+    // the piece is small: a grouping takes about 64 KiB for the first text.
+    constexpr uint64_t kLeastWork = 128 << 10;
     uint64_t largest = 1;
     for (const auto& piece : rows_->pieces) largest = std::max({largest, piece.bytes, piece.memory});
-    const auto readers = std::clamp<uint64_t>(budget_->state()->Available() / 4 / largest, 1, contexts);
+    const auto free = budget_->state()->Available();
+    const auto readers = std::clamp<uint64_t>(std::min(free / 4 / largest, free / rows_->readers / (largest + std::max(largest, kLeastWork))), 1, contexts);
     contexts_.reserve(readers);
     while (contexts_.size() < readers) contexts_.push_back(std::make_unique<Context>(&resource_));
   }

@@ -10,12 +10,15 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <tuple>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
 #include "expression.h"
 #include "query.h"
+#include "scan.h"
 #include "scan_predicate.h"
 #include "shared_subplan.h"
 #include "sql/cardinality.h"
@@ -23,9 +26,7 @@
 namespace quixote::sql {
 
 bool IsNonThrowingBound(const std::vector<ColumnRef>& cols, const Expr& expr, detail::Overflow overflow) {
-  Schema sc;
-  sc.fields.reserve(cols.size());
-  for (const auto& c : cols) sc.fields.push_back({c.physical, c.type, c.nullable, {}});
+  const auto sc = ColumnsFor(cols, expr);
   auto plan = detail::BindFilter(detail::BindInput(sc), expr);
   return std::ranges::all_of(plan.predicates, [&](const auto& p) {
     return p && detail::IsNonThrowingScanExpr(*p, overflow);
@@ -33,9 +34,7 @@ bool IsNonThrowingBound(const std::vector<ColumnRef>& cols, const Expr& expr, de
 }
 
 bool ComputesText(const std::vector<ColumnRef>& cols, const Expr& expr) {
-  Schema sc;
-  sc.fields.reserve(cols.size());
-  for (const auto& c : cols) sc.fields.push_back({c.physical, c.type, c.nullable, {}});
+  const auto sc = ColumnsFor(cols, expr);
   const auto computes = [](const auto& self, const detail::BoundExpr& e) -> bool {
     detail::CheckStack();
     if (e.type.has_byte_offsets() && e.op != detail::Op::Column && e.op != detail::Op::Literal && e.op != detail::Op::TypedNull) return true;
@@ -47,11 +46,21 @@ bool ComputesText(const std::vector<ColumnRef>& cols, const Expr& expr) {
 }
 
 bool IsNonThrowingScalarBound(const std::vector<ColumnRef>& cols, const Expr& expr, detail::Overflow overflow) {
-  Schema sc;
-  sc.fields.reserve(cols.size());
-  for (const auto& c : cols) sc.fields.push_back({c.physical, c.type, c.nullable, {}});
+  const auto sc = ColumnsFor(cols, expr);
   auto plan = detail::BindSelect(detail::BindInput(sc), {expr});
   return plan.values.size() == 1 && plan.values[0] && detail::IsNonThrowingScanExpr(*plan.values[0], overflow);
+}
+
+std::pair<Expr, Expr> LookUpKeys(const std::vector<ColumnRef>& left_cols, Expr left, const std::vector<ColumnRef>& right_cols, Expr right) {
+  const auto leaves_type = [](const std::vector<ColumnRef>& cols, const Expr& key) {
+    if (detail::ExprAccess::Get(key).op != detail::Op::LookUpKey) return false;
+    const auto sc = ColumnsFor(cols, key);
+    return detail::BindSelect(detail::BindInput(sc), {key}).values[0]->op == detail::Op::LookUpKey;
+  };
+  auto l = detail::ExprAccess::LookUpKey(left), r = detail::ExprAccess::LookUpKey(right);
+  // Two rows can have the same number outside of the type. Then only the error is right.
+  if (leaves_type(left_cols, l) && leaves_type(right_cols, r)) return {std::move(left), std::move(right)};
+  return {std::move(l), std::move(r)};
 }
 
 bool CanSafelyPushFilterOntoLeaf(const Query& query) {
@@ -67,20 +76,153 @@ bool CanSafelyPushFilterOntoLeaf(const Query& query) {
   return std::ranges::all_of(plan.predicates, safe) && std::ranges::all_of(plan.values, safe);
 }
 
-bool HasThrowingMultiLeafPred(PlannerState& st,
-                              const std::vector<MultiLeafPred>& multi,
-                              const std::vector<Relation>& leaves) {
+namespace {
+bool MayOverflow(const std::vector<std::shared_ptr<const detail::BoundExpr>>& expressions) {
+  return std::ranges::any_of(expressions, [](const auto& e) { return detail::MayOverflow(*e); });
+}
+// The steps over a scan, with the numbers that it says its columns have. A series knows them, and so does a file with statistics. Nothing is
+// known behind a step that does more than filter and compute columns.
+class StepsOverScan {
+ public:
+  StepsOverScan(const detail::BoundPlan& last, const detail::ScanPlan& scan) : scan_(scan) {
+    for (const auto* step = &last; step; step = step->upstream.get()) steps_.push_back({step, {}});
+    std::ranges::reverse(steps_);
+  }
+  bool MayOverflow() {
+    for (size_t i = 0; i < steps_.size(); ++i) {
+      const auto& plan = *steps_[i].plan;
+      const auto may = [&](const auto& e) { return Computes(plan) ? detail::MayOverflow(*e, Before(i)) : detail::MayOverflow(*e); };
+      if (std::ranges::any_of(plan.predicates, may) || std::ranges::any_of(plan.values, may)) return true;
+    }
+    return false;
+  }
+
+ private:
+  using Bounds = std::optional<std::pair<int64_t, int64_t>>;
+  struct Step {
+    const detail::BoundPlan* plan;
+    std::unordered_map<size_t, Bounds> read;  // of the columns that it reads
+  };
+  static bool Computes(const detail::BoundPlan& plan) { return !plan.aggregate && !plan.ExtendsRows(); }
+  detail::ColumnBounds Before(size_t step) {
+    return [this, step](size_t column) { return Read(step, column); };
+  }
+  Bounds Read(size_t step, size_t column) {
+    detail::CheckStack();
+    if (const auto known = steps_[step].read.find(column); known != steps_[step].read.end()) return known->second;
+    Bounds bounds;
+    if (!step) {
+      std::vector<bool> wanted(scan_.schema().fields.size());
+      wanted[column] = true;
+      const auto known = scan_.EstimateScan({}, wanted);
+      if (known && known->columns.at(column).has_total_bounds) bounds.emplace(known->columns[column].total_min_int, known->columns[column].total_max_int);
+    } else if (Computes(*steps_[step - 1].plan)) {
+      bounds = detail::BoundsOf(*steps_[step - 1].plan->values[column], Before(step - 1));
+    }
+    return steps_[step].read.emplace(column, bounds).first->second;
+  }
+
+  const detail::ScanPlan& scan_;
+  std::vector<Step> steps_;
+};
+// Whether an integer can overflow anywhere in a query. A recursion, and a part that several readers share, count as if it could. A time to which an
+// interval is added does not count: many views have one, and it only leaves its type far outside of the times that data has.
+bool MayOverflow(const detail::JoinChild& part, std::unordered_set<const detail::Input*>& seen) {
+  detail::CheckStack();
+  detail::ChargePlanWork();
+  for (const auto* plan = part.plan.get(); plan; plan = plan->upstream.get()) {
+    if (!MayOverflow(plan->predicates) && !MayOverflow(plan->values)) continue;
+    if (!part.input || !part.input->scan || StepsOverScan(*part.plan, *part.input->scan).MayOverflow()) return true;
+    break;
+  }
+  if (!part.input || !seen.insert(part.input.get()).second) return false;
+  if (part.input->iterate || part.input->shared) return true;
+  if (const auto& join = part.input->join)
+    return (join->filter && MayOverflow(join->filter->predicates)) || MayOverflow(join->left, seen) || MayOverflow(join->right, seen);
+  const auto& set_op = part.input->set_op;
+  return set_op && (MayOverflow(set_op->left, seen) || MayOverflow(set_op->right, seen));
+}
+bool MayOverflow(const Query& query) {
+  const auto& data = detail::QueryAccess::Data(query);
+  std::unordered_set<const detail::Input*> seen;
+  return MayOverflow({data.input, data.plan}, seen);
+}
+bool MayOverflow(const std::vector<ColumnRef>& cols, const Expr& expr) {
+  return MayOverflow(detail::BindSelect(detail::BindInput(ColumnsFor(cols, expr)), {expr}).values);
+}
+bool StepCanFail(const detail::BoundPlan& step) {
+  using detail::Op;
+  const auto safe = [](const auto& e) { return detail::IsNonThrowingScanExpr(*e, detail::Overflow::MayHide); };
+  const auto safe_value = [&](const auto& e) {
+    const bool reduces = e->op == Op::CountRows || e->op == Op::Count || e->op == Op::Min || e->op == Op::Max || e->op == Op::AnyValue;
+    return reduces ? !e->right && !e->otherwise && e->fields.empty() && (!e->left || safe(e->left)) : safe(e);
+  };
+  return step.single_row || step.ExtendsRows() || !std::ranges::all_of(step.predicates, safe) || !std::ranges::all_of(step.keys, safe) ||
+         !std::ranges::all_of(step.values, safe_value);
+}
+bool CanFailInside(const detail::JoinChild& part, std::unordered_set<const detail::Input*>& seen) {
+  detail::CheckStack();
+  detail::ChargePlanWork();
+  for (const auto* plan = part.plan.get(); plan; plan = plan->upstream.get())
+    if (StepCanFail(*plan)) return true;
+  if (!part.input || !seen.insert(part.input.get()).second) return false;
+  if (part.input->iterate || part.input->shared) return true;
+  if (const auto& join = part.input->join)
+    return (join->filter && StepCanFail(*join->filter)) || join->one_partner || CanFailInside(join->left, seen) || CanFailInside(join->right, seen);
+  const auto& set_op = part.input->set_op;
+  return set_op && (CanFailInside(set_op->left, seen) || CanFailInside(set_op->right, seen));
+}
+}  // namespace
+
+bool CanFailInside(const Query& query) {
+  const auto& data = detail::QueryAccess::Data(query);
+  std::unordered_set<const detail::Input*> seen;
+  return CanFailInside({data.input, data.plan}, seen);
+}
+
+JoinFreedom FreedomOf(PlannerState& st, const std::vector<MultiLeafPred>& multi, const std::vector<ExprAst>& with_subqueries,
+                      const std::vector<Relation>& leaves) {
   std::vector<ColumnRef> combined;
   for (const auto& leaf : leaves) {
     combined.insert(combined.end(), leaf.columns.begin(), leaf.columns.end());
   }
+  // Another order or size of the sides can make the query compute an integer for a row that the keys of a join dropped before: one in a
+  // table, in a key, or in front of IN.
+  const auto may_overflow = [&] {
+    const auto in = [&](const ExprAst& ast) { return MayOverflow(combined, BindExpr(st, ast, combined).expr); };
+    return std::ranges::any_of(leaves, [](const auto& leaf) { return MayOverflow(leaf.query); }) ||
+           std::ranges::any_of(multi, [&](const auto& pi) { return !pi.synthetic_key_only && in(pi.ast); }) ||
+           std::ranges::any_of(with_subqueries, [&](const auto& p) {
+             return p.kind == ExprKind::InSubquery && p.args.size() == 1 && p.args[0].kind != ExprKind::Tuple && !ContainsSubquery(p.args[0]) && in(p.args[0]);
+           });
+  };
+  auto freedom = JoinFreedom::All;
+  bool asked = false;  // It looks at the whole query, so it must not do that for each of many conditions.
   for (const auto& pi : multi) {
     if (pi.synthetic_key_only) continue;
     auto pb = CoerceTo(st, BindExpr(st, pi.ast, combined, nullptr, nullptr, Type::Boolean),
                        Type::Boolean, pi.ast.pos);
-    if (!IsNonThrowingBound(combined, pb.expr, detail::Overflow::MayHide)) return true;
+    const auto plan = detail::BindFilter(detail::BindInput(ColumnsFor(combined, pb.expr)), pb.expr);
+    if (std::ranges::all_of(plan.predicates, [](const auto& p) { return p && detail::IsNonThrowingScanExpr(*p, detail::Overflow::MayHide); })) continue;
+    if (!std::exchange(asked, true) && may_overflow()) return JoinFreedom::None;
+    // A text of upper() that takes more than 2 GiB is no reason to keep an order. A time plus an interval is one, although it fails only
+    // far out, too: it mostly stands in a range of times, and the cost of another order does not know how few rows meet that.
+    if (std::ranges::any_of(plan.predicates, [](const auto& p) { return !p || detail::CanFailOnAnyRow(*p, detail::Overflow::MayHide); }))
+      freedom = JoinFreedom::Filters;
   }
-  return false;
+  return freedom;
+}
+
+bool KeepLeft(const PlannerState& st, const Query& left, const Query& right, JoinType type,
+              const std::vector<ColumnRef>& both, const std::optional<Expr>& condition) {
+  if (st.inferred_params || !(EstimateCardinality(left) < EstimateCardinality(right))) return false;
+  if (!condition || IsNonThrowingBound(both, *condition, detail::Overflow::MayHide)) return true;
+  switch (type) {
+    // Every row of `left` comes out, so nothing drops one before it is computed.
+    case JoinType::Left: case JoinType::Full: case JoinType::Cross: return true;
+    case JoinType::Inner: case JoinType::Right: return !MayOverflow(left);
+    default: return false;
+  }
 }
 
 JoinType FlipJoinType(JoinType type) {
@@ -147,29 +289,14 @@ std::optional<ResolvedLeafCol> ResolveUniqueLeafColumn(const ExprAst& ast,
   return found;
 }
 
-using Range = std::pair<double, double>;
+using Range = ValueRange;
 
 struct EquivMember {
   size_t leaf = 0;
   size_t col_idx = 0;
   std::optional<double> ndv;
   std::optional<Range> range;
-};
-
-// What is known of a key in the join of some leaves.
-struct SideKey {
-  std::optional<double> ndv;
-  std::optional<Range> range;
-  // Only the values in the other range are left, at least one. Returns which part of all it is.
-  double Narrow(const std::optional<Range>& other) {
-    if (!range || !other) return 1.0;
-    const double low = std::max(range->first, other->first), high = std::max(low, std::min(range->second, other->second));
-    const double part = (high - low + 1.0) / (range->second - range->first + 1.0);
-    if (part >= 1.0) return 1.0;
-    if (ndv) ndv = std::max(1.0, *ndv * part);
-    range = {low, high};
-    return part;
-  }
+  bool repeats = false;  // Whether neighbours often have the same value, see QueryStats::col_run.
 };
 
 struct LookupFilter {
@@ -182,6 +309,7 @@ struct LookupFilter {
 struct EquivClass {
   std::vector<EquivMember> members;  // at most 1 canonical member per leaf
   uint32_t leaf_mask = 0;            // valid when leaves.size() <= 32
+  bool counted = false;              // Whether somebody has counted the values of a member.
   Position pos{};
   std::optional<LookupFilter> lookup;
 };
@@ -193,6 +321,7 @@ struct DirectEq {
   std::optional<ResolvedLeafCol> lhs, rhs;  // Where a side is a plain column.
   std::optional<double> lhs_ndv;
   std::optional<double> rhs_ndv;
+  bool counted = false;  // Of either side, as in EquivClass.
 };
 
 struct ResidualInfo {
@@ -215,14 +344,19 @@ struct JoinTreeNode {
 
 constexpr double kBuildCost = 4.0;
 constexpr double kProbeCost = 1.0;
+// A lookup takes longer the more rows are kept: the table no longer fits into the caches. Measured, that grows about with the square
+// root of the rows, and by more than this. But a steeper cost outweighs how many rows each join leaves, which the planner only
+// guesses. With twice of it, one of 99 queries took four times as long.
+constexpr double kLookupGrowth = 0.001;
+constexpr double kMostLookup = 3.0;
 constexpr double kOutputCost = 0.5;
 // Of a table in memory whose keys are close together, such as numbers from 1 on. The join then has an array with a place for
-// each key, and no hash table. With 200,000 rows, that takes a seventh of the cycles. But the cost of a lookup grows with the
-// rows that are kept, which this formula leaves out. So this is no lower: with 1, twelve queries of TPC-H got another order,
-// and took 13 % more cycles together.
+// each key, and no hash table. With 200,000 rows, that takes a seventh of the cycles. This is no lower all the same: with 1,
+// twelve queries of TPC-H got another order, and took 13 % more cycles together.
 constexpr double kArrayBuildCost = 2.0;
 constexpr double kMaxArrayBytes = 4 << 20;
 constexpr double kResidualSel = 0.5;
+constexpr double kUnknownValues = 10.0;
 constexpr double kMaxPlanMetric = 1e300;
 constexpr size_t kMaxDpccpLeaves = 12;
 constexpr double kSaferOrder = 1.25;
@@ -245,9 +379,10 @@ double SafeAdd(double a, double b) {
 
 double ComputeJoinStepCost(double probe_rows, bool probe_is_parquet,
                            double build_rows, double out_rows, double build_cost = kBuildCost) {
-  double probe_factor = 1.0;
+  double probe_factor = std::min(kMostLookup, 1.0 + kLookupGrowth * std::sqrt(build_rows));
   if (probe_is_parquet && probe_rows > 0.0 && std::isfinite(probe_rows)) {
     const double sel = std::isfinite(out_rows) ? std::clamp(out_rows / probe_rows, 0.0, 1.0) : 1.0;
+    // The scan drops most rows without a partner by itself, and few are looked up. So it hardly matters how many are kept.
     probe_factor = (0.5 + 0.5 * sel) * 0.99;
   }
   const double build_part = SafeMul(build_cost, build_rows);
@@ -288,6 +423,11 @@ std::optional<double> LookupLeafColNdv(const Relation& leaf, const QueryStats& s
   return field < stats.col_ndv.size() ? stats.col_ndv[field] : std::nullopt;
 }
 
+std::optional<double> LookupLeafColMost(const Relation& leaf, const QueryStats& stats, size_t col_idx) {
+  const auto field = LeafField(leaf, col_idx);
+  return field < stats.col_most.size() ? stats.col_most[field] : std::nullopt;
+}
+
 std::optional<Range> LookupLeafColRange(const Relation& leaf, const QueryStats& stats, size_t col_idx) {
   const auto field = LeafField(leaf, col_idx);
   return field < stats.col_range.size() ? stats.col_range[field] : std::nullopt;
@@ -311,7 +451,8 @@ bool RangesDecide(const std::vector<EquivClass>& equiv_classes, const std::vecto
 }
 
 // Preserves original FROM-clause connected left-deep join order when a multi-leaf
-// predicate can throw, so runtime error evaluation order stays unchanged.
+// predicate can throw, so runtime error evaluation order stays unchanged. Only the
+// side that a join keeps in memory can be either one, see KeepLeft.
 Relation ExecuteFromOrderInnerJoins(PlannerState& st,
                                     std::vector<Relation> leaves,
                                     std::vector<MultiLeafPred> multi,
@@ -362,6 +503,7 @@ Relation ExecuteFromOrderInnerJoins(PlannerState& st,
     std::vector<ExprAst> join_residuals;
     std::set<size_t> next_set = joined_set;
     next_set.insert(best_leaf);
+    auto& leaf = leaves[best_leaf];
     for (auto& pi : multi) {
       if (pi.consumed) continue;
       ExprAst l, r;
@@ -376,7 +518,13 @@ Relation ExecuteFromOrderInnerJoins(PlannerState& st,
         pi.consumed = true;
       }
     }
-    current = ExecuteInnerJoinPair(st, std::move(current), std::move(leaves[best_leaf]), eqs, join_residuals);
+    const auto& columns = current.columns;
+    const auto key_may_overflow = [&](const auto& eq) { return MayOverflow(columns, BindExpr(st, eq.first, columns).expr); };
+    if (KeepLeft(st, current.query, leaf.query, JoinType::Inner) && !MayOverflow(current.query) && std::ranges::none_of(eqs, key_may_overflow)) {
+      for (auto& [l, r] : eqs) std::swap(l, r);
+      std::swap(current, leaf);
+    }
+    current = ExecuteInnerJoinPair(st, std::move(current), std::move(leaf), eqs, join_residuals);
     joined_set = std::move(next_set);
     used[best_leaf] = true;
   }
@@ -417,7 +565,8 @@ std::vector<OrLeafFilters> ExtractOrLeafFilters(PlannerState& st,
         if (deps.size() != 1 || *deps.begin() != leaf) continue;
         auto cb = CoerceTo(st, BindExpr(st, *c, leaves[leaf].columns, nullptr, nullptr, Type::Boolean),
                            Type::Boolean, c->pos);
-        if (!IsNonThrowingBound(leaves[leaf].columns, cb.expr)) continue;
+        // The join tests the whole OR again. A text for each row of the table can cost more than that.
+        if (!IsNonThrowingBound(leaves[leaf].columns, cb.expr) || ComputesText(leaves[leaf].columns, cb.expr)) continue;
         per_arm[a].push_back(c);
       }
       if (per_arm[a].empty()) {
@@ -636,14 +785,41 @@ Relation OrderAndExecuteInnerJoins(PlannerState& st,
   }
   // For two tables without a condition, their sizes tell enough.
   const auto filtered = [](const QueryStats& leaf) { return leaf.rows < leaf.base_rows; };
-  if (rows_of_all >= static_cast<double>(RowsWorthALook().load(std::memory_order_relaxed)) && (n > 2 || std::ranges::any_of(leaf_stats, filtered)))
+  double largest = 0.0, second = 0.0;
+  bool in_memory = false;
+  for (const auto& leaf : leaf_stats) {
+    in_memory |= !leaf.has_parquet_probe;
+    second = std::max(second, std::min(largest, leaf.base_rows));
+    largest = std::max(largest, leaf.base_rows);
+  }
+  const bool many_rows = rows_of_all >= static_cast<double>(RowsWorthALook().load(std::memory_order_relaxed));
+  if (n > 2 ? many_rows || (in_memory && largest * second >= kPairsWorthALook) : many_rows && std::ranges::any_of(leaf_stats, filtered)) {
     for (size_t i = 0; i < n; ++i) leaf_stats[i] = EstimateQueryStats(leaves[i].query, compared[i], true);
+  }
+  // To look into a file takes longer. If only one table is large, the join keeps the others anyway.
+  const auto large = [least = static_cast<double>(RowsWorthAFileLook().load(std::memory_order_relaxed))](const QueryStats& leaf) { return leaf.rows_to_read >= least; };
+  if (std::ranges::count_if(leaf_stats, large) >= 2)
+    for (size_t i = 0; i < n; ++i) {
+      if (!leaf_stats[i].has_parquet_probe || !filtered(leaf_stats[i]) || !large(leaf_stats[i])) continue;
+      leaf_stats[i] = EstimateQueryStats(leaves[i].query, compared[i], true, &st.statement.file_looks);
+      if (leaf_stats[i].seen.first) leaves[i].query = detail::QueryAccess::WithSeen(leaves[i].query, leaf_stats[i].seen);
+    }
+  // The number of values of a column, if somebody has counted them. Otherwise it is a guess, as for the key of a grouping.
+  const auto counted = [&](size_t leaf, size_t col_idx) {
+    auto values = LookupLeafColMost(leaves[leaf], leaf_stats[leaf], col_idx);
+    if (values) *values = std::min(*values, LookupLeafColNdv(leaves[leaf], leaf_stats[leaf], col_idx).value_or(*values));
+    return values;
+  };
 
   for (auto& ec : equiv_classes) {
     double ec_min_domain = std::numeric_limits<double>::infinity();
     for (auto& m : ec.members) {
       m.ndv = LookupLeafColNdv(leaves[m.leaf], leaf_stats[m.leaf], m.col_idx);
       m.range = LookupLeafColRange(leaves[m.leaf], leaf_stats[m.leaf], m.col_idx);
+      const auto field = LeafField(leaves[m.leaf], m.col_idx);
+      m.repeats = field < leaf_stats[m.leaf].col_run.size() && leaf_stats[m.leaf].col_run[field].value_or(1.0) > 1.1;
+    }
+    for (const auto& m : ec.members) {
       const double dom = m.ndv.value_or(std::max(1.0, leaf_stats[m.leaf].base_rows));
       ec_min_domain = std::min(ec_min_domain, dom);
     }
@@ -655,6 +831,16 @@ Relation OrderAndExecuteInnerJoins(PlannerState& st,
         if (!m.ndv) m.ndv = std::max(1.0, ec_min_domain);
       }
     }
+    // As in NdvOfKeys. And a column of which nobody knows anything has no more values than one that it is compared with.
+    std::optional<double> fewest;
+    for (auto& m : ec.members)
+      if (const auto values = counted(m.leaf, m.col_idx)) {
+        m.ndv = std::min(*values, m.ndv.value_or(*values));
+        fewest = std::min(*values, fewest.value_or(*values));
+      }
+    for (auto& m : ec.members)
+      if (fewest && !counted(m.leaf, m.col_idx)) m.ndv = fewest;
+    ec.counted = fewest.has_value();
   }
 
   // 3. Classify remaining predicates into direct equalities vs residuals.
@@ -692,6 +878,12 @@ Relation OrderAndExecuteInnerJoins(PlannerState& st,
       de.rhs = c1;
       if (c0) de.lhs_ndv = LookupLeafColNdv(leaves[c0->leaf], leaf_stats[c0->leaf], c0->col_idx);
       if (c1) de.rhs_ndv = LookupLeafColNdv(leaves[c1->leaf], leaf_stats[c1->leaf], c1->col_idx);
+      if (c0 && c1)
+        std::tie(de.lhs_ndv, de.rhs_ndv) = NdvOfKeys(leaf_stats[c0->leaf], LeafField(leaves[c0->leaf], c0->col_idx),
+                                                     leaf_stats[c1->leaf], LeafField(leaves[c1->leaf], c1->col_idx));
+      const auto values0 = c0 ? counted(c0->leaf, c0->col_idx) : std::nullopt, values1 = c1 ? counted(c1->leaf, c1->col_idx) : std::nullopt;
+      if (values0.has_value() != values1.has_value()) de.lhs_ndv = de.rhs_ndv = values0 ? values0 : values1;
+      de.counted = values0 || values1;
       direct_eqs.push_back(de);
     } else if (!pi.synthetic_key_only) {
       ResidualInfo ri;
@@ -701,6 +893,15 @@ Relation OrderAndExecuteInnerJoins(PlannerState& st,
       }
       residuals.push_back(ri);
     }
+  }
+
+  // Of an equality of which nobody knows anything, a tenth of all pairs is left, as of a comparison with a constant. If each value counted
+  // as unique, the join that makes billions of pairs would look like the smallest one.
+  if (std::ranges::any_of(equiv_classes, &EquivClass::counted) || std::ranges::any_of(direct_eqs, &DirectEq::counted)) {
+    for (auto& ec : equiv_classes)
+      if (!ec.counted) for (auto& m : ec.members) m.ndv = kUnknownValues;
+    for (auto& de : direct_eqs)
+      if (!de.counted) de.lhs_ndv = de.rhs_ndv = kUnknownValues;
   }
 
   // For each set of columns that is unique in a leaf: the leaves that each of its columns is compared with.
@@ -876,10 +1077,11 @@ Relation OrderAndExecuteInnerJoins(PlannerState& st,
         if (leaf.looked_at && filtered(leaf)) with_condition |= uint32_t{1} << li;
       }
       // What a row costs on the side that a join keeps.
-      const auto cost_to_keep = [&](uint32_t side, const DpEntry& kept, const std::optional<Range>& keys, double probe_rows) {
-        if (!keys || !std::has_single_bit(side) || !(side & looked_at)) return kBuildCost;
+      const auto cost_to_keep = [&](uint32_t side, const DpEntry& kept, const std::optional<Range>& keys, bool repeats, double probe_rows) {
+        // The lines of orders can have as many rows as there are places between the first and the last order, and still leave most of these empty.
+        if (!keys || repeats || !std::has_single_bit(side) || !(side & looked_at)) return kBuildCost;
         const double places = keys->second - keys->first + 1.0;
-        // With as many rows as places, hardly any key is there twice. The rest is what the join asks.
+        // With as many rows as places, hardly any key is there twice then. The rest is what the join asks.
         const bool array = kept.base_rows >= 0.9 * places && kept.base_rows <= 1.1 * places &&
                            (places <= 2.0 * kept.rows || 4.0 * places <= std::min(probe_rows, kMaxArrayBytes));
         return array ? kArrayBuildCost : kBuildCost;
@@ -899,6 +1101,7 @@ Relation OrderAndExecuteInnerJoins(PlannerState& st,
         key_ndvs.clear();
         double part1 = 1.0, part2 = 1.0;
         std::optional<Range> range1, range2;
+        bool repeats1 = false, repeats2 = false;
         for (const auto& ec : equiv_classes) {
           if ((ec.leaf_mask & g1) && (ec.leaf_mask & g2)) {
             SideKey key1, key2;
@@ -906,6 +1109,7 @@ Relation OrderAndExecuteInnerJoins(PlannerState& st,
               const bool first = g1 & (uint32_t{1} << m.leaf);
               if (!first && !(g2 & (uint32_t{1} << m.leaf))) continue;
               auto& key = first ? key1 : key2;
+              (first ? repeats1 : repeats2) |= m.repeats;
               if (!key.ndv) key = {m.ndv, m.range};
               else if (in_shared_range) key.Narrow(m.range);
             }
@@ -931,6 +1135,14 @@ Relation OrderAndExecuteInnerJoins(PlannerState& st,
         out.valid = true;
         out.rows = est.rows;
         out.base_rows = est.base_rows;
+        // Each row meets at most one on a side whose keys are unique, and none if a condition has dropped that one.
+        const bool one1 = meets_one(g1, g2), one2 = meets_one(g2, g1);
+        const auto at_most_one = [&](const DpEntry& all, const DpEntry& unique) {
+          out.rows = std::min(out.rows, std::max(1.0, all.rows * unique.rows / std::max(1.0, unique.base_rows)));
+          out.base_rows = std::min(out.base_rows, all.base_rows);
+        };
+        if (one1) at_most_one(B, P);
+        if (one2) at_most_one(P, B);
         out.filtered = std::min(1.0, P.filtered / part1) * std::min(1.0, B.filtered / part2);
         const uint32_t gunion = g1 | g2;
         for (const auto& ri : residuals) {
@@ -939,10 +1151,10 @@ Relation OrderAndExecuteInnerJoins(PlannerState& st,
             if (out.rows > 0.0) out.rows = std::max(1.0, out.rows * kResidualSel);
           }
         }
-        out.bounded = P.bounded && B.bounded && (meets_one(g1, g2) || meets_one(g2, g1));
+        out.bounded = P.bounded && B.bounded && (one1 || one2);
         if (key_ndvs.size() == 1) {
-          out.keep_first = cost_to_keep(s1, P, range1, B.rows);
-          out.keep_second = cost_to_keep(s2, B, range2, P.rows);
+          out.keep_first = cost_to_keep(s1, P, range1, repeats1, B.rows);
+          out.keep_second = cost_to_keep(s2, B, range2, repeats2, P.rows);
         }
         return out;
       };

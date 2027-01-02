@@ -18,7 +18,9 @@
 #include "active_statement.h"
 #include "plan_work.h"
 #include "sql/ast.h"
+#include "sql/cardinality.h"
 #include "sql/catalog.h"
+#include "sql/information_schema.h"
 #include "sql/host_write.h"
 #include "sql/types.h"
 #include "stack_guard.h"
@@ -27,6 +29,7 @@
 namespace quixote::detail {
 class ScanPlan;
 struct UnreadColumn;
+using UnreadColumns = std::vector<UnreadColumn>;
 }
 
 namespace quixote::sql {
@@ -43,6 +46,7 @@ constexpr size_t kMaxPlannedSelects = 20'000;
 constexpr size_t kMaxExpandedColumns = size_t{1} << 20;
 inline thread_local size_t sql_max_expanded_columns = kMaxExpandedColumns;
 
+struct Untyped;
 struct ColumnRef {
   std::string qualifier;         // display table/alias name
   std::string folded_qualifier;  // ASCII lowercase qualifier
@@ -64,6 +68,12 @@ struct ColumnRef {
   // A second name for the column before it. Queries can use it like any other, but no star
   // shows it and no NATURAL JOIN joins on it.
   bool second_name = false;
+  // For one with `untyped_null`: nobody has to compute it. Otherwise it is a CASE or the like, whose condition can fail, and what
+  // gives it a type still has to read it. See BareNullOf.
+  bool plain_null = false;
+  // The parts of a list, struct or map without a type of their own. Set operations give them that of the other arm, and nothing else
+  // asks for them: for a function such a part is an INTEGER.
+  std::shared_ptr<const Untyped> untyped_parts;
   // For a column whose type Quixote does not have: that type, and the error for a query that needs it. A name stands for it
   // like for any other column. In the query it is an Op::Unreadable, which fails when the query runs, if a check is missing.
   std::shared_ptr<const detail::UnreadColumn> unreadable;
@@ -164,7 +174,7 @@ struct KeyJoin {
 // Which parts of a list, struct or map have no type of their own yet: the elements of [] and [NULL], or the
 // field of {'a': NULL}. Their type says INTEGER until another value or a CAST decides.
 struct Untyped {
-  std::vector<size_t> params;  // of a part without a type: the parameters that would take it
+  std::vector<size_t> params;  // the parameters that would take the type of this part, if it has none or if parts of it have none
   // Of a value that has such parts: those, by the name of the field, or "" for the elements of a list, or "key" and
   // "value" for those of a map.
   std::vector<std::pair<std::string, std::shared_ptr<const Untyped>>> parts;
@@ -186,6 +196,7 @@ struct BoundVal {
   // bits is a DECIMAL(p, 0) too, and `//` has to tell them apart: that of a declared DECIMAL is a DOUBLE, as in DuckDB.
   // For a list, a map or a struct it says the same of what is in it.
   bool whole = false;
+  bool null_column = false;  // An untyped NULL that is a column. See KeepColumnType.
 };
 
 // Whether `//` takes a value of the type for a whole number, if it takes one, and so what is in a list, a map or a struct.
@@ -197,12 +208,13 @@ struct CteEntry {
   Query query;
   std::vector<std::string> output_names;  // display column names
   std::vector<bool> untyped_nulls;        // bare NULL columns (see ColumnRef::untyped_null)
+  std::vector<bool> plain_nulls;          // see ColumnRef::plain_null
+  std::vector<std::shared_ptr<const Untyped>> untyped_parts;  // see ColumnRef::untyped_parts
   std::vector<bool> whole;                // see ColumnRef::whole
   std::vector<std::vector<size_t>> untyped_param_lists;
 };
 
 struct AggBinding {
-  std::string signature;   // of `ast`, to find it
   ExprAst ast;             // to compute equal aggregates once
   std::string physical;    // "__aggN"
   Expr agg_expr;           // pure Quixote aggregate expression (already aliased to physical)
@@ -216,6 +228,7 @@ struct AggBinding {
 
 struct WindowBinding {
   ExprAst key_ast;         // structural key for deduplicating identical window calls
+  size_t signature = 0;    // the hash of that of `key_ast`
   std::string physical;    // "__winN"
   Expr win_expr;           // pure Quixote window expression (already aliased to physical)
   Type result_type = Type::Int64;
@@ -244,6 +257,7 @@ struct GroupEnv {
   };
   std::vector<GroupKeyEntry> keys;
   std::vector<AggBinding> aggs;
+  std::unordered_multimap<std::string, size_t> places;  // in `aggs`, by the signature of each `ast`
   bool active = false;          // true when binding post-aggregate expressions (HAVING / SELECT / ORDER BY)
   bool collect_aggs = false;    // true during aggregate extraction pass
   bool allow_bare_cols = false; // false inside post-agg expressions unless matched to a group key
@@ -257,16 +271,35 @@ struct OuterContext {
 
 struct PlannedSelect;
 
+// The files that each path or pattern of a statement stands for, the scans it has opened,
+// and metadata-only schemas inspected for catalog views without retaining open file handles.
+struct StatementFileCache {
+  struct Inspected {
+    enum class Status : uint8_t { Ok, FailedNoFallback, FailedFallback, FailedConflict };
+    Schema schema;
+    std::shared_ptr<const detail::UnreadColumns> unread;
+    Status status = Status::Ok;
+  };
+  std::map<std::pair<std::string, std::string>, std::vector<std::string>> lists;
+  std::map<std::tuple<std::string, std::vector<std::string>, detail::FileScanOptions>, std::shared_ptr<detail::ScanPlan>> scans;
+  std::map<std::tuple<std::string, std::vector<std::string>, detail::FileScanOptions>, Inspected> schemas;
+};
+
 // What a statement reads once, however often it or a part of it is planned: INSERT plans its source twice, and
 // so does a statement whose parameters get their types. It ends with the last planning. The statement itself
 // lives until it has run, and the snapshot would keep dropped tables in memory for that long.
 struct StatementState {
+  FileLooks file_looks;  // All passes of the planner share what one has seen.
   // `ast` is null if nobody wrote the statement. `time_us` is its time, or now.
   StatementState(const detail::ActiveStatement& active, const StatementAst* ast, std::optional<int64_t> time_us = {});
   // For a text in another language that is planned as a whole.
   StatementState(const detail::ActiveStatement& active, std::shared_ptr<const SqlText> text);
-  StatementState(const detail::ActiveStatement& active, const StatementAst* ast, detail::CatalogSnapshot catalog)
-      : StatementState(active, ast ? ast->text : nullptr, ast ? ast->source_text.size() : 0, std::move(catalog), {}) {}
+  StatementState(const detail::ActiveStatement& active, const StatementAst* ast, detail::CatalogSnapshot catalog,
+                 StatementFileCache* shared_files = nullptr, bool metadata_only_scan = false)
+      : StatementState(active, ast ? ast->text : nullptr, ast ? ast->source_text.size() : 0, std::move(catalog), {}) {
+    if (shared_files) files = shared_files;
+    metadata_only = metadata_only_scan;
+  }
   StatementState(const StatementState&) = delete;
   StatementState& operator=(const StatementState&) = delete;
   ~StatementState();
@@ -292,13 +325,10 @@ struct StatementState {
   // For a statement that writes to a catalog of the host. It ends the transaction, so it cannot share the one of a
   // statement around it. Comes before it reads anything.
   void ReadAlone() noexcept;
-  // What registering files has left for the first statement that reads any.
-  std::unique_ptr<detail::OpenedFilesMap> left_open;
-  // The files that each path or pattern of the statement stands for, and the scans it has opened, by format. A statement
-  // or a part of it can be planned several times, and what one plan has found has to hold for the next. Opening a file
-  // also parses its footer, so all references share the immutable scan.
-  std::map<std::pair<std::string, std::string>, std::vector<std::string>> file_lists;
-  std::map<std::tuple<std::string, std::vector<std::string>, detail::FileScanOptions>, std::shared_ptr<detail::ScanPlan>> file_scans;
+  // Shared with nested metadata-only view resolution so table and view inspection see one file cache.
+  StatementFileCache* files = &own_files_;
+  // When true, file scans extract schema/unread metadata into `files->schemas` and release file handles immediately.
+  bool metadata_only = false;
 
  private:
   StatementState(const detail::ActiveStatement& active, std::shared_ptr<const SqlText> text, size_t text_size,
@@ -307,6 +337,7 @@ struct StatementState {
   const bool given_time_;
   detail::StatementReads own_reads_;
   detail::StatementReads* previous_reads_;
+  StatementFileCache own_files_;
 };
 
 struct PlannerState {
@@ -388,6 +419,8 @@ struct PlannerState {
   // Optional parameter type inference sink (non-null only during InferParameterTypes).
   // Records every distinct candidate constraint type seen for each parameter in encounter order.
   std::vector<std::vector<Type>>* inferred_params = nullptr;
+  // True across every pass of RunInferencePass, including bound-placeholder retries.
+  bool inferring_types = false;
   // Already-bound parameters supplied during partial inference (e.g. non-null columns
   // alongside Arrow NULL columns in ADBC, so bound read_parquet(?) paths can resolve schemas).
   const std::vector<std::optional<BoundParam>>* known_params = nullptr;
@@ -395,14 +428,23 @@ struct PlannerState {
   // PlanForTypes probes a second placeholder type to distinguish real Int32 constraints
   // from placeholder artifacts across arbitrary expressions and composite types.
   Type placeholder_type = Type::Int32;
+  // Per-SELECT filter and LIMIT hints for information_schema.* references in FROM.
+  std::unordered_map<const TableRefAst*, InformationSchemaHint> info_schema_hints;
   // INSERT destination column types (Tier 2, applied after Tier 1 constraints and before
   // Tier 3 generic defaults).
   std::vector<std::optional<Type>> inferred_insert_types;
   // Generic fallback types (Tier 3, e.g. from IS NULL or bare SELECT items).
   std::vector<std::optional<Type>> inferred_param_defaults;
+  // Whether what is known of one parameter can say something of another one. They have to fit each other, as in coalesce($1, $2), or are
+  // inside of lists and structs, which can meet later.
+  bool types_depend = false;
+  // Whether a value is looked up in a list and neither has a type. INTEGER is a guess for both then, or certain with `settle_elements`.
+  bool open_elements = false;
+  bool settle_elements = false;
   // Monotonic counter incremented whenever an unbound parameter (or an untyped-null
   // column/key/aggregate flowing from one) is bound during inference, or one that is unknown.
   uint64_t param_refs_seen = 0;
+  size_t last_column = 0;  // where PhysicalIn found the one before
   // BoundVal::whole for all the parts, so far, that the value being bound can come from. None if it has none, as for a
   // literal that is made without binding its parts. Such a value is not whole unless something says so.
   std::optional<bool> whole_parts;
@@ -575,6 +617,9 @@ bool IsStandaloneExpr(const ExprAst& ast, bool no_columns = false, int64_t own_e
 // With `cols`, two spellings of one of those columns or of a field are equal, as `k` and `t.k` can be,
 // or `s.a` and `(s).a`.
 bool AstStructurallyEqual(const ExprAst& a, const ExprAst& b, const std::vector<ColumnRef>* cols = nullptr);
+// The column that `ast` reads and the fields it takes of it, so that t.s.a, s.a, (s).a and s['a'] give the
+// same. Empty for any other expression. Two expressions that have one are equal if it is the same.
+std::vector<std::string> ColumnPath(const ExprAst& ast, const std::vector<ColumnRef>& cols);
 // A text to find an expression among many. Equal ones have the same. Others can have it too, so AstStructurallyEqual has
 // to decide on each hit.
 std::string AstSignature(const ExprAst& a);
@@ -672,6 +717,8 @@ BoundVal DefaultUntypedNull(PlannerState& st, BoundVal val, Type fallback);
 // Retypes untyped-null result leaves inside compound conditionals while preserving
 // any conditions/operands (e.g. CASE WHEN 1 % 0 = 0 THEN NULL ELSE NULL END).
 Expr RewriteUntypedNullExpr(Expr expr, Type target);
+// A column with `untyped_null` as an expression without a type. It reads the column, unless nobody has to compute that.
+Expr BareNullOf(const ColumnRef& column);
 bool IsPureUntypedNullExpr(const Expr& expr);
 // Joins the terms of a long AND, OR or concatenation into a tree of little depth.
 Expr FoldBalanced(std::vector<Expr> terms, Expr (Expr::*join)(Expr) const);
@@ -699,6 +746,11 @@ struct LookupInput {
   std::set<std::string> keys;
 };
 std::optional<LookupInput> MatchLookupInput(const Relation& inner, const Relation& outer, const GroupEnv& group);
+
+// The statement with a number in the place of each parameter and expression after LIMIT, OFFSET and FETCH. Nothing if it has none of
+// these. Everything that looks at a limit then finds it as if it were written there.
+std::optional<StatementAst> WithLimits(StatementState& statement, const Session& session, const StatementAst& stmt,
+                                       const std::vector<BoundParam>& params);
 
 // Query planner (implemented in planner.cc):
 Relation PlanQuery(PlannerState& st, const QueryAst& ast, const Relation* aggregate_parent = nullptr);
@@ -810,6 +862,24 @@ auto PlanWithSubqueries(PlannerState& st, const SelectAst& part, const Plan& pla
     }
   }
 }
+
+// Scoped planner hints for information_schema.* catalog/schema/table pushdown.
+class InfoSchemaHintsScope {
+ public:
+  InfoSchemaHintsScope(PlannerState& st, const SelectAst& sel, const std::vector<OrderAst>& order_by,
+                       std::optional<uint64_t> limit, uint64_t offset);
+  InfoSchemaHintsScope(PlannerState& st, const TableRefAst& from, const std::vector<ExprAst>& preds);
+  ~InfoSchemaHintsScope();
+  InfoSchemaHintsScope(const InfoSchemaHintsScope&) = delete;
+  InfoSchemaHintsScope& operator=(const InfoSchemaHintsScope&) = delete;
+
+ private:
+  void Init(const TableRefAst& from, const std::vector<const ExprAst*>& where_conjuncts,
+            const SelectAst* sel, const std::vector<OrderAst>* order_by,
+            std::optional<uint64_t> limit, uint64_t offset);
+  PlannerState& st_;
+  std::vector<std::pair<const TableRefAst*, std::optional<InformationSchemaHint>>> saved_;
+};
 
 // While a subquery is planned: the columns of the query around it, for the error above.
 class OuterScope {
@@ -1080,6 +1150,8 @@ Relation PlanUnnestJoin(PlannerState& st, const TableRefAst& join, const TableRe
                         std::vector<ExprAst>& above);
 // A table that is planned already, and `ref` with its first table replaced by another one.
 std::shared_ptr<TableRefAst> PlannedTable(Relation rel, Position pos);
+// The result of SUMMARIZE over these rows.
+Relation PlanSummary(PlannerState& st, Relation rows, Position pos);
 std::shared_ptr<TableRefAst> WithFirstTable(const TableRefAst& ref, std::shared_ptr<TableRefAst> table);
 
 // range and generate_series in FROM, or nullopt for another table function (series.cc).
@@ -1090,7 +1162,7 @@ std::optional<BoundVal> BindSeriesList(PlannerState& st, const std::string& name
                                        GroupEnv* group_env, std::vector<WindowBinding>* windows);
 
 // Helper to coerce BoundVal to target type (handling untyped NULL and string/date literals).
-BoundVal CoerceTo(PlannerState& st, BoundVal val, Type target, Position pos);
+BoundVal CoerceTo(PlannerState& st, BoundVal val, Type target, Position pos, const std::shared_ptr<const Untyped>& open = nullptr);
 BoundVal ElementOf(const BoundVal& list, Expr value);
 // The value itself instead of an expression of constants. One that fails stays, to fail when its row is read.
 BoundVal FoldConstantVal(PlannerState& st, BoundVal val);
@@ -1107,9 +1179,14 @@ std::pair<BoundVal, BoundVal> UnifyPair(PlannerState& st, BoundVal a, BoundVal b
 // `untyped` receives the parts of the result that still have no type.
 std::optional<Type> CommonResultType(std::span<const std::pair<const BoundVal*, Position>> vals,
                                      std::shared_ptr<const Untyped>* untyped = nullptr);
-BoundVal CastTo(PlannerState& st, BoundVal val, Type target, Position pos, bool try_cast);
+// `open`: the parts of `target` that nothing has decided yet. They say nothing about a parameter.
+BoundVal CastTo(PlannerState& st, BoundVal val, Type target, Position pos, bool try_cast, const std::shared_ptr<const Untyped>& open = nullptr);
+// The parameters among the parts without a type get the types that these have in `type`. Not those in parts that are still `open`.
+void RecordUntypedParams(PlannerState& st, const std::shared_ptr<const Untyped>& untyped, const Type& type, const std::shared_ptr<const Untyped>& open = nullptr);
 
 // Helper to determine the Quixote output type of a bound expression on a given column scope.
+// Those of `cols` that `expr` reads, to bind it alone. A wide table has thousands, and a query can have an expression for each. Few are all there.
+Schema ColumnsFor(const std::vector<ColumnRef>& cols, const Expr& expr);
 Type InferExprType(const std::vector<ColumnRef>& cols, const Expr& expr);
 
 }  // namespace quixote::sql

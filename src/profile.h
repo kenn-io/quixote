@@ -12,7 +12,8 @@ template<class F> void VisitProfileMetrics(const OperatorProfile& p, F emit) {
 #define FIELD(x) emit(#x, p.x)
   FIELD(rows_in); FIELD(rows_out); FIELD(batches_in); FIELD(batches_out);
   FIELD(wall_ns); FIELD(cpu_ns); FIELD(io_reads); FIELD(io_bytes); FIELD(io_ns);
-  FIELD(row_groups_total); FIELD(row_groups_pruned); FIELD(pages_total); FIELD(pages_pruned);
+  FIELD(row_groups_total); FIELD(row_groups_pruned); FIELD(bloom_filter_row_groups_pruned); FIELD(bloom_filters_omitted);
+  FIELD(pages_total); FIELD(pages_pruned);
   FIELD(runtime_filter_rows_in); FIELD(runtime_filter_rows_pruned);
   FIELD(build_rows); FIELD(probe_rows); FIELD(build_ns); FIELD(probe_ns); FIELD(spill_bytes_written); FIELD(spill_bytes_read);
   FIELD(spill_ns); FIELD(peak_working_bytes); FIELD(start_ns); FIELD(end_ns);
@@ -22,7 +23,7 @@ template<class F> void VisitProfileMetrics(const QueryProfile& p, F emit) {
 #define FIELD(x) emit(#x, p.x)
   FIELD(total_wall_ns); FIELD(total_cpu_ns); FIELD(start_unix_ns); FIELD(peak_working_bytes);
   FIELD(peak_reserved_bytes); FIELD(peak_spilled_bytes); FIELD(total_spilled_bytes); FIELD(memory_limit);
-  FIELD(cpu_threads); FIELD(io_threads); FIELD(spans_dropped);
+  FIELD(cpu_threads); FIELD(io_threads); FIELD(query_threads); FIELD(estimated_cpu_ns); FIELD(spans_dropped);
 #undef FIELD
 }
 template<class F> void VisitProfileMetrics(const TraceSpan& p, F emit) {
@@ -74,7 +75,8 @@ class ProfileScope {
 };
 class QueryProfiler {
  public:
-  QueryProfiler(std::shared_ptr<MemoryLedger> ledger, size_t cpu_threads, size_t io_threads);
+  QueryProfiler(std::shared_ptr<MemoryLedger> ledger, size_t cpu_threads, size_t io_threads, size_t query_threads,
+                std::optional<double> estimated_seconds);
   uint64_t Reservation(uint64_t plan, uint64_t limit) const;
   void Admit(const std::shared_ptr<QueryBudget>& budget);
   // The query has got more. Under the mutex of the ledger.

@@ -41,6 +41,8 @@ class StringPool {
     return pool;
   }
   uint32_t tag_mask_for_test() const { return tag_mask_; }
+  // Another pool on the same resources.
+  StringPool Empty() const { return {blocks_.get_allocator().resource(), pages_.get_allocator().resource()}; }
   int64_t Intern(std::string_view text) { return Intern(text, HashText(text)); }
   // `hash` is HashText(text), already computed by the caller.
   int64_t Intern(std::string_view text, size_t hash) {
@@ -71,6 +73,8 @@ class StringPool {
     return -1;
   }
   int64_t Append(std::string_view text, size_t hash);
+  // The same for many strings whose IDs nobody needs. With a large pool it loads their places ahead.
+  void InternAll(std::span<const std::string_view> texts, std::span<const uint64_t> hashes);
   int64_t Intern(const StringPool& other, size_t id) { return Intern(other.Get(id), other.HashOf(id)); }
   // Interning a string of another pool misses the cache three times: on the
   // other pool's entry, on the string's bytes and on the slot here. A caller
@@ -95,11 +99,22 @@ class StringPool {
   }
   std::string_view Get(size_t id) const { return View(At(id)); }
   size_t size() const { return size_; }
-  // The bytes of its longest string.
+  // The bytes of its longest string, and of all of them.
   size_t longest() const { return longest_; }
+  size_t bytes() const { return bytes_; }
   size_t HashOf(size_t id) const { return At(id).hash; }
   // The most that adding `count` strings can allocate at once beside their text.
   size_t GrowthBytes(size_t count) const;
+  // What the blocks of its strings take, with the ends that stay empty. Another pool that gets the same strings takes about as much.
+  size_t BlockBytes() const { return block_bytes_; }
+  // What so many more bytes of strings take, if as much stays empty at the ends of blocks as so far. The last one can still fill.
+  uint64_t TextGrowthBytes(uint64_t text_bytes) const {
+    if (!bytes_) return text_bytes;
+    const auto taken = block_bytes_ - (blocks_.back().size() - block_used_);
+    return static_cast<uint64_t>(static_cast<double>(text_bytes) * static_cast<double>(taken) / static_cast<double>(bytes_));
+  }
+  static constexpr size_t kFirstBlock = 1024, kLastBlock = size_t{1} << 16;  // A string of more than half of that has a block of its own.
+
  private:
   struct Entry {
     size_t hash;
@@ -117,13 +132,13 @@ class StringPool {
   // its entries or keeping room for twice as many distinct strings.
   static constexpr size_t kPageSize = 4096;
   const Entry& At(size_t id) const { return pages_[id / kPageSize][id % kPageSize]; }
-  static constexpr size_t kFirstBlock = 1024, kLastBlock = size_t{1} << 16;
   Entry Copy(std::string_view text, size_t hash);
   int64_t Insert(std::string_view text, size_t hash, size_t slot);
   void Grow();
 
   std::pmr::vector<std::pmr::vector<char>> blocks_;
   size_t block_used_ = 0;  // Bytes written in the last block.
+  size_t block_bytes_ = 0;
   // One more than the ID, or zero. Keep a hash byte in the high bits until
   // the IDs need them. A mismatch saves a load of the entry on collisions.
   // Appended strings have no slot.
@@ -131,7 +146,7 @@ class StringPool {
   std::pmr::vector<uint32_t> slots_;
   std::pmr::vector<std::pmr::vector<Entry>> pages_;
   size_t size_ = 0;
-  size_t longest_ = 0;
+  size_t longest_ = 0, bytes_ = 0;
   size_t indexed_ = 0;
 };
 struct Moments { double mean, m2; };
@@ -272,10 +287,12 @@ Column GatherColumn(const std::shared_ptr<QueryBudget>&, const Field&, const Col
                     std::span<const uint32_t> selection, bool preserve_storage = false);
 // `checked` if the input is a part of a table or comes from a stage of the query, so that nobody has to check its
 // offsets again.
+// With `takes_numbers`, texts can stay the numbers of dictionary entries although the batch leaves the engine: see StoreTexts.
 Batch Project(const std::shared_ptr<QueryBudget>& budget, BudgetResource* resource,
     KernelScratch& scratch, const BoundPlan& plan, std::span<const Column> input,
     uint64_t begin, uint64_t count, Selection selection, bool preserve_storage = false,
-    std::optional<Column> row_positions = {}, bool checked = false);
+    std::optional<Column> row_positions = {}, bool checked = false,
+    bool takes_numbers = false);
 // A scalar collection can use a contiguous input range directly. Otherwise
 // the workers fill a buffer, or the merge does if the size is not known yet.
 struct CollectedColumn {
@@ -295,6 +312,9 @@ Batch Reduce(const std::shared_ptr<QueryBudget>& budget,
     const QueryState* query = nullptr, std::span<CollectedColumn> collected = {});
 void AccumulateGroups(KernelScratch&, const BoundPlan&, std::span<const Column>,
     uint64_t begin, uint64_t count, Selection, GroupState&);
+// For the functions of GroupState that map three or four keys, or tuples to count: makes a table from the dictionary entries of each text
+// key that comes as their numbers to the strings of the groups, and offers what is known of short texts to the others.
+void PrepareTexts(const KernelScratch&, const BoundPlan&, std::span<const Column>, size_t rows, GroupState&);
 // Rows for a count of distinct tuples: the keys of the count, and one or zero
 // for each tuple.
 Batch ReduceTuples(const std::shared_ptr<QueryBudget>&, BudgetResource*, const BoundPlan& count_plan,

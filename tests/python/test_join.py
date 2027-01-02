@@ -158,6 +158,28 @@ def test_decimal_and_date_key_payloads_and_arrow_metadata():
     assert result["d_r"].to_pylist() == batch["d"].to_pylist()
 
 
+@pytest.mark.parametrize("tables", ["a LEFT JOIN b ON a.k = b.k", "b RIGHT JOIN a ON a.k = b.k", "a LEFT JOIN b USING (k)", "b RIGHT JOIN a USING (k)"])
+def test_columns_of_rows_without_a_match_keep_their_metadata(tables):
+    """Such a join is planned as an anti join, and the columns of b are NULLs from nowhere then."""
+    here = pa.schema([pa.field("k", pa.int64(), nullable=False, metadata={"id": "left"}), pa.field("x", pa.float64(), metadata={"unit": "m"})], metadata={"table": "a"})
+    there = pa.schema([
+        pa.field("k", pa.int64(), nullable=False, metadata={"id": "right"}),
+        pa.field("y", pa.int32(), nullable=False, metadata={"unit": "s"}),
+        pa.field("plain", pa.string()),
+        pa.field("s", pa.struct([pa.field("f", pa.int64(), metadata={"unit": "kg"})]), metadata={"note": "struct"}),
+    ], metadata={"table": "b"})
+    with make_runtime(cpu_threads=1) as runtime, qe.Session(runtime) as session:
+        session.register("a", pa.table([[1, 2], [0.5, 1.5]], schema=here))
+        session.register("b", pa.table([[1, 3], [7, 8], ["t", "u"], [{"f": 3}, {"f": 4}]], schema=there))
+        query = session.sql(f"SELECT * FROM {tables} WHERE b.k IS NULL")
+        assert "anti join" in query.explain()
+        alone = pa.table(query.collect())
+        joined = pa.table(session.sql(f"SELECT * FROM {tables}").collect())
+    assert alone.schema.equals(joined.schema, check_metadata=True)
+    assert alone.schema.field("y").metadata == {b"unit": b"s"} and alone.schema.field("y").nullable
+    assert alone.num_rows == 1 and alone["y"].null_count == alone["s"].null_count == 1 and alone["x"].to_pylist() == [1.5]
+
+
 @pytest.mark.parametrize("precision", [9, 18])
 def test_parquet_narrow_decimal_join_and_sink(tmp_path, precision):
     import os
@@ -229,14 +251,14 @@ def test_shared_replay_with_spillable_probe(tmp_path, limit, spills):
     build = pa.record_batch({"k": [*range(4095), 10**12]})
     with make_runtime(cpu_threads=4, spill_directory=tmp_path) as runtime, qe.Session(runtime) as session:
         shared = session.from_arrow(reader)
-        right = session.from_arrow(pa.Table.from_batches([build] * 16))
+        right = session.from_arrow(pa.Table.from_batches([build] * 15))  # With 16, a step copies small ones into one.
         probe = shared.join(right, "k", how="semi")
         result = probe.join(shared, "k", how="semi").sort("k").collect(
             max_contexts=16, memory_limit=limit, profile=True
         )
-        # The first join takes 16 build batches and one combined probe batch.
+        # The first join takes 15 build batches and one combined probe batch.
         join = next(op for op in result.profile.operators if op["name"] == "HashJoin")
-        assert join["batches_in"] == 17
+        assert join["batches_in"] == 16
         assert (join["spill_bytes_written"] > 0) == spills
         assert pa.table(result)["k"].to_pylist() == [1, 3, 4, 5, 6, 9, 20, 100]
         assert runtime.stats()["spilled_bytes"] == runtime.stats()["working_live_bytes"] == 0

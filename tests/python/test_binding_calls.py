@@ -25,6 +25,7 @@ def test_objects_have_the_public_types():
         result = query.collect(profile=True)
         assert isinstance(result, qe.Result) and isinstance(result.profile, qe.QueryProfile)
         assert result.profile.peak_spilled_bytes == 0 and runtime.stats()["peak_spilled_bytes"] >= 0
+        assert result.profile.query_threads >= 1 and result.profile.estimated_cpu_ns == 0  # Three rows need no estimate.
         with query.stream() as stream:
             assert isinstance(stream, qe.Stream) and all(isinstance(batch, qe.Batch) for batch in stream)
 
@@ -63,6 +64,9 @@ def test_parquet_columns_by_name(tmp_path):
         assert pa.table(session.scan_parquet(tmp_path / "bytes.parquet", binary_as_string=True).collect()).to_pydict() == {"b": ["x"]}
         both = session.scan_parquet([tmp_path / "t.parquet", tmp_path / "bytes.parquet"], columns=["a"], union_by_name=True)
         assert pa.table(both.collect()).to_pydict() == {"a": [1, 2, None]}
+        bloom = tmp_path / "bloom.parquet"
+        query.sink_parquet(bloom, bloom_filter_columns=["a"], bloom_filter_false_positive_ratio=0.01, bloom_filter_max_bytes=1024)
+        assert pa.table(session.scan_parquet(bloom).collect()).to_pydict() == {"c": [0.5, 1.5], "a": [1, 2]}
 
 
 def test_statistics_of_pairs():

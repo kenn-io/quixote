@@ -878,7 +878,7 @@ void DistinctFinalTaskClaimAndResume() {
     CHECK(target.size() <= before + 2);
     ++turns;
     if (done) break;
-    CHECK(distinct.ClaimFinalTask(1) == SIZE_MAX);
+    CHECK(distinct.ClaimFinalTask(0) == SIZE_MAX);
   }
   CHECK(turns >= 9 && distinct.MarkFinalTaskDone());
   CHECK(distinct.ClaimFinalTask(1) == SIZE_MAX);
@@ -1920,6 +1920,39 @@ void LateKeysShareTheMemory() {
   CHECK(std::filesystem::remove(path));
 }
 
+// The sums of keys in order take little memory, and a table of them several times as much. Here all contexts meet a key out of order
+// at the same time, and there is no memory for four tables. Before that, all sums together take 5 MB at most while their arrays double,
+// so nobody goes to disk too early and waits there for the others.
+void KeysOutOfOrderShareTheMemory() {
+  using namespace quixote::detail;
+  const Schema schema{{{"k", Type::Int64, false, {}}, {"d", Type::Decimal128(12, 2), false, {}}}, {}};
+  const auto path = MakeTestDirectory("quixote-keys-out-of-order");
+  constexpr size_t contexts = 4;
+  constexpr int64_t groups = 32'000;
+  const auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 4 << 20);
+  auto keys = MutableBuffer::Allocate(budget, (groups + 1) * sizeof(int64_t)), cents = MutableBuffer::Allocate(budget, (groups + 1) * sizeof(int64_t));
+  for (int64_t i = 0; i <= groups; ++i) {
+    const int64_t key = i < groups ? i : -1;
+    std::memcpy(keys.data() + i * sizeof(key), &key, sizeof(key));
+    std::memcpy(cents.data() + i * sizeof(key), &i, sizeof(i));
+  }
+  const std::array columns{Column(std::move(keys).Freeze()), Column(std::move(cents).Freeze(), {}, 0, sizeof(int64_t))};
+  const std::vector<Batch> batches(contexts, MakeSinkBatch(budget, schema, groups + 1, columns));
+  for (const size_t mib : {14, 64}) {
+    const auto runtime = MakeTestRuntime({contexts, 1, 128 << 20, path});
+    Session session(runtime, mib << 20);
+    session.RegisterQuery("t", QueryAccess::Make(session, std::make_shared<Input>(std::make_shared<LateKeys>(batches, false))));
+    const auto sums = session.Sql("SELECT k, sum(d) AS s FROM t GROUP BY k HAVING sum(d) <> 0.04").Collect();
+    CHECK(sums.num_rows() == groups);  // All but the key 1, and one that comes late.
+    session.RegisterTable("sums", sums);
+    const auto wrong = session.Sql("SELECT count(*) AS n FROM sums WHERE s * 100 <> 4 * CASE WHEN k < 0 THEN 32000 ELSE k END").Collect();
+    CHECK(Values(wrong, 0) == std::vector<Cell>{0});
+    CHECK((runtime->stats().total_spilled_bytes == 0) == (mib == 64));
+    CHECK(runtime->stats().spilled_bytes == 0 && std::filesystem::is_empty(path));
+  }
+  CHECK(std::filesystem::remove(path));
+}
+
 // The first 40,000 rows all start a group with a long text, and later rows bring each text twice more. The table of every
 // context would get a copy of most texts. So the partitions have to start, although their buffers take much memory as well.
 void TextsThatComeBackNeedPartitions() {
@@ -2235,8 +2268,10 @@ void DecimalGroupPartials() {
       std::array<unsigned, 16> counts{};
       for (int block = 0; block < 5; ++block) {
         std::array<uint32_t, 512> ids;
-        std::array<T, 512> values;
-        std::array<uint8_t, 64> bits{};
+        const size_t first = nullable ? block * 3 : 0;  // The block begins in the middle of a byte of the bitmap.
+        std::array<T, 512 + 12> lanes{};
+        auto* const values = lanes.data() + first;
+        std::array<uint8_t, 66> bits{};
         const auto rows = std::span(ids).first(ids.size() - block % 4);
         for (size_t i = 0; i < rows.size(); ++i) {
           auto id = ids[i] = (i * 7 + i / 19) % groups;
@@ -2247,14 +2282,16 @@ void DecimalGroupPartials() {
             values[i] = i % 3 ? -(T{1} << bits) : (T{1} << bits) - 1;
           }
           if (!nullable || (id != 15 && i % 5)) {
-            bits[i / 8] |= uint8_t(1U << (i % 8));
+            bits[(first + i) / 8] |= uint8_t(1U << ((first + i) % 8));
             sums[id] += values[i];
             ++counts[id];
+          } else if (i % 2) {
+            values[i] = std::numeric_limits<T>::max();  // What stands in the place of a NULL does not count.
           }
         }
         constexpr auto kind = sizeof(T) == 8 ? Vector::Decimal64 : Vector::Decimal32;
-        state.AddDecimals(0, {kind, reinterpret_cast<const std::byte*>(values.data()),
-                              nullable ? bits.data() : nullptr}, rows);
+        state.AddDecimals(0, {kind, reinterpret_cast<const std::byte*>(lanes.data()),
+                              nullable ? bits.data() : nullptr, first}, rows);
         for (unsigned id = 0; id < groups; ++id) {
           Int128 actual;
           CHECK(state.Decimal(id, 0).Get(type, actual) && actual == sums[id]);
@@ -2386,7 +2423,7 @@ void SpilledCountsAndCancellation() {
     auto runtime = MakeTestRuntime({1, 1, 16 << 20, path});
     Session session(runtime, 3 << 20);
     const auto binding = RuntimeAccess::Bind(session);
-    auto profiler = std::make_shared<QueryProfiler>(RuntimeAccess::Ledger(binding), 1, 1);
+    auto profiler = std::make_shared<QueryProfiler>(RuntimeAccess::Ledger(binding), 1, 1, 1, std::nullopt);
     auto input = std::make_shared<MergeInput>(batch);
     auto plan = std::make_shared<BoundPlan>(BindGroupBy(BindInput(schema), {Col("k")}, {CountRows()}));
     auto output = std::make_shared<OutputState>();
@@ -2747,6 +2784,15 @@ void StringPoolKeepsStringsInPlace() {
     CHECK(appended != a && pool.Get(appended) == "left" && pool.Intern("left", 42) == a);
     const auto unseen = pool.Append("appended only", 9);
     CHECK(pool.Intern("appended only", 9) != unseen);
+    // Many at once get the same IDs as one after the other, also if a string comes twice among them.
+    StringPool many(&resource, &resource), single(&resource, &resource);
+    std::vector<std::string_view> texts;
+    std::vector<uint64_t> hashes;
+    for (size_t i = 0; i < 30000; ++i) texts.push_back(first[i % 3 ? i * 7 % 10007 : i / 50 * 50]), hashes.push_back(HashText(texts.back()));
+    many.InternAll(texts, hashes);
+    for (size_t i = 0; i < texts.size(); ++i) single.Intern(texts[i], hashes[i]);
+    CHECK(many.size() == single.size() && many.size() > 9000);
+    for (size_t i = 0; i < many.size(); ++i) CHECK(many.Get(i) == single.Get(i) && many.HashOf(i) == single.HashOf(i));
     // Another pool takes a string with its hash.
     StringPool other(&resource, &resource);
     CHECK(other.Intern(pool, 5) == 0 && other.Get(0) == text(5) && other.HashOf(0) == pool.HashOf(5));
@@ -3914,8 +3960,9 @@ void RepeatedTextKeysShareAStagedRow() {
   const std::vector<StringValue> single{"a", "", {}, "b", "a", "", {}, "b", "ab", "a", large, large};
   std::array column{MakeStrings(budget, single.size(), 4, [&](size_t i) { return single[i]; })};
   const auto texts = MakeSinkBatch(budget, one, single.size(), column);
-  for (const auto& key : {Col("a"), Col("a").Lower()})
-    CHECK((StageAndDrain(one, texts, {key}, {CountRows()}, 7, 2) == std::vector<std::vector<std::string>>{
+  // The two long ones stand together. In a column they are one row.
+  for (const auto& [key, staged] : {std::pair(Col("a"), 6), std::pair(Col("a").Lower(), 7)})
+    CHECK((StageAndDrain(one, texts, {key}, {CountRows()}, staged, 2) == std::vector<std::vector<std::string>>{
         {"<NULL>", "I:2"}, {"S:", "I:2"}, {"S:a", "I:3"}, {"S:ab", "I:1"}, {"S:b", "I:2"}, {"S:" + large, "I:2"}}));
 }
 
@@ -5380,6 +5427,7 @@ void PartitionedGroupsHandedToSpill(bool text_aggregate) {
 }
 
 int main(int argc, char** argv) {
+  quixote::detail::PrepareMergeHooks().all_begin = true;  // These tests say which context gets which rows, or count on tables in all of them.
   try {
     // Registered separately so the sanitizer run keeps each test within its timeout.
     if (argc > 1 && std::string_view(argv[1]) == "distinct-failures") {
@@ -5487,6 +5535,7 @@ int main(int argc, char** argv) {
       RUN(SpillAtGroupMerge());
       RUN(SmallBatchesAtGroupMerge());
       RUN(LateKeysShareTheMemory());
+      RUN(KeysOutOfOrderShareTheMemory());
       RUN(TextsThatComeBackNeedPartitions());
       RUN(DistinctPrefixStreamClosedEarly());
       RUN(MergeInputsFreedBeforeOutput());

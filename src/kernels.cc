@@ -6,6 +6,7 @@
 #include "list_join.h"
 #include "list_order.h"
 #include "list_reduce.h"
+#include "nested_text.h"
 #include "list_search.h"
 #include "list_series.h"
 #include "map_pack.h"
@@ -52,6 +53,7 @@ StringPool::Entry StringPool::Copy(std::string_view text, size_t hash) {
       capacity = std::max(capacity, doubled);
     }
     blocks_.emplace_back(capacity);
+    block_bytes_ += capacity;
     block_used_ = 0;
   }
   // Keep the block at its final size. Inserting through a polymorphic
@@ -71,6 +73,7 @@ int64_t StringPool::Append(std::string_view text, size_t hash) {
   }
   pages_.back().push_back(Copy(text, hash));
   if (text.size() > longest_) longest_ = text.size();
+  bytes_ += text.size();
   return static_cast<int64_t>(size_++);
 }
 
@@ -104,6 +107,26 @@ size_t StringPool::GrowthBytes(size_t count) const {
   bytes += 3 * (pages_.size() + pages) * sizeof(pages_[0]) + 3 * (blocks_.size() + count) * sizeof(blocks_[0]);
   if (indexed_ + count >= slots_.size() / 8 * 5) bytes += 6 * (indexed_ + count) * sizeof(slots_[0]);
   return bytes;
+}
+
+void StringPool::InternAll(std::span<const std::string_view> texts, std::span<const uint64_t> hashes) {
+  constexpr size_t kAhead = 64, kLarge = 4096;
+  for (size_t first = 0; first < texts.size(); first += kAhead) {
+    const auto count = std::min(kAhead, texts.size() - first);
+    if (size_ >= kLarge) {
+      // Each step needs what the one before has loaded: the slot, then the entry, then the bytes of its string.
+      std::array<uint32_t, kAhead> places;
+      for (size_t i = 0; i < count; ++i) PrefetchSlot(hashes[first + i]);
+      for (size_t i = 0; i < count; ++i) places[i] = PrefetchCandidate(hashes[first + i]);
+      for (size_t i = 0; i < count; ++i)
+        if (places[i]) {
+          const auto known = Get(places[i] - 1);
+          __builtin_prefetch(known.data(), 0, 1);
+          if (known.size() > 64) __builtin_prefetch(known.data() + 64, 0, 1);
+        }
+    }
+    for (size_t i = 0; i < count; ++i) Intern(texts[first + i], hashes[first + i]);
+  }
 }
 
 void StringPool::Grow() {
@@ -205,6 +228,7 @@ std::string FailureMessage(const BoundExpr& expr) {
   if (expr.op == Op::Replace) return "replacement text exceeds the output offset limit";
   if (expr.op == Op::ListReduce)
     return expr.type.integer_bits() || expr.type.is_duration() ? kIntegerSumOverflow : expr.type.has_byte_offsets() ? "joined text exceeds the output offset limit" : "decimal sum overflow";
+  if (expr.op == Op::FormatNested) return "the text of a nested value exceeds the output offset limit";
   if (expr.op == Op::Cast) return "cast overflow: a value does not fit " + expr.type.ToString();
   if (expr.op == Op::ParseInteger || expr.op == Op::ParseFloat32 || expr.op == Op::ParseTemporal ||
       expr.op == Op::ParseDecimal || expr.op == Op::ParseBoolean)
@@ -275,7 +299,7 @@ void ThrowFailure(KernelScratch& scratch, const BoundExpr& expr, std::span<const
     // Without a single cause, as when two operands that are both used fail, name the first.
     if (!first) {
       if (failed->op == Op::MapPack) ThrowAt(*place, ErrorCode::Invalid, MapFailure(scratch, *failed, batch, begin, count, row));
-      const bool too_long = failed->op == Op::Concat || failed->op == Op::Replace || (failed->op == Op::ListReduce && failed->type.has_byte_offsets());
+      const bool too_long = failed->op == Op::Concat || failed->op == Op::Replace || failed->op == Op::FormatNested || (failed->op == Op::ListReduce && failed->type.has_byte_offsets());
       ThrowAt(*place, too_long ? ErrorCode::ResourceLimit : ErrorCode::Invalid, FailureMessage(*failed));
     }
     failed = cause ? cause : first;
@@ -337,6 +361,30 @@ Vector Compute(KernelScratch& scratch, const BoundExpr& expr, std::span<const Co
     }
     return result;
   }
+  if (expr.op == Op::LookUpKey) {
+    const auto& key = *expr.left;
+    auto result = Evaluate(scratch, key, batch, begin, count, selection, narrow_decimals);
+    if (!result.errors) return result;
+    // Only the last step may leave the type. An operand that failed has no value at all, and the key could fit again after it. A pass over the
+    // plan can have put more into an operand than there was when the key was made, so this looks at what is there now.
+    const auto a = Evaluate(scratch, *key.left, batch, begin, count, selection, narrow_decimals);
+    const auto b = key.right ? Evaluate(scratch, *key.right, batch, begin, count, selection, narrow_decimals) : Vector{};
+    auto& out = scratch.slots[slot];
+    out.validity.assign((count + 7) / 8, 0);
+    out.errors.assign((count + 7) / 8, 0);
+    bool failed = false;
+    for (size_t j = 0; j < (selection ? selection->size() : count); ++j) {
+      const auto row = selection ? (*selection)[j] : j;
+      const bool no_value = HasError(a, row) || HasError(b, row);
+      bits::SetBitTo(out.errors.data(), row, no_value);
+      bits::SetBitTo(out.validity.data(), row, no_value || (IsValid(result, row) && !HasError(result, row)));
+      failed |= no_value;
+    }
+    result.validity = out.validity.data();
+    result.offset = 0;
+    result.errors = failed ? out.errors.data() : nullptr;
+    return result;
+  }
   if (expr.op == Op::InExprs) {
     const auto left = Evaluate(scratch, *expr.left, batch, begin, count, selection, narrow_decimals);
     std::pmr::vector<Vector> candidates(scratch.slots.get_allocator().resource());
@@ -393,6 +441,24 @@ Vector Compute(KernelScratch& scratch, const BoundExpr& expr, std::span<const Co
     }
     scratch.next = slot + 1;
     return result;
+  }
+  if (expr.op == Op::OrNull) {
+    auto result = Evaluate(scratch, *expr.left, batch, begin, count, selection, narrow_decimals);
+    if (!result.errors) return result;
+    auto& validity = scratch.slots[slot].validity;
+    validity.assign((result.offset + count + 7) / 8, 0);
+    for (uint64_t row = 0; row < count; ++row) bits::SetBitTo(validity.data(), result.offset + row, IsValid(result, row) && !HasError(result, row));
+    result.validity = validity.data();
+    result.errors = nullptr;
+    return result;
+  }
+  if (expr.op == Op::Fails) {
+    const auto left = Evaluate(scratch, *expr.left, batch, begin, count, selection, narrow_decimals);
+    auto& out = scratch.slots[slot];
+    out.values.assign(count, 0);
+    for (uint64_t row = 0; left.errors && row < count; ++row) out.values[row] = HasError(left, row);
+    scratch.next = slot + 1;
+    return {Vector::Integers, reinterpret_cast<const std::byte*>(out.values.data())};
   }
   if (expr.op == Op::Assert) {
     const auto left = Evaluate(scratch, *expr.left, batch, begin, count, selection, narrow_decimals);
@@ -580,6 +646,7 @@ Vector Compute(KernelScratch& scratch, const BoundExpr& expr, std::span<const Co
   // A map is stored as the list of its entries.
   if (expr.op == Op::MapEntries) return Evaluate(scratch, *expr.left, batch, begin, count, selection);
   if (expr.op == Op::ListReduce) return ReduceLists(scratch, slot, expr, batch, begin, count, selection);
+  if (expr.op == Op::FormatNested) return FormatNested(scratch, slot, expr, batch, begin, count, selection);
   if (expr.op == Op::ListPosition || expr.op == Op::ListAny) return SearchLists(scratch, slot, expr, batch, begin, count, selection);
   if (expr.op >= Op::StructPack || expr.type.is_nested() ||
       ComparesNested(expr))
@@ -651,7 +718,8 @@ Vector Compute(KernelScratch& scratch, const BoundExpr& expr, std::span<const Co
   const bool decimal = expr.type.id() == TypeId::Decimal128;
   if (narrow_decimals && decimal && TryDecimal64(expr, left, right, count, output)) {
     scratch.next = slot + 1;
-    return {Vector::Decimal64, reinterpret_cast<const std::byte*>(output.values.data())};
+    return {Vector::Decimal64, reinterpret_cast<const std::byte*>(output.values.data()),
+            left.validity || right.validity ? output.validity.data() : nullptr};
   }
   if (decimal) output.decimals.resize(count); else output.values.resize(count);
   const bool checked = decimal && (expr.op == Op::Add || expr.op == Op::Subtract || expr.op == Op::Multiply);

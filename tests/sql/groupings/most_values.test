@@ -1,0 +1,55 @@
+# The groups with the most different values. Most of the other groups are never made, and that must not show.
+
+statement ok
+CREATE TABLE visits AS SELECT range AS i, CASE WHEN range % 4 = 0 THEN 'word ' || (range // 4 % 50) WHEN range % 97 <> 1 THEN 'rare ' || (range * 7919 % 1999) END AS word, CASE WHEN range % 11 > 0 THEN range * 31 % 1201 END AS person, range % 3 AS day FROM range(3000)
+
+query
+SELECT word, count(DISTINCT person) AS persons FROM visits GROUP BY word ORDER BY persons DESC, word LIMIT 4
+----
+word utf8  persons int64
+NULL       21
+word 1     14
+word 12    14
+word 13    14
+
+# With other aggregates beside it, and a condition.
+query
+SELECT word, count(DISTINCT person) AS persons, count(*) AS visits, min(i) AS first FROM visits WHERE day > 0 GROUP BY word ORDER BY persons DESC, word LIMIT 3
+----
+word utf8  persons int64  visits int64  first int64
+NULL       14             16            1
+word 12    10             10            248
+word 13    10             10            52
+
+# By two columns, and from the second best on.
+query
+SELECT word, day, count(DISTINCT person) AS persons FROM visits GROUP BY word, day ORDER BY persons DESC, word, day LIMIT 3 OFFSET 1
+----
+word utf8  day int64  persons int64
+NULL       1          7
+NULL       2          7
+word 0     2          5
+
+# The groups with the most rows have a single value.
+query
+SELECT k, count(DISTINCT v) AS n FROM (SELECT CASE WHEN i < 1800 THEN i % 40 ELSE 100 + i % 240 END AS k, CASE WHEN i < 1800 THEN 0 ELSE i END AS v FROM visits) AS q GROUP BY k ORDER BY n DESC, k LIMIT 2
+----
+k int64  n int64
+100      5
+101      5
+
+# Nobody has a value.
+query
+SELECT word, count(DISTINCT CASE WHEN i < 0 THEN i END) AS n FROM visits GROUP BY word ORDER BY n DESC, word LIMIT 2
+----
+word utf8  n int64
+rare 0     0
+rare 10    0
+
+# A condition on the count can leave out the best.
+query
+SELECT word, count(DISTINCT person) AS persons FROM visits GROUP BY word HAVING count(DISTINCT person) < 14 ORDER BY persons DESC, word LIMIT 2
+----
+word utf8  persons int64
+word 0     13
+word 10    13

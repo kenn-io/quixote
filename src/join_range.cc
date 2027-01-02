@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <bitset>
+#include <cmath>
 #include <cstring>
 #include <numeric>
 #include <thread>
@@ -27,29 +29,58 @@ bool HaveOneOrder(const Type& a, const Type& b) {
 
 // A comparison of a value of the build side with one of the probe side.
 struct Comparison {
-  Term build, probe;
+  Term build;
+  RangeTerms::Bound probe;
   bool upper;  // whether `probe` is an upper bound of `build`
-  bool inclusive;
   size_t term;
-  unsigned half;  // of a BETWEEN: 1 for its lower bound and 2 for the upper one
+  unsigned half;  // of a BETWEEN or an abs(): 1 for its lower bound and 2 for the upper one
 };
+
+// The expression without casts that leave its number as it is. A timestamp and the integer with its ticks have the same.
+const Term& WithoutSameNumbers(const Term& e) {
+  CheckStack();
+  if (e->op != Op::Cast) return e;
+  const auto &from = e->left->type, &to = e->type;
+  const auto has_ticks = [](const Type& type) { return type.has_unit() && ValueBitWidth(type) == 64; };
+  const bool wider = from.integer_bits() && to.integer_bits() && !to.is_unsigned_integer() &&
+                     from.integer_bits() + from.is_unsigned_integer() <= to.integer_bits();
+  return wider || (from == Type::Int64 && has_ticks(to)) || (has_ticks(from) && to == Type::Int64) ? WithoutSameNumbers(e->left) : e;
+}
+
+// The same for what is compared with a distance. A floating-point number of 32 bits is the same one with 64.
+const Term& WithoutSameDistance(const Term& e) {
+  const auto& number = WithoutSameNumbers(e);
+  return number->op == Op::Cast && number->type == Type::Float64 && number->left->type == Type::Float32 ? number->left : number;
+}
+
+// Whether it is the left number minus the right one.
+bool IsDifference(const BoundExpr& e) {
+  return (e.op == Op::Subtract && ((e.type.integer_bits() && !e.type.is_unsigned_integer()) || e.type.is_floating())) ||
+         (e.op == Op::DateDiffDays && e.left->type == Type::Date32 && e.right->type == Type::Date32);
+}
+
+// A number as an integer in the same order. A NaN is greater than all numbers.
+template <class T, class Bits = std::conditional_t<sizeof(T) == 8, int64_t, int32_t>>
+int64_t OrderOf(T value) {
+  const int64_t bits = std::bit_cast<Bits>(value + T{0});  // -0.0 becomes 0.0.
+  constexpr int64_t most = std::numeric_limits<Bits>::max();
+  return value != value ? most : bits < 0 ? bits ^ most : bits;
+}
 
 // The values as integers in the same order, also as neighbors if no value lies between them. A NaN is greater than all numbers.
 // Fails if a decimal needs more than 64 bits.
 void ReadOrdered(Type type, const Column& column, uint64_t begin, std::span<int64_t> out) {
   const auto* values = column.values.data();
   const auto first = column.offset + begin;
-  const auto real = [&]<class T, class Bits>() {
+  const auto real = [&]<class T>() {
     for (size_t i = 0; i < out.size(); ++i) {
       T value;
       std::memcpy(&value, values + (first + i) * sizeof(T), sizeof(T));
-      const int64_t bits = std::bit_cast<Bits>(value + T{0});  // -0.0 becomes 0.0.
-      constexpr int64_t most = std::numeric_limits<Bits>::max();
-      out[i] = value != value ? most : bits < 0 ? bits ^ most : bits;
+      out[i] = OrderOf(value);
     }
   };
-  if (type == Type::Float64) return real.template operator()<double, int64_t>();
-  if (type == Type::Float32) return real.template operator()<float, int32_t>();
+  if (type == Type::Float64) return real.template operator()<double>();
+  if (type == Type::Float32) return real.template operator()<float>();
   if (type.id() != TypeId::Decimal128) return ReadTimes(type, column, begin, out);
   for (size_t i = 0; i < out.size(); ++i) {
     Int128 value;
@@ -89,6 +120,7 @@ std::optional<RangeTerms> RangeTerms::Find(const JoinPlan& plan) {
   if (!plan.filter || plan.asof || RangeLimits().off.load(std::memory_order_relaxed)) return {};
   const auto left = plan.left.plan->schema.fields.size();
   std::vector<Term> terms;
+  std::vector<unsigned> halves;  // that each of them has
   std::vector<Comparison> comparisons;
   // Which sides an expression reads.
   const auto reads = [&](const BoundExpr& e) {
@@ -96,11 +128,40 @@ std::optional<RangeTerms> RangeTerms::Find(const JoinPlan& plan) {
     VisitColumnRefs(e, [&](size_t column) { (column < left ? sides.first : sides.second) = true; });
     return sides;
   };
-  const auto compare = [&](const Term& less, const Term& greater, bool inclusive, unsigned half = 1) {
-    if (!HaveOneOrder(less->type, greater->type)) return;
-    const auto a = reads(*less), b = reads(*greater);
-    if (a.second && !a.first && !b.second) comparisons.push_back({less, greater, true, inclusive, terms.size(), half});
-    else if (b.second && !b.first && !a.second) comparisons.push_back({greater, less, false, inclusive, terms.size(), half});
+  // Of a difference between both sides that is compared with something from the probe side: the build value and what it has to be at most
+  // or at least. p - b <= c is b >= p - c, and b - p <= c is b <= p + c.
+  const auto compare_difference = [&](const Term& distance, const Term& with, bool is_less, bool inclusive, unsigned half) {
+    const auto& e = WithoutSameDistance(distance);
+    if (!IsDifference(*e)) return false;
+    // A NaN is greater than all numbers. So with one of them a difference can be at least as large as anything.
+    if (e->type.is_floating() && !is_less) return false;
+    const auto &x = WithoutSameNumbers(e->left), &y = WithoutSameNumbers(e->right);
+    const auto a = reads(*x), b = reads(*y);
+    const bool minus = b.second && !b.first && !a.second;
+    if (!minus && !(a.second && !a.first && !b.second)) return false;
+    comparisons.push_back({minus ? y : x, {minus ? x : y, inclusive, with, minus, static_cast<int>(e->type.integer_bits())}, is_less != minus, terms.size(), half});
+    return true;
+  };
+  // `part` is the half of a BETWEEN, or 0. Returns how many halves the comparison has otherwise.
+  const auto compare = [&](const Term& a, const Term& b, bool inclusive, unsigned part = 0) -> unsigned {
+    if (!HaveOneOrder(a->type, b->type)) return 1;
+    const auto &less = WithoutSameNumbers(a), &greater = WithoutSameNumbers(b);
+    const auto of_less = reads(*less), of_greater = reads(*greater);
+    const auto half = std::max(part, 1u);
+    if (of_less.second && !of_less.first && !of_greater.second) comparisons.push_back({less, {greater, inclusive}, true, terms.size(), half});
+    else if (of_greater.second && !of_greater.first && !of_less.second) comparisons.push_back({greater, {less, inclusive}, false, terms.size(), half});
+    else if (of_less.second && of_greater.second) return 1;
+    else if (of_greater.second) compare_difference(greater, less, false, inclusive, half);
+    else if (of_less.second && !compare_difference(less, greater, true, inclusive, half) && !part) {
+      // abs(p - b) <= c is b >= p - c and b <= p + c.
+      const auto& size = WithoutSameDistance(less);
+      if (size->op != Op::Abs || !compare_difference(size->left, greater, true, inclusive, 1)) return 1;
+      auto other = comparisons.back();
+      other.upper = !other.upper, other.probe.minus = !other.probe.minus, other.half = 2;
+      comparisons.push_back(std::move(other));
+      return 2;
+    }
+    return 1;
   };
   const auto split = [&](const auto& self, const Term& e) -> void {
     CheckStack();
@@ -109,12 +170,15 @@ std::optional<RangeTerms> RangeTerms::Find(const JoinPlan& plan) {
       self(self, e->right);
       return;
     }
-    if (e->op == Op::Less || e->op == Op::LessEqual) compare(e->left, e->right, e->op == Op::LessEqual);
+    unsigned count = 1;
+    if (e->op == Op::Less || e->op == Op::LessEqual) count = compare(e->left, e->right, e->op == Op::LessEqual);
     if (e->op == Op::Between && !e->value) {  // not SYMMETRIC
-      compare(e->right, e->left, true);
+      count = 2;
+      compare(e->right, e->left, true, 1);
       compare(e->left, e->otherwise, true, 2);
     }
     terms.push_back(e);
+    halves.push_back(count);
   };
   for (const auto& predicate : plan.filter->predicates) split(split, predicate);
   if (comparisons.empty()) return {};
@@ -127,34 +191,43 @@ std::optional<RangeTerms> RangeTerms::Find(const JoinPlan& plan) {
     if (!best) key = &a, best = 1;
     for (const auto& b : comparisons) {
       if (!a.upper || b.upper) continue;
-      const int rank = BoundExprEqual(a.build, b.build) ? 4 : BoundExprEqual(a.probe, b.probe) ? 3 : a.build->type == b.build->type ? 2 : 0;
+      const bool one = BoundExprEqual(a.build, b.build);
+      if (!one && halves[b.term] == 2 && terms[b.term]->op != Op::Between) continue;  // An abs() settles both ends of its value or none.
+      const int rank = one ? 4 : BoundExprEqual(a.probe.value, b.probe.value) ? 3 : a.build->type == b.build->type ? 2 : 0;
       if (rank > best) key = &a, end = rank == 4 ? nullptr : &b, best = rank;
     }
   }
   RangeTerms out;
   out.key = key->build;
-  std::vector<bool> open(terms.size(), true);
-  std::vector<unsigned> used(terms.size());  // which halves
+  // Which halves the search uses, and which of them need no test after that.
+  std::vector<unsigned> used(terms.size()), settled(terms.size());
+  const auto use = [&](const Comparison& c) {
+    used[c.term] |= c.half;
+    if (c.probe.is_exact()) settled[c.term] |= c.half;
+  };
   for (const auto& c : comparisons) {
     if (!BoundExprEqual(c.build, out.key)) continue;
-    (c.upper ? out.upper : out.lower).push_back({c.probe, c.inclusive});
-    used[c.term] |= c.half;
+    (c.upper ? out.upper : out.lower).push_back(c.probe);
+    use(c);
   }
   if (end) {
     out.end = end->build;
-    out.reach = Bound{end->probe, end->inclusive};
+    out.reach = end->probe;
     out.end_term = terms[end->term];
-    used[end->term] |= end->half;
+    use(*end);
   }
   // A search leaves out pairs that would be tested one by one. An error in another condition does not count for these, since an AND
   // is false as soon as one part is. But a BETWEEN with an error in one half fails also if the other half is false. And a semi join
   // leaves a row at its first match, which is another one in an order. So there it would depend on the time of the order whether
-  // the query fails. The bounds of the range are no such case: the search needs them, and does not begin if one cannot be computed.
+  // the query fails. An integer that overflows does not count for that: it is an error only if the query needs it, and after a match
+  // no other pair of the row is needed. The bounds of the range are no such case either: the search needs them, and does not begin if
+  // one cannot be computed.
   const bool stops_early = plan.type == JoinType::LeftSemi || plan.type == JoinType::LeftAnti;
   for (size_t i = 0; i < terms.size(); ++i) {
     const auto& term = *terms[i];
-    if (used[i] == (term.op == Op::Between ? 3u : 1u)) continue;
-    if (used[i] ? CanFailOnAnyRow(used[i] == 1 ? *term.otherwise : *term.right) : stops_early && CanFailOnAnyRow(term)) return {};
+    const unsigned all = halves[i] == 2 ? 3 : 1;
+    if (settled[i] == all) continue;
+    if (used[i] && used[i] != all ? CanFailOnAnyRow(used[i] == 1 ? *term.otherwise : *term.right) : stops_early && CanFailOnAnyRow(term, Overflow::MayHide)) return {};
     out.rest.push_back(terms[i]);
   }
   return out;
@@ -164,8 +237,12 @@ RangeSearch::RangeSearch(const JoinPlan& plan, RangeTerms terms, std::shared_ptr
                          std::shared_ptr<QueryBudget> budget, size_t contexts)
     : terms_(std::move(terms)), resource_(std::move(resource)), budget_(std::move(budget)), readers_(contexts) {
   const auto left = plan.left.plan->schema.fields.size();
-  for (const auto* side : {&terms_.lower, &terms_.upper}) for (const auto& bound : *side) AddValue(bounds_, bound.value);
-  if (terms_.reach) AddValue(bounds_, terms_.reach->value);
+  const auto add = [&](const RangeTerms::Bound& bound) {
+    AddValue(bounds_, bound.value);
+    if (bound.shift) AddValue(bounds_, bound.shift), has_differences_ = true;
+  };
+  for (const auto* side : {&terms_.lower, &terms_.upper}) for (const auto& bound : *side) add(bound);
+  if (terms_.reach) add(*terms_.reach);
   AddValue(pair_key_, terms_.key);
   const auto of_build = [&](const Term& e) { return RemapColumns(e, [&](size_t column) { return column - left; }); };
   AddValue(build_values_, of_build(terms_.key));
@@ -194,12 +271,66 @@ bool RangeSearch::Bind(size_t context, const Batch& probe, uint64_t begin, uint3
     std::fill_n(bounds.low.begin(), count, INT64_MIN);
     std::fill_n(bounds.high.begin(), count, INT64_MAX);
     std::fill_n(bounds.reach.begin(), count, INT64_MIN);
-    std::array<int64_t, kBlock> bound;
+    std::array<int64_t, kBlock> bound, shift;
     size_t at = 0;
-    const auto next = [&](bool inclusive, bool upper, std::array<int64_t, kBlock>& out) {
+    const auto read = [&](std::array<int64_t, kBlock>& into) -> const Column& {
       const auto& column = Columns(values)[at];
-      ReadOrdered(bounds_.schema.fields[at++].type, column, 0, std::span(bound).first(count));
+      ReadOrdered(bounds_.schema.fields[at++].type, column, 0, std::span(into).first(count));
+      return column;
+    };
+    bool overflows = false;
+    // `of_end` says that the bound is for the end of the build rows and not for their key.
+    const auto next = [&](const RangeTerms::Bound& term, bool upper, bool of_end, std::array<int64_t, kBlock>& out) {
+      const bool inclusive = term.inclusive;
+      const auto& column = read(bound);
       const auto nothing = [&](size_t i) { bounds.low[i] = INT64_MAX, bounds.high[i] = INT64_MIN; };
+      if (term.shift && !term.is_exact()) {
+        const auto& by = Columns(values)[at];
+        const auto number = [&](const Column& from, size_t field, size_t i) -> double {
+          const auto get = [&]<class T>(T value) {
+            std::memcpy(&value, from.values.data() + (from.offset + i) * sizeof(T), sizeof(T));
+            return value;
+          };
+          return bounds_.schema.fields[field].type == Type::Float32 ? get(0.0F) : get(0.0);
+        };
+        // The build value has the type of the probe value.
+        const bool single = bounds_.schema.fields[at - 1].type == Type::Float32;
+        constexpr double most = std::numeric_limits<float>::max();
+        for (uint32_t i = 0; i < count; ++i) {
+          const auto value = number(column, at - 1, i), add = number(by, at, i);
+          if (!std::isfinite(value) || !std::isfinite(add)) continue;  // The pairs tell.
+          // The difference of the pair is rounded, and so is this sum. Both errors are less than the last bits of the two numbers.
+          const double sum = term.minus ? value - add : value + add, more = std::scalbn(std::abs(value) + std::abs(add), single ? -21 : -50);
+          const double wide = upper ? sum + more : sum - more, end = upper ? HUGE_VAL : -HUGE_VAL;
+          if (wide != wide) continue;
+          const auto order = single ? OrderOf(std::nextafter(static_cast<float>(std::clamp(wide, -most, most)), static_cast<float>(end)))
+                                    : OrderOf(std::nextafter(wide, end));
+          out[i] = upper ? std::min(out[i], order) : std::max(out[i], order);
+        }
+        ++at;
+        VisitNulls(column, count, nothing);
+        VisitNulls(by, count, nothing);
+        return;
+      }
+      if (term.shift) {
+        const auto& by = read(shift);
+        const auto [least, most] = extremes_[of_end];
+        const auto too_large = Int128{1} << (term.bits - 1);
+        std::bitset<kBlock> missing;
+        VisitNulls(column, count, [&](size_t i) { missing.set(i); });
+        for (uint32_t i = 0; i < count; ++i) {
+          if (missing[i] || least > most) continue;
+          // If the difference to any build row is too large, it can be an error. So the join computes all of them.
+          overflows |= Int128{bound[i]} - least >= too_large || Int128{most} - bound[i] >= too_large;
+          const auto value = Int128{bound[i]} + (term.minus ? -Int128{shift[i]} : Int128{shift[i]}) + (inclusive ? 0 : upper ? -1 : 1);
+          if (upper ? value < INT64_MIN : value > INT64_MAX) nothing(i);
+          else if (upper) out[i] = static_cast<int64_t>(std::min<Int128>(out[i], value));
+          else out[i] = static_cast<int64_t>(std::max<Int128>(out[i], value));
+        }
+        VisitNulls(column, count, nothing);
+        VisitNulls(by, count, nothing);
+        return;
+      }
       for (uint32_t i = 0; i < count; ++i) {
         if (upper) {
           if (!inclusive && bound[i] == INT64_MIN) nothing(i);
@@ -211,10 +342,10 @@ bool RangeSearch::Bind(size_t context, const Batch& probe, uint64_t begin, uint3
       }
       VisitNulls(column, count, nothing);
     };
-    for (const auto& b : terms_.lower) next(b.inclusive, false, bounds.low);
-    for (const auto& b : terms_.upper) next(b.inclusive, true, bounds.high);
-    if (terms_.reach) next(terms_.reach->inclusive, false, bounds.reach);
-    return true;
+    for (const auto& b : terms_.lower) next(b, false, false, bounds.low);
+    for (const auto& b : terms_.upper) next(b, true, false, bounds.high);
+    if (terms_.reach) next(*terms_.reach, false, true, bounds.reach);
+    return !overflows;
   } catch (...) {
     // A bound that is an error counts only if a pair needs it, and the search is no reason to fail for memory. So the join tests
     // the rows one by one and finds out. It does that with bounds that need more than 64 bits, too.
@@ -232,6 +363,7 @@ RangeSearch::Reading RangeSearch::Read(size_t context) noexcept {
   auto& reader = readers_[context];
   reader.reads.store(true, std::memory_order_seq_cst);
   Reading reading(&reader);
+  ++spare_readings;
   if (gone_.load(std::memory_order_seq_cst)) return {};
   return reading;
 }
@@ -256,21 +388,20 @@ void RangeSearch::Free() noexcept {
 
 // One thread does this once. The others see nothing of it before `ready_`.
 void RangeSearch::Prepare(size_t context, std::span<const Batch> build, uint32_t rows, uint64_t free, const QueryState& query) {
-  // Each order has at least kFewest rows, and one place in front of them.
-  const auto places = uint64_t{rows} + rows / kFewest + 1, words = (uint64_t{rows} + 63) / 64;
-  const uint64_t sides = terms_.end ? 2 : 1;
-  const auto bytes = sides * 8 * (rows + places) + 8 * words + 4 * (rows + places);
-  // Three quarters stay for the rest of the query.
-  if (places >= kPlaced || bytes > free / 4) return off_.store(true, std::memory_order_relaxed);
+  const auto places = Places(rows), words = (uint64_t{rows} + 63) / 64, bytes = Bytes(terms_, rows);
+  const bool fits = from_disk_ ? bytes + readers_.size() * sizeof(Bounds) <= free / kShare : bytes <= free / kShare;
+  if (places >= kPlaced || bytes > std::numeric_limits<std::size_t>::max() ||
+      bytes > RangeLimits().max_index_bytes.load(std::memory_order_relaxed) || !fits)
+    return off_.store(true, std::memory_order_relaxed);
   try {
     budget_->state()->AddSpare(this, [](void* self) noexcept { static_cast<RangeSearch*>(self)->GiveBack(); });
     registered_ = true;
     {
       const auto reading = Read(context);
       if (!reading) return;
-      block_ = resource_->TryAllocate(bytes, 64);
+      block_ = resource_->TryAllocate(static_cast<std::size_t>(bytes), 64);
       if (!block_) return off_.store(true, std::memory_order_relaxed);
-      block_bytes_ = bytes;
+      block_bytes_ = static_cast<std::size_t>(bytes);
       auto* at = static_cast<std::byte*>(block_);
       const auto take = [&]<class T>(T*& array, uint64_t count) { array = reinterpret_cast<T*>(std::exchange(at, at + count * sizeof(T))); };
       take(keys_, rows);
@@ -289,9 +420,19 @@ void RangeSearch::Prepare(size_t context, std::span<const Batch> build, uint32_t
       const auto reading = Read(context);
       if (!reading) return;
       const auto columns = Columns(values);
-      ReadOrdered(build_values_.schema.fields[0].type, columns[0], 0, {keys_ + begin, count});
-      if (terms_.end) ReadOrdered(build_values_.schema.fields[1].type, columns[1], 0, {ends_ + begin, count});
+      ReadOrdered(build_values_.schema.fields[0].type, columns[0], 0, {keys_ + begin, static_cast<size_t>(count)});
+      if (terms_.end) ReadOrdered(build_values_.schema.fields[1].type, columns[1], 0, {ends_ + begin, static_cast<size_t>(count)});
       // Without a begin or an end, a row fits nobody. No number can stand for that, since each can be a value.
+      if (has_differences_) {
+        for (size_t c = 0; c < columns.size(); ++c) {
+          const auto& column = columns[c];
+          const auto* valid = column.validity.size() ? reinterpret_cast<const uint8_t*>(column.validity.data()) : nullptr;
+          auto& [least, most] = extremes_[c];
+          const auto* numbers = (c ? ends_ : keys_) + begin;
+          for (size_t i = 0; i < count; ++i)
+            if (!valid || bits::GetBit(valid, column.offset + i)) least = std::min(least, numbers[i]), most = std::max(most, numbers[i]);
+        }
+      }
       for (const auto& column : columns)
         VisitNulls(column, count, [&](size_t i) { absent_[(begin + i) / 64] |= uint64_t{1} << ((begin + i) % 64), has_absent_ = true; });
       begin += count;

@@ -1,0 +1,382 @@
+// SPDX-License-Identifier: MIT
+// Sorts of an Arrow table with dictionaries, and joins that hand on its texts. They take the numbers of the dictionary entries, and write
+// out the texts of the rows that stay. The answers have to be those for the same table with plain texts.
+#include <algorithm>
+#include <array>
+#include <cstdint>
+#include <cstring>
+#include <filesystem>
+#include <iostream>
+#include <memory>
+#include <optional>
+#include <random>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+#include "check.h"
+#include "chosen_order.h"
+#include "coded_table.h"
+#include "interchange/table_scan.h"
+#include "query.h"
+#include "quixote/query.h"
+#include "quixote/sql.h"
+#include "run_test.h"
+#include "runtime_factory.h"
+#include "shared_subplan.h"
+#include "show_row.h"
+#include "sort.h"
+#include "sql/catalog.h"
+#include "test_platform.h"
+#include "text_ranks.h"
+
+namespace {
+const std::vector<std::string> kSorts{
+    "SELECT i, d, e FROM t ORDER BY v, i LIMIT 40",
+    "SELECT d, v, d AS again FROM t ORDER BY v DESC, i LIMIT 7 OFFSET 90",
+    "SELECT d, e, i FROM t ORDER BY v, i",
+    "SELECT e FROM t WHERE v % 3 = 1 ORDER BY i DESC",
+    "SELECT d, e FROM t ORDER BY v, i LIMIT 500",
+    "SELECT DISTINCT ON (v) v, d, e FROM t ORDER BY v, i",
+    "SELECT upper(e) AS x, d FROM (SELECT d, e, i FROM t ORDER BY v, i LIMIT 100) q ORDER BY i",
+    // The texts are keys.
+    "SELECT d, e, i FROM t ORDER BY d, i LIMIT 50",
+    "SELECT d, i FROM t ORDER BY d DESC NULLS LAST, i LIMIT 50 OFFSET 30",
+    "SELECT e, i FROM t ORDER BY e NULLS FIRST, i DESC",
+    "SELECT e, d, i FROM t ORDER BY v, e DESC, i",
+    "SELECT i FROM t ORDER BY d, e, i LIMIT 600",
+    "SELECT DISTINCT ON (d) d, e, i FROM t ORDER BY d, i DESC",
+    "SELECT d, i, n FROM (SELECT d, i, row_number() OVER (PARTITION BY d ORDER BY e, i) AS n FROM t) q ORDER BY i",
+};
+const std::vector<std::string> kJoins{
+    "SELECT t.d, t.e, u.v, t.i FROM t JOIN u ON t.i = u.i",
+    "SELECT t.d, t.i, u.name FROM t LEFT JOIN u ON t.i = u.i",
+    "SELECT t.d, t.i, u.name FROM t LEFT JOIN u ON t.i = u.i AND u.v > t.v",
+    "SELECT t.d, t.e, u.i FROM t JOIN u ON t.v = u.v AND t.i < 300 AND u.i < 300",
+    "SELECT d, e, i FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.i = t.i)",
+    "SELECT d, e, i FROM t WHERE NOT EXISTS (SELECT 1 FROM u WHERE u.i = t.i)",
+    "SELECT d, e, i FROM t WHERE NOT EXISTS (SELECT 1 FROM u WHERE u.i = t.i + 100000)",
+    "SELECT t.d, t.i, q.most FROM t CROSS JOIN (SELECT max(i) AS most FROM u) q",
+    // The join hands the numbers on to a sort, also through a filter or another join. And a key goes out beside the texts for the sort.
+    "SELECT t.d, t.e, u.v, t.i FROM t JOIN u ON t.i = u.i ORDER BY t.v, t.i",
+    "SELECT d, e, i FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.name = t.d) ORDER BY v, i",
+    "SELECT d, e, i FROM t WHERE NOT EXISTS (SELECT 1 FROM u WHERE u.name = t.d AND u.v = t.v) ORDER BY i DESC",
+    "SELECT t.d, t.e, u.name, t.i FROM t LEFT JOIN u ON t.i = u.i WHERE u.v IS NULL OR u.v > t.v ORDER BY t.i DESC",
+    "SELECT t.d, t.e, u.v, t.i FROM t FULL JOIN u ON t.i = u.i AND t.d = u.name ORDER BY t.i, u.i LIMIT 300",
+    "SELECT t.d, t.e, a.v, b.name, t.i + 1 AS j FROM t JOIN u a ON t.i = a.i LEFT JOIN u b ON t.v = b.i ORDER BY j",
+};
+
+// Here the join reads a text, or the step before it does, or a condition looks at the entries.
+const std::vector<std::string> kReads{
+    "SELECT t.d, t.e, t.i FROM t JOIN u ON t.i = u.i AND t.d = u.name",
+    "SELECT t.d, t.e, u.v FROM t JOIN u ON t.d = u.name AND t.i % 50 = 3",
+    "SELECT t.d, octet_length(t.d) AS l, t.e, t.e || t.d AS x, t.i FROM t JOIN u ON t.i = u.i ORDER BY l, x, t.i",
+    "SELECT t.d, t.e, u.name, t.i FROM t LEFT JOIN u ON t.i = u.i AND t.e > u.name",
+    "SELECT q.d, q.x, q.y, q.z, u.v FROM (SELECT d, d || e AS x, length(d) AS y, d LIKE '%1%' AS z, i FROM t) q JOIN u ON q.i = u.i",
+    "SELECT t.d, count(*) AS n FROM t JOIN u ON t.i = u.i GROUP BY t.d",
+    "SELECT i, d, octet_length(d) AS o FROM t WHERE octet_length(d) > 3 ORDER BY i LIMIT 40",
+    "SELECT count(*) AS n, sum(i) AS s FROM t WHERE d <> e AND d LIKE '%2%' AND e >= d",
+    "SELECT i, d, e FROM t WHERE octet_length(d) < octet_length(e) ORDER BY i LIMIT 40",
+    "SELECT d, count(*) AS n FROM t WHERE d <> e AND d || e > 'x2' GROUP BY d",
+};
+
+// What is computed from a text with a LIMIT above is computed for the rows that stay. And a condition can compare two texts as they are.
+const std::vector<std::string> kComputed{
+    "SELECT i, d, octet_length(d) AS o FROM t ORDER BY i LIMIT 40",
+    "SELECT i, e, upper(e) AS x, d LIKE '%1%' AS y FROM t ORDER BY v, i LIMIT 40",
+    "SELECT i, upper(d) || e AS x FROM t WHERE v % 3 = 1 ORDER BY i DESC LIMIT 40 OFFSET 5",
+    "SELECT i, d, e FROM t WHERE d < e ORDER BY i DESC LIMIT 15",
+    "SELECT count(*) AS n, sum(i) AS s FROM t WHERE d = e",
+};
+
+void TheSameRowsAsPlainTexts(size_t threads) {
+  auto runtime = MakeTestRuntime({threads, 1, uint64_t{1} << 30});
+  uint32_t seed = 0;
+  // One thread takes every other one of these tables, and four threads take the rest.
+  for (const Shape& shape : {Shape{}, Shape{.entry_nulls = false, .empty = 0}, Shape{.small_numbers = true}, Shape{.nulls = false, .entry_nulls = false},
+                             Shape{.entry_nulls = false, .registered = true}, Shape{.entry_nulls = false, .empty = 0, .small_numbers = true, .registered = true}}) {
+    if (++seed % 2 != threads % 2) continue;
+    const Coded coded(shape, seed);
+    const Both both(coded, runtime);
+    for (const auto* list : {&kSorts, &kJoins, &kComputed})
+      for (const auto& sql : *list) both.Check(sql);
+    for (const auto& sql : kReads) both.Check(sql, true);
+  }
+}
+
+// A text that comes as a number is no more work than a number. So these queries take no more threads than one over a number, and the others
+// take all, because nobody knows how long their texts are. Nobody reads a row for that, and these tables have none to give.
+void NumbersTakeFewThreads() {
+  Session session(MakeTestRuntime({32, 1, uint64_t{1} << 30}), uint64_t{1} << 28);
+  const uint64_t in_tests = detail::RowsPerContext().exchange(detail::kRowsPerContext);  // after the runtime, which changes it
+  const Schema schema{{Field{"d", Type::Utf8, true, {}}, Field{"e", Type::Utf8, true, {}}, Field{"v", Type::Int64, false, {}}, Field{"i", Type::Int64, false, {}}}, {}};
+  const auto no_rows = [](auto&&...) -> std::shared_ptr<const interop::ForeignBatches> { throw std::logic_error("a query is not run here"); };
+  const auto add = [&](const std::string& name, uint64_t rows, uint8_t texts) {
+    session.RegisterQuery(name, interop::ScanTable(session, std::make_shared<const interop::TableInMemory>(interop::TableInMemory{
+        .schema = schema, .rows = rows, .dictionary_columns = {texts, texts, 0, 0}, .open = no_rows, .look = no_rows})));
+  };
+  add("t", 100000, 2);
+  add("u", 1, 2);  // so that a join has no more pairs than `t` has rows
+  add("other", 100000, 1);  // The numbers of its dictionaries cannot go on.
+  const auto threads = [&](const std::string& sql) { return detail::InputContexts(detail::QueryAccess::Data(session.Sql(sql)), {}); };
+  const auto few = threads("SELECT v, count(*) AS n FROM t GROUP BY v");
+  CHECK(few == 4);
+  for (const std::string sql : {"SELECT d, count(*) AS n FROM t GROUP BY d", "SELECT v, max(d) AS m, count(e) AS n FROM t GROUP BY v", "SELECT i, d FROM t ORDER BY i LIMIT 10",
+                                "SELECT i FROM t WHERE d = 'x1' AND e LIKE '%2%'", "SELECT count(*) AS n FROM (SELECT d, i FROM t WHERE upper(d) <> 'X') q",
+                                "SELECT d, max(i) AS m FROM (SELECT d, i FROM t ORDER BY i LIMIT 50000) q GROUP BY d"})
+    if (threads(sql) != few) throw std::runtime_error(std::to_string(threads(sql)) + " threads: " + sql);
+  for (const std::string sql : {
+           "SELECT d, i FROM t", "SELECT d, i FROM t ORDER BY i", "SELECT d, i FROM t ORDER BY i LIMIT 50000",  // These return many texts.
+           "SELECT max(upper(d)) AS m FROM t", "SELECT upper(d) AS k, count(*) AS n FROM t GROUP BY k", "SELECT max(d) FILTER (WHERE upper(d) > 'X') AS m FROM t",
+           "SELECT max(upper(d)) AS m FROM (SELECT d, i FROM t ORDER BY i LIMIT 50000) q",
+           "SELECT max(n) AS m FROM (SELECT arg_max(i, d) OVER (PARTITION BY v) AS n FROM t) q",
+           // Here the scan tests each row, or makes long texts.
+           "SELECT i FROM t WHERE d || e > 'x' LIMIT 10", "SELECT count(*) AS n FROM t WHERE d || d > 'x'", "SELECT count(*) AS n FROM t WHERE CAST(d AS BIGINT) > 5",
+           "SELECT count(*) AS n FROM t WHERE d < e",
+           "SELECT count(*) AS n FROM (SELECT d, i FROM t ORDER BY i LIMIT 50000) q WHERE upper(d) <> 'X'",
+           "SELECT d, count(*) AS n FROM other GROUP BY d", "SELECT count(*) AS n FROM other WHERE d = 'x1'",
+           // A join or a UNION gives texts to the next step.
+           "SELECT d, count(*) AS n FROM (SELECT d FROM t UNION ALL SELECT d FROM t) q GROUP BY d",
+           "SELECT count(*) AS n FROM (SELECT d, count(*) AS n FROM t GROUP BY d) q JOIN u ON q.n = u.i AND q.d || u.d > 'x'"})
+    if (threads(sql) <= few) throw std::runtime_error(std::to_string(threads(sql)) + " threads: " + sql);
+  detail::RowsPerContext() = in_tests;
+}
+
+// The scan writes texts out and tells how long they were. From that the query finds how many rows fit into the next step. If a scan does
+// not tell it, a step soon has only a row or two, and these queries take thousands of steps.
+void StepsByTheLengthOfTheTexts() {
+  auto runtime = MakeTestRuntime({4, 1, uint64_t{1} << 30});
+  const Coded coded({.rows = 20000, .batches = 1, .words = 30, .longest = 900, .nulls = false, .entry_nulls = false, .empty = 9}, 61);
+  const Both both(coded, runtime);
+  for (const std::string sql : {
+           "SELECT d, i FROM t ORDER BY octet_length(d), i LIMIT 50",
+           "SELECT d, i FROM t WHERE i % 2 = 0 ORDER BY octet_length(d), i LIMIT 50",
+           "SELECT i FROM t WHERE starts_with(d, e) OR i > 5 ORDER BY v, i LIMIT 50",
+           "SELECT d, i FROM t WHERE starts_with(d, e) OR i > 5 ORDER BY octet_length(d), i LIMIT 50",
+           "SELECT d, e, i FROM t WHERE starts_with(d, e) OR i % 7 > 5 ORDER BY octet_length(d || e), i LIMIT 50",
+           "SELECT d, i FROM t WHERE upper(d) <> 'X' AND i % 3 = 0 ORDER BY octet_length(d), i LIMIT 50",
+           "SELECT i, CASE WHEN i < 100 THEN repeat(d, 30) ELSE d END AS a FROM t ORDER BY octet_length(a), i LIMIT 50",
+           "SELECT v % 5 AS k, max(upper(d)) AS m FROM t GROUP BY k ORDER BY k",
+           "SELECT v % 5 AS k, max(upper(d)) AS m FROM t WHERE d <> e GROUP BY k ORDER BY k",
+           "SELECT t.i, t.d, u.v FROM t LEFT JOIN u ON upper(t.d) = u.name AND t.i = u.i ORDER BY t.v, t.i LIMIT 50",
+       }) {
+    const auto profile = both.numbers.Sql(sql).Collect({.memory_limit = uint64_t{6} << 20, .profile = true}).profile();
+    uint64_t steps = 0;
+    for (const auto& op : profile->operators)
+      if (op.name == "ArrowScan") steps += op.batches_out;
+    if (!steps || steps > 300) throw std::runtime_error(std::to_string(steps) + " steps: " + sql);
+    both.Check(sql, true);
+  }
+}
+
+// A table made of these rows has the texts, and the numbers beside them. Batches with dictionaries of their own keep these.
+void TablesKeepTheNumbers() {
+  auto runtime = MakeTestRuntime({2, 1, uint64_t{1} << 30});
+  uint32_t seed = 50;
+  for (const Shape& shape : {Shape{}, Shape{.entry_nulls = false, .registered = true}, Shape{.empty = 0, .small_numbers = true}, Shape{.entry_nulls = false, .unaligned = true}}) {
+    const Coded coded(shape, ++seed);
+    const Both both(coded, runtime);
+    const auto run = [&](const std::string& sql) {
+      for (const auto* session : {&both.numbers, &both.texts}) (void)const_cast<Session*>(session)->Execute(sql);
+    };
+    run("CREATE TABLE s AS SELECT * FROM t");
+    const auto stored = std::get<detail::TableCatalogEntry>(detail::CatalogAccess::Get(both.numbers)->database->Lookup("main", "s")->payload).table;
+    size_t numbered = 0;
+    for (const auto& batch : stored.batches()) numbered += detail::TextEntriesOf(detail::Columns(batch)[0]) != nullptr;
+    CHECK(numbered + 1 >= stored.batches().size());  // One has no texts.
+    run("INSERT INTO s SELECT * FROM t WHERE i < 150; DELETE FROM s WHERE i % 11 = 3; UPDATE s SET d = e WHERE v % 7 = 2");
+    for (const std::string sql : {"SELECT * FROM s", "SELECT d, e, count(*) AS n FROM s GROUP BY d, e", "SELECT max(d) AS a, min(e) AS b, count(d) AS c FROM s",
+                                  "SELECT s.d, count(*) AS n FROM s JOIN u ON s.d = u.name WHERE s.e <> 'x' GROUP BY s.d", "SELECT d, e, i FROM s ORDER BY d, e, i, v LIMIT 30"})
+      both.Check(sql, true);
+  }
+}
+
+// Some rows are longer than a block of a file, and those go to disk without a copy of their texts. With `heaps`, each thread has best rows
+// of its own, and with a full sort or one thread they are all together.
+void SortsThatWriteToDisk(size_t threads, bool heaps) {
+  const auto directory = MakeTestDirectory("dictionary-rows");
+  const auto least = detail::HeapsBytes().exchange(heaps ? 1 << 20 : 1 << 30);
+  auto runtime = MakeTestRuntime({threads, 1, uint64_t{1} << 30, directory});
+  {
+    const Coded coded({.rows = 80, .batches = 3, .words = 10, .longest = 90000, .entry_nulls = false}, 11);
+    const Both both(coded, runtime, uint64_t{6} << 20);
+    // The result is short, but the sort in the middle has to keep the whole rows. Of these, only the computed text takes memory. It is a
+    // key, or else it would be computed for the rows that stay only.
+    for (const std::string order : {"v DESC, i, wide LIMIT 40", "e DESC, i, wide LIMIT 40", "v, i, wide", "d, i, wide"}) {
+      if (heaps && order.find("LIMIT") == order.npos) break;  // These have no heaps.
+      const auto sql = "SELECT i, substr(d, 1, 9) AS x, octet_length(e) AS y, octet_length(wide) AS z FROM (SELECT * FROM (SELECT d, e, v, i, "
+                       "repeat('x', 80000) || i AS wide FROM t) w ORDER BY " + order + ") q ORDER BY i";
+      both.Check(sql);
+      const auto profile = both.numbers.Sql(sql).Collect({.profile = true}).profile();
+      CHECK(profile->total_spilled_bytes > 0);
+      if (order.find("LIMIT") == order.npos) continue;
+      // One heap puts its rows in order before it writes them. Those of several threads write first, and one sort goes on from there.
+      const auto first = [&](std::string_view step) {
+        uint64_t start = UINT64_MAX;
+        for (const auto& span : profile->spans) if (span.name == step) start = std::min(start, span.start_ns);
+        return start;
+      };
+      CHECK((first("Sort.SpillRun") < first("TopK.Order")) == heaps);
+    }
+  }
+  detail::HeapsBytes() = least;
+  std::error_code ignored;
+  std::filesystem::remove_all(directory, ignored);
+}
+
+// A heap of best rows lets go of the batches with the texts that the scan has written out. Of these rows, the texts take about 20 MB.
+void BestRowsLeaveTheirBatches() {
+  const Coded coded({.rows = 50000, .batches = 1, .words = 50, .longest = 400, .nulls = false, .entry_nulls = false, .empty = 9}, 81);
+  for (const size_t threads : {1, 4}) {
+    const Both both(coded, MakeTestRuntime({threads, 1, uint64_t{1} << 30}), uint64_t{6} << 20);
+    for (const std::string sql : {"SELECT d, e, i, v FROM t ORDER BY octet_length(d), i LIMIT 1000", "SELECT i, upper(e) AS x FROM t ORDER BY d || e DESC, i LIMIT 1000"})
+      both.Check(sql, true);
+  }
+}
+
+void JoinsThatWriteToDisk() {
+  const auto directory = MakeTestDirectory("dictionary-rows");
+  auto runtime = MakeTestRuntime({4, 1, uint64_t{1} << 30, directory});
+  {
+    const Coded coded({}, 31);
+    const Both both(coded, runtime, uint64_t{8} << 20);
+    const detail::JoinsGoToDisk always;
+    for (const auto& sql : kJoins) both.Check(sql);
+    CHECK(both.numbers.Sql(kJoins.front()).Collect({.profile = true}).profile()->total_spilled_bytes > 0);
+  }
+  std::error_code ignored;
+  std::filesystem::remove_all(directory, ignored);
+}
+
+// The numbers of a table stay where they are, and a result refers to them. These limits have room for the texts, but not for a copy of the
+// two numbers of each row beside them.
+void JoinsHandOnTheOtherColumns() {
+  auto runtime = MakeTestRuntime({1, 1, uint64_t{1} << 30});
+  const Coded coded({.rows = 100000, .batches = 1, .words = 5, .longest = 0, .nulls = false, .entry_nulls = false}, 21);
+  const uint64_t copies = coded.rows * 2 * sizeof(int64_t);
+  for (const auto& [sql, limit] : {std::pair("SELECT d, i, v FROM t WHERE NOT EXISTS (SELECT 1 FROM u WHERE u.i = t.i + 100000)", copies),
+                                   std::pair("SELECT t.d, t.i, t.v, u.v AS x FROM t LEFT JOIN u ON t.i = u.i", copies + coded.rows * sizeof(int64_t))}) {
+    const Both both(coded, runtime, limit);
+    const auto sums = Both::Sums(both.numbers, sql);
+    CHECK(sums.rows == coded.rows && sums.SameRows(Both::Sums(both.texts, sql)));
+  }
+}
+
+// With little memory the scan takes few rows at a time if their texts are long. But here only the numbers of the texts go through the join to
+// the sort or the grouping, and a row of those is short.
+void LongTextsDoNotMakeShortSteps() {
+  auto runtime = MakeTestRuntime({4, 1, uint64_t{1} << 30});
+  const Coded coded({.rows = 40000, .batches = 1, .words = 30, .longest = 900, .nulls = false, .entry_nulls = false, .empty = 9}, 61);
+  const Both both(coded, runtime);
+  const auto check = [&](const std::string& sql, bool few) {
+    const auto profile = both.numbers.Sql(sql).Collect({.memory_limit = uint64_t{6} << 20, .profile = true}).profile();
+    uint64_t steps = 0;
+    for (const auto& op : profile->operators)
+      if (op.name == "ArrowScan") steps += op.batches_out;
+    if (!steps || (steps <= 30) != few) throw std::runtime_error(std::to_string(steps) + " steps: " + sql);
+    both.Check(sql, true);
+  };
+  check("SELECT i FROM (SELECT d, i FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.name = t.d) ORDER BY v, i LIMIT 50) q WHERE d > ''", true);
+  check("SELECT t.i, t.d FROM t LEFT JOIN u ON t.i = u.i ORDER BY t.v, t.i LIMIT 50", true);
+  check("SELECT t.d, count(*) AS n FROM t LEFT JOIN u ON t.i = u.i GROUP BY t.d ORDER BY n, t.d LIMIT 5", true);
+  check("SELECT d, i FROM t WHERE d <> 'x' AND EXISTS (SELECT 1 FROM u WHERE u.name = t.d) ORDER BY v, i LIMIT 50", true);
+  // These joins write out the text of each row. So they get only a few rows at a time.
+  check("SELECT t.v % 5 AS k, max(t.d || coalesce(u.v, 0)) AS m FROM t LEFT JOIN u ON t.i = u.i GROUP BY k ORDER BY k", false);
+  check("SELECT t.i, t.d || 'x' AS e FROM t LEFT JOIN u ON t.i = u.i ORDER BY t.v, t.i LIMIT 50", false);
+}
+
+// With few words for many rows, a sort gives each word a rank and compares these. With less memory it compares the texts, or goes to disk.
+void SortsByRanks(size_t threads) {
+  const auto directory = MakeTestDirectory("dictionary-rows");
+  auto runtime = MakeTestRuntime({threads, 1, uint64_t{1} << 30, directory});
+  // So short steps that the threads share the work on the entries, and then that on the rows.
+  const auto steps = std::exchange(detail::sort_step_rows, detail::SortStepRows{.order = 32});
+  {
+    // Each batch has dictionaries of its own, where a word can be null and can be there twice.
+    const Coded coded({.rows = 3000, .batches = 4, .words = 40}, 5);
+    for (const uint64_t limit : {uint64_t{64} << 20, uint64_t{2} << 20, uint64_t{1} << 20}) {
+      const Both both(coded, runtime, limit);
+      for (const std::string sql : {"SELECT d, e, i FROM t ORDER BY d DESC NULLS FIRST, i", "SELECT e, i FROM t ORDER BY v, e, d NULLS FIRST, i DESC",
+                                    "SELECT i, row_number() OVER (PARTITION BY d ORDER BY i) AS n FROM t"}) {
+        const auto before = detail::SortsWithRanks().load();
+        both.Check(sql);
+        const auto sorts = detail::SortsWithRanks().load() - before;
+        CHECK(limit == uint64_t{64} << 20 ? sorts == 1 : sorts <= 1);
+      }
+    }
+    // If there are ranks, and then no memory for an index of the rows, the ranks go and the sort begins again with the texts. It has no
+    // directory to write to.
+    const Both both(coded, MakeTestRuntime({threads, 1, uint64_t{1} << 30}));
+    detail::sort_step_rows.refuses_ranked = true;
+    const auto before = detail::SortsWithRanks().load();
+    both.Check("SELECT d, e, i FROM t ORDER BY d DESC NULLS FIRST, i");
+    CHECK(detail::SortsWithRanks().load() == before + 1);
+  }
+  detail::sort_step_rows = steps;
+  std::error_code ignored;
+  std::filesystem::remove_all(directory, ignored);
+}
+
+// The texts of all rows have about 20 MB. The sort has to keep all rows, but the result does not.
+void SortsTakeNumbersFromJoins() {
+  auto runtime = MakeTestRuntime({1, 1, uint64_t{1} << 30});
+  const Coded coded({.rows = 100000, .batches = 1, .words = 50, .longest = 400, .nulls = false, .entry_nulls = false}, 41);
+  const Both both(coded, runtime);
+  for (const std::string sql : {"SELECT t.d, t.i, u.v FROM t LEFT JOIN u ON t.i = u.i ORDER BY t.v, t.i",
+                                "SELECT d, i FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.name = t.d) ORDER BY v, i",
+                                "SELECT t.d, t.i, a.v FROM t LEFT JOIN u a ON t.i = a.i AND t.d = a.name LEFT JOIN u b ON t.i = b.i ORDER BY t.v, t.i"}) {
+    detail::RowSums sums;
+    auto stream = both.numbers.Sql(sql).Stream({.memory_limit = uint64_t{12} << 20});
+    while (const auto batch = stream.Next()) sums.Add(*batch);
+    CHECK(sums.SameRows(Both::Sums(both.texts, sql)));
+  }
+}
+
+// The scan borrows the numbers of each batch from the application and gives them back after it. That is no news for those who sleep. So
+// each context takes its batches, looks once more at the end, and nobody is woken in between. With 64 threads and as many batches, most
+// threads slept and were woken after each batch.
+void ABatchThatIsDoneWakesNobody() {
+  constexpr size_t contexts = 32, batches = 24;
+  const Coded coded({.rows = 2000 * batches, .batches = batches}, 7);
+  const auto [runtime, order] = ChosenOrder::Make({contexts, 1, uint64_t{1} << 30});
+  Session session(runtime, 1 << 28);
+  coded.AddTo(session, "t");
+  for (const std::string sql : {"SELECT i, d FROM t WHERE v % 3 = 0", "SELECT d, count(*) AS n FROM t GROUP BY d"})
+    for (uint64_t seed = 0; seed < 10; ++seed) {
+      order->Seed(seed);
+      const auto before = order->steps();
+      auto result = detail::QueryAccess::StartCollect(session.Sql(sql));
+      CHECK(order->waiting() == contexts);
+      order->RunAll();
+      CHECK(result.WaitFor(std::chrono::milliseconds(0)) && result.Finish().num_rows());
+      order->RunAll();
+      const auto steps = order->steps() - before;
+      if (steps > 2 * contexts + 2) throw std::runtime_error(std::to_string(steps) + " steps of " + std::to_string(contexts) + " contexts: " + sql);
+    }
+}
+}  // namespace
+
+int main() {
+  try {
+    RUN(TheSameRowsAsPlainTexts(1));
+    RUN(TheSameRowsAsPlainTexts(4));
+    RUN(NumbersTakeFewThreads());
+    RUN(StepsByTheLengthOfTheTexts());
+    RUN(TablesKeepTheNumbers());
+    RUN(SortsThatWriteToDisk(1, false));
+    RUN(SortsThatWriteToDisk(4, false));
+    RUN(SortsThatWriteToDisk(4, true));
+    RUN(BestRowsLeaveTheirBatches());
+    RUN(JoinsThatWriteToDisk());
+    RUN(JoinsHandOnTheOtherColumns());
+    RUN(SortsTakeNumbersFromJoins());
+    RUN(SortsByRanks(1));
+    RUN(SortsByRanks(4));
+    RUN(LongTextsDoNotMakeShortSteps());
+    RUN(ABatchThatIsDoneWakesNobody());
+  } catch (const std::exception& e) {
+    std::cerr << e.what() << '\n';
+    return 1;
+  }
+}

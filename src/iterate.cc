@@ -40,7 +40,7 @@ static void AddRows(const Input& input, std::optional<uint64_t>& rows) {
 // The same values in a column of `type`, whose inner fields can be null where those of the column cannot.
 static Column WithType(const std::shared_ptr<QueryBudget>& budget, Column column, const Type& type) {
   const auto from = column.children;
-  if (from && from->type != type)
+  if (from && type.is_nested() && from->type != type)
     column.children = NestedColumns::Make(budget, type, from->length, [&](size_t i) {
       return WithType(budget, from->columns[i], type.fields()[i].type);
     });
@@ -124,15 +124,20 @@ InvokeResult Iteration::Between(QueryState& query, size_t context) {
     case Phase::Emit: result = Emit(query); break;
     case Phase::Done: result = InvokeResult::Finished; break;
   }
-  const bool leave = context >= team_.load(std::memory_order_relaxed);
+  const auto team = team_.load(std::memory_order_relaxed);
   between_.store(true, std::memory_order_release);
-  if (!leave) return result;
+  if (context < team) {
+    // The next step is for whoever comes first, and that is mostly this context.
+    if (team > 1 && result == InvokeResult::Ready) OweWake();
+    return result;
+  }
   query.Wake();
   return InvokeResult::Waiting;
 }
 
 // A round asks for a kept part when it gets to it. Every context has to come to the stages of that part,
-// because a scan ends when all of them have seen its end.
+// because a scan ends when all of them have seen its end. They do so without this wake as well, only later: the size of a part is not
+// known until it is complete, so the round has all contexts until then, and each of them asks for the part itself.
 void Iteration::WakeForParts(QueryState& query) {
   if (asked_.load(std::memory_order_relaxed) == kept_.size()) return;
   const size_t asked = std::ranges::count_if(kept_, [](const SharedReader& kept) { return kept.part().requested.load(); });
@@ -199,6 +204,8 @@ void Iteration::Open(QueryState& query, size_t context) {
   round_ = std::move(round);
   phase_ = Phase::Run;
   gate_.Open();
+  // This only saves time. The rows of the round wait for nothing, so the context that comes first reads them at once, and their end
+  // wakes the others.
   if (others) query.Wake();
 }
 

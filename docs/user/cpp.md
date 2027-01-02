@@ -95,7 +95,8 @@ the query uses them.
   In a window, `Expr::EwmMean` and `Expr::EwmMeanByTime` give exponentially weighted means.
   Sort with `query.Sort({{"key"}, {"total", true}})` (here, ascending `key` then
   descending `total`). Call `Collect()` for a table or `Stream()` for a move-only
-  cursor; both accept `ExecutionOptions` with `memory_limit` and `max_contexts`.
+  cursor; both accept `ExecutionOptions` with `memory_limit`, `max_contexts` and `cancel`. Without `max_contexts`, a query
+  [takes as many threads as its work is worth](python.md#how-many-threads-a-query-takes).
   Without a limit of its own, a query gets that of its session, which is 128 MiB for
   `Session(runtime)`. With 32 threads or more, this can be too little for all of them to
   read a Parquet file at the same time, and the query is slower than it could be. Give the
@@ -127,6 +128,41 @@ now for its next queries. Set `RuntimeOptions::kept_memory_limit` to change how
 much it may keep, or to zero to keep none. See
 [memory between queries](python.md#memory-between-queries) for the default and
 for when the memory goes back.
+
+Call `Runtime::Executions()` or `Session::Executions()` from any thread to list
+in-flight queries as `ExecutionInfo` snapshots. Each entry reports a runtime-unique
+`execution_id` (matching `ResultStream::execution_id()`, which stays valid after
+EOF or `Close()`), `session_id` (matching `Session::id()`), `state` (`Queued`,
+`Admitted`, or `Stopping`), `elapsed_ns` (since registration), `admission_wait_ns`
+(time spent waiting for initial memory admission before starting), `memory_limit`
+(the execution's current working-memory budget), `reserved_bytes` (working-memory
+bytes currently reserved for this execution in the runtime's admission ledger, zero
+while queued or once released during cleanup), and the optional
+`ExecutionOptions::tag` string. When an unread open result gives unused memory back,
+`reserved_bytes` drops to what it still holds and rises again when memory is
+restored; the execution stays `Admitted` even while waiting to get its memory back.
+Entries in one list are read as active queries are walked and do not represent a
+single simultaneous instant.
+
+To let SQL on a session read runtime-wide diagnostics (`quixote_memory()`,
+`quixote_spill()`, runtime rows of `quixote_settings()`, and other sessions'
+executions in `quixote_queries()`), call `session.SetRuntimeDiagnostics(true)`. By
+default (`false`), a session can inspect only its own settings in
+`quixote_settings()` and its own in-flight executions in `quixote_queries()`, and
+SQL cannot change this setting.
+
+## Share an in-memory database
+
+Use `Database::Make(runtime)` and `db->Connect()` to open several sessions
+against the same in-memory `main` schema on one runtime. Ordinary tables and
+views survive after all sessions close while the database handle stays alive;
+temporary objects, registered queries, host functions, external catalogs,
+file-format SQL hooks and `Session::Cancel()` remain per session. Materialize remote or expensive inputs once with `CREATE TABLE ... AS SELECT`:
+stored tables stay in `held_bytes` until dropped or until the database, its
+sessions, and any `Query` built from those sessions are destroyed. Another
+session reading a shared file registered with `RegisterParquet` or
+`RegisterVortex` still needs `EnableParquetSql` or `EnableVortexSql` on that
+session.
 
 ## Exchange Arrow data
 
@@ -176,7 +212,7 @@ See [window functions](semantics.md#window-functions) for the rules.
 
 ## Disk spilling
 
-Set `RuntimeOptions::spill_directory` to a writable directory to let sorts, also those of windows, hash joins, as-of joins, grouped aggregates, set operations and parts of a query that are read several times write temporary files. Set `max_spill_bytes` to limit their combined live size across queries. No part of the path may be a symbolic link; `std::filesystem::canonical` resolves them.
+Set `RuntimeOptions::spill_directory` to a writable directory to let sorts, also those of windows, hash joins, as-of joins, grouped aggregates, set operations and parts of a query that are read several times write temporary files. Set `max_spill_bytes` to limit their combined live size across queries. No part of the path may be a symbolic link; `std::filesystem::canonical` resolves them. A query can have hundreds of these files open. If they take more than a quarter of what the process may open, further ones share a single large file on Linux and macOS, and its space can come back to the disk later.
 
 ## Nested Arrow columns
 
@@ -221,9 +257,10 @@ you already have an Arrow C Stream of the requested columns, return
 - **Filters.** Quixote filters every row itself, so you can return all of them. To
   send less, use `request.filters`. Each entry has a `column`, which is a position in
   the registered schema, and says what a row needs there to pass:
-    - `min` and `max`: the smallest and largest value of an integer or date column,
-      from filters such as `id >= 95` or `BETWEEN`. Each has a `value`. If `inclusive` is
-      false, that value itself does not pass. For now it is always true.
+    - `min` and `max`: the smallest and largest value of an integer, date, unzoned
+      timestamp, or floating-point column, from filters such as `id >= 95`, `lat < 40.0`,
+      or `BETWEEN`. Each has a `value`. If `inclusive` is false, that value itself does
+      not pass.
     - `one_of`: a text column must have one of these values, from `site = 'oslo'`.
     - `none_of`: it must have none of these, from `site <> 'oslo'`. Never beside `one_of`.
     - `nulls`: `Only` for `IS NULL`. `None` if a null cannot pass, from `IS NOT NULL`
@@ -232,15 +269,25 @@ you already have an Arrow C Stream of the requested columns, return
     Each of them stands for itself. Use the ones you like, leave out the rows that
     break them, and no others. A later release can fill them for more types, so skip an
     entry if you do not handle the type of its column. `as_int64()` reads a date as
-    days since 1970 for Date32 and as milliseconds for Date64. Compare those numbers and
-    not whole days: for `day < DATE '1970-01-03'`, the largest value is the last
-    millisecond of the day before. Text is compared byte by byte, zeros included.
+    days since 1970 for Date32, as milliseconds for Date64, and as ticks in the column's
+    time unit for an unzoned timestamp. Compare those numbers and not whole days or
+    seconds: for `day < DATE '1970-01-03'`, the largest value is the last millisecond of
+    the day before, and for `time < TIMESTAMP '2025-01-01 05:00:00'` on a microsecond
+    column, it is `2025-01-01 04:59:59.999999`. For `Float32` and `Float64`, read bounds
+    with `as_double()`; `inclusive` describes the emitted endpoint (adjusted to a
+    representable value of the column's type and never `NaN` or `-0.0`), `-0.0` equals
+    `0.0`, and `NaN` is greater than every number (including `+inf`), so `x > 5` lets
+    `NaN` pass in SQL — treat `NaN` as above `+inf` (and keep rows or chunks that may
+    hold `NaN` when there is no `max`), because a plain C++ `>` check would drop it.
+    Text is compared byte by byte, zeros included.
+
 - **What leaves the machine.** A hint contains values from the query: its literals and the
   values of its parameters. If you send hints to a server, it sees them.
 - **When there is no hint.** A filter can always come without one. That is so for
-  `OR`, `IN`, `LIKE`, a range on a UInt64 column, and a filter that follows one that
-  can fail. If a query reads the table twice, the source is opened once for both, and
-  usually gets no hints, even if both parts have the same `WHERE`.
+  `OR`, most `IN`, `LIKE`, a range on a UInt64 or zoned timestamp column, and a filter
+  that follows one that can fail. If a query reads the table twice, the source is
+  opened once for both, and usually gets no hints, even if both parts have the same
+  `WHERE`.
 - **Size.** If you know about how many rows the table has, say so with
   `FromSource(schema, open, {.estimated_rows = 5'000'000})`. A join keeps its smaller
   side in memory, and Quixote assumes 10,000 rows if you say nothing. Count the whole
@@ -253,15 +300,17 @@ you already have an Arrow C Stream of the requested columns, return
   table has no key, or none within the filter of the query, it does not call `open`. A
   range comes under these conditions:
     - A row of your table counts only if it has a match, as in an inner join,
-      `IN (SELECT ...)` or `EXISTS`. A list such as `IN (2, 5)` is not a join.
+      `IN (SELECT ...)` or `EXISTS`, or if it comes second in a `LEFT JOIN` with a
+      smaller table. A list such as `IN (2, 5)` is not a join.
     - The keys are compared as `INTEGER`, `BIGINT` or `DATE`. Your column can have a smaller
       whole-number type if the other side has one of these.
     - The query reads your table only once, and the other side fits in memory.
 
-  It is off because it shows your source values of another table: with a single key, the
-  key itself. If the source asks a server, the server sees them. So the application
-  should decide about it. A library that provides the source should ask and not turn it
-  on by itself.
+    It is off because it shows your source values of another table: with a single key, the
+    key itself. If the source asks a server, the server sees them. So the application
+    should decide about it. A library that provides the source should ask and not turn it
+    on by itself.
+
 - **Waiting.** `open` and `Next()` may wait for a server as long as they like. Each
   call runs on a thread that has nothing else to do, so other queries, files and
   [your functions](#call-your-own-function) go on meanwhile. Quixote starts such a thread
@@ -339,6 +388,32 @@ they return. Starting a query and releasing a batch never do. Code that Quixote 
 such as `Next()` or a release callback, may call `Session::Cancel()` too. Quixote then
 calls `RequestCancel()` on another thread, or after your code has returned, so do not wait
 for it there.
+
+### Wait without holding a thread (experimental)
+
+If many queries wait on external readiness at once, `Session::FromSource(std::shared_ptr<PollBatchSource>)`
+lets a single-use source park without occupying a waiting thread. `PollNext(SourceWake)`
+runs on an engine worker thread without holding any engine lock and must not block: return
+a `Batch`, `BatchEnd{}`, or keep `wake` and return `BatchPending{}` until `wake.Wake()` is
+called from any thread.
+
+```cpp
+--8<-- "examples/cpp/poll_source.cc"
+```
+
+The program prints `total=42`.
+
+- **Wake tokens.** After `Wake()`, the token is empty (`!wake`) and another `Wake()` does
+  nothing. Dropping `wake` without calling `Wake()` is allowed after returning a `Batch` or
+  `BatchEnd{}`, or after `RequestCancel()`; dropping a live token after `BatchPending{}`
+  fails the query on an engine worker thread, never on the caller's thread.
+- **Single use.** Like `BatchSource`, each `PollBatchSource` can be executed once; a second
+  execution fails with `ErrorCode::Invalid`.
+- **Memory while waiting.** While parked on `BatchPending{}`, the query keeps its memory
+  reservation. By default a query reserves a quarter of the runtime's memory, so four or
+  five idle waiting queries block every other query (even `SELECT 1`). Set
+  `ExecutionOptions::memory_limit` low (or use a small session limit) when many poll
+  queries may wait at the same time.
 
 ## Look up tables on demand
 
@@ -588,12 +663,45 @@ committed: mine=2/42 other=2/42
 - **The end.** Quixote does not know about your transaction. If your application ends or
   closes the session, roll back what is still open.
 
+### Let SQL and ADBC list your schemas, tables and columns
+
+This feature is experimental and can still change.
+
+By default, Quixote never asks a registered `Catalog` to list its objects: unscoped
+`SHOW TABLES`, `Session::ListTables()`, `information_schema` and ADBC `GetObjects` stay local
+so name-only and offline catalogs are never contacted unexpectedly.
+
+To let users discover your catalog, override `Catalog::SupportsListing()` to return `true`
+and override `ListSchemas`, `ListTables` and `ListColumns` on your `Catalog` (or on the
+`CatalogTransaction` returned by `BeginStatement()` so every lookup and listing in one
+statement sees the same snapshot):
+
+- **Where it runs.** `information_schema.schemata`, `information_schema.tables`,
+  `information_schema.views`, `information_schema.columns`, catalog-scoped
+  `SHOW TABLES FROM <catalog>[.<schema>]` (or `IN`), and ADBC `GetObjects` all call the same
+  methods. Unscoped `SHOW TABLES` and `Session::ListTables()` remain local.
+- **Filters and batches.** Direct `WHERE` conditions (`column = constant` or
+  `table_catalog IN (constants)` in the top-level `AND`, on a column belonging to one
+  non-nullable listing table outside `USING`/`NATURAL` joins) route only to those catalogs
+  and pass exact schema and table filters in `CatalogListFilter`. With any other condition
+  all opted-in catalogs are listed, and one that fails makes the query fail. Pass results to
+  `emit` in batches and stop when `emit` returns `false`, which lets simple `LIMIT` queries
+  end early.
+- **Metadata only.** Listing schemas and table names should not open data files or resolve row
+  sources. Honor `context.cancel()` while waiting.
+
 ### Cancel a lookup that waits
 
 `Session::Cancel()` cancels all statements and queries of the session, and so does
 `Session::Close()`. `Runtime::Close()` does it for all sessions. A statement that is still being planned fails with
 `ErrorCode::Cancelled`, whether it waits for a lookup or not. What you start after
 `Cancel()` is not affected. After `Close()` you cannot start any.
+
+To cancel one execution without stopping the rest of the session, create a
+`CancelSource` and pass `source.token()` in `ExecutionOptions::cancel` (experimental).
+`source.Cancel()` may be called from any thread, including from a callback of a query,
+and returns without waiting for the cancelled query to end. Copies share state, and
+destroying a `CancelSource` does not cancel its token.
 
 Quixote cannot interrupt your function. The statement ends when the function returns,
 and its answer or exception no longer counts. So let a function that waits for a server
@@ -844,3 +952,12 @@ The program prints `home: visits=12, users=4` and `shop: visits=2, users=1`.
   256 times before that.
 - **Names.** The rules are those of `RegisterFunction`. One name cannot stand for a scalar
   function and an aggregate.
+
+## Inspect available functions
+
+`Session::ListFunctions()` (experimental) returns the signatures of all built-in SQL
+functions and any host scalar, aggregate, or table functions registered on that session,
+one `FunctionInfo` per overload, without invoking host callbacks. Attach optional
+`FunctionMetadata` (`description` and `examples`) to `ScalarFunction`, `Aggregate<State>`,
+or `TableFunction` before registering it. SQL queries can inspect the same catalog through
+`SELECT * FROM quixote_functions()`.

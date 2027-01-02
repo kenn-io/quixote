@@ -224,7 +224,7 @@ class State final : public ScanState {
     for (const auto& binding : runtime_filters) {
       const auto column = projection.filters[binding.column];
       keys_.push_back({filter_positions_[binding.column], 0,
-                       ValueBitWidth(files_->schema.fields[column].type) / 8, binding.filter});
+                       *KeyLanes::Of(files_->schema.fields[column].type), binding.filter});
     }
     PlanPushdown(projection, contexts);
     for (std::size_t i = 0; i < contexts; ++i) contexts_.push_back(std::make_unique<Context>(resource_.get()));
@@ -378,7 +378,8 @@ class State final : public ScanState {
 
  private:
   struct JoinKey {
-    std::size_t position, pushed_position, width;
+    std::size_t position, pushed_position;
+    KeyLanes lanes;
     const RuntimeFilter* filter;
   };
 
@@ -648,17 +649,24 @@ class State final : public ScanState {
     const auto matches = CompactMasks(rows, reinterpret_cast<std::byte*>(selection.data()),
         [&](uint64_t row, unsigned lanes) {
           uint64_t mask = UINT64_MAX >> (64 - lanes);
-          for (const auto& key : keys_) {
+          auto before = lanes;
+          for (size_t k = 0; k < keys_.size() && mask; ++k) {
+            if (work.Rests(k)) continue;
+            const auto& key = keys_[k];
             const auto& column = c.slice[c.pushed ? key.pushed_position : key.position];
             const auto offset = column.offset + row;
-            mask &= key.filter->Mask(column.values.data() + offset * key.width, key.width, lanes);
+            mask &= key.filter->Mask(column.values.data() + offset * key.lanes.width, key.lanes, lanes);
             if (column.validity.size())
               mask &= ValidityMask(reinterpret_cast<const uint8_t*>(column.validity.data()), offset, lanes);
-            if (!mask) break;
+            const auto after = static_cast<unsigned>(std::popcount(mask));
+            if (k < work.key_trials.size()) work.key_trials[k].tested += before, work.key_trials[k].left_out += before - after;
+            before = after;
           }
           return mask;
         });
-    if (auto* scan = work.scan_profile) {
+    const bool tested = work.TestsKeys();
+    for (auto& trial : work.key_trials) trial.rest -= std::min(trial.rest, rows);
+    if (auto* scan = work.scan_profile; scan && tested) {
       ProfileSlot::Add(scan->op.runtime_filter_rows_in, rows);
       ProfileSlot::Add(scan->op.runtime_filter_rows_pruned, rows - matches);
     }
@@ -950,15 +958,15 @@ Query ScanVortex(const Session& session, const std::vector<std::string>& paths,
 
 void EnableVortexSql(Session& session) {
   detail::FileFormatSqlHooks hooks;
-  hooks.scan = [](const Session& s, const std::vector<std::string>& paths, const detail::FileScanOptions&,
-                  const std::shared_ptr<const detail::OpenedFiles>&) { return ScanExpandedVortex(s, paths); };
+  hooks.scan = [](const Session& s, const std::vector<std::string>& paths, const detail::FileScanOptions&) {
+    return ScanExpandedVortex(s, paths);
+  };
   hooks.inspect = [](const Session& s, const std::vector<std::string>& paths) {
     return ScanExpandedVortex(s, paths).schema();
   };
-  hooks.write = [](const Query& query, const std::string& path, std::string_view /*compression*/,
-                   std::optional<int> /*compression_level*/, bool overwrite, ExecutionOptions options,
-                   const std::function<bool()>& cancelled) {
-    return detail::vortex::StartWrite(query, path, {.overwrite = overwrite}, options, cancelled);
+  hooks.write = [](const Query& query, const std::string& path, const detail::CopyWriteOptions& copy,
+                   ExecutionOptions options, const std::function<bool()>& cancelled) {
+    return detail::vortex::StartWrite(query, path, {.overwrite = copy.overwrite}, options, cancelled);
   };
   detail::CatalogAccess::SetFormatHooks(session, "vortex", std::move(hooks));
 }

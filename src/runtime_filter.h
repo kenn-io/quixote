@@ -4,10 +4,23 @@
 #include <cstddef>
 #include <cstring>
 #include <memory_resource>
+#include <optional>
 #include <span>
 #include <vector>
 
+namespace quixote {
+class Type;
+}
 namespace quixote::detail {
+// How a column stores the keys that a filter tests. Only types whose values all fit into the 64 bits and the sign of a filter have
+// lanes: integers but for UBIGINT, dates and times. So a small key never looks like a larger one of the other side.
+struct KeyLanes {
+  uint8_t width;  // in bytes: 1, 2, 4 or 8
+  bool has_sign;
+  static std::optional<KeyLanes> Of(const Type& type);
+  int64_t Load(const std::byte* value) const;
+};
+
 // Immutable after publication through the join build gate. Exact signed bounds
 // surround an exact bitmap, a folded bitmap or a two-bit blocked Bloom filter.
 class RuntimeFilter {
@@ -25,6 +38,13 @@ class RuntimeFilter {
   // Whether an exact map of `words` is worth its memory for `rows` keys. Small
   // maps fit in L1. Avoid a large sparse map for a few keys.
   static bool WorthExact(uint64_t words, size_t rows) { return words <= 4096 || words <= rows / 2 + 1; }
+  // All scan filters of a join together stay within a share of the working
+  // budget. An exact bitmap rejects every row without a match, so it may take
+  // more than a filter that lets some of them through.
+  static uint64_t ExactShare(uint64_t limit) { return limit / 32; }
+  // The bytes for one of a join's `filters` scan filters. Let large builds use
+  // an exact bitmap when its cost is proportional to the number of keys.
+  static uint64_t Capacity(size_t rows, int64_t low, int64_t high, bool prefer_exact, size_t filters, uint64_t limit);
   void ClearRange(size_t begin, size_t end);
   void Insert(int64_t key);
   // Exact maps count newly inserted keys in [low, high]. A caller using
@@ -35,7 +55,10 @@ class RuntimeFilter {
   void SetPruningKeys(std::span<const int64_t> complete_keys);
   bool MayMatchRange(int64_t first, int64_t last) const;
   bool Contains(int64_t key) const;
+  // `width` is 4 or 8, and the values have a sign.
   uint64_t Mask(const std::byte* values, unsigned width, unsigned count) const;
+  // For at most 64 values of any kind.
+  uint64_t Mask(const std::byte* values, KeyLanes lanes, unsigned count) const;
   bool empty() const { return low > high; }
   bool sparse_exact() const { return dense_ && distinct_ <= (uint64_t(high) - uint64_t(low)) / 8; }
   void KeepBoundsIfNearlyFull() {

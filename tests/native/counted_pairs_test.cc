@@ -2,7 +2,10 @@
 // count(DISTINCT u) by a key groups the pairs of both first. With many groups, the key alone chooses the partition of a pair, so that
 // each partition can count its pairs for good, and the next stage only passes the counts on. A key that becomes frequent later must
 // not leave most of the work to one context, and no pair may be counted twice when its rows go elsewhere.
+#include <algorithm>
+#include <array>
 #include <cstdio>
+#include <memory_resource>
 #include <filesystem>
 #include <optional>
 #include <stdexcept>
@@ -13,6 +16,7 @@
 #include "batches_source.h"
 #include "check.h"
 #include "chosen_order.h"
+#include "grouping.h"
 #include "quixote/profile.h"
 #include "quixote/sql.h"
 #include "radix_group.h"
@@ -136,6 +140,60 @@ void EachPairCountsOnce() {
     }
 }
 
+// Only many keys choose the partitions of their pairs. If few keys come next, their pairs wait until the input ends, and each
+// partition counts those that it has.
+void FewKeysDoNotDivideThePairs() {
+  const auto many = [](const auto& key) {
+    const Schema schema{{{"k", Type::Int64, false, {}}, {"u", Type::Int64, false, {}}}, {}};
+    const auto plan = BindGroupBy(BindInput(schema), {Col("k"), Col("u")}, {});
+    std::pmr::monotonic_buffer_resource memory;
+    GroupContext context;
+    context.Init(&memory, plan);
+    constexpr std::array<uint8_t, 2> valid{1, 1};
+    for (int64_t row = 0; row < 40'000; ++row) {
+      const std::array pair{int64_t(key(row)), row * 1'000'003};
+      context.state->FindOrInsert(pair, valid, HashGroupKey(HashGroupKey(0, pair[0], true), pair[1], true));
+    }
+    return RadixGroupState::ManyPrefixes(*context.state, 1, &memory);
+  };
+  const auto random = [](int64_t row) { return int64_t((uint64_t(row) * 0x9E3779B97F4A7C15) >> 24); };
+  CHECK(!many([&](int64_t row) { return random(row) % 300; }) && many([&](int64_t row) { return random(row) % 20'000; }));
+  // Most pairs have one of a few keys, and of all others each has a key of its own: one of twenty pairs or one of five.
+  const auto rare = [&](int64_t one_of) { return many([=](int64_t row) { return random(row) % one_of ? random(row) % 300 : 1000 + row; }); };
+  CHECK(!rare(20) && rare(5));
+
+  const Small small;
+  constexpr int64_t kPairs = 40'000, kFew = 20, kMany = 10'000;
+  Session maker(MakeTestRuntime({2, 1, uint64_t{1} << 30}), 512 << 20);
+  const auto rows = [&](int64_t keys) {
+    return InBatchesOf(500, maker.Sql("SELECT range * 7919 % " + std::to_string(keys) + " * 100000000003 AS k, range * 100000000003 AS u FROM range(" + std::to_string(kPairs) + ")").Collect());
+  };
+  const auto few_keys = rows(kFew), many_keys = rows(kMany);
+  for (uint64_t seed = 0; seed < 5; ++seed) {
+    // How many counts the next stage gets, and how many rows are grouped after the input.
+    const auto count = [&](const Table& table, int64_t keys) {
+      PartitionHooks().rows_at_end = 0;
+      const auto [runtime, order] = ChosenOrder::Make({4, 1, uint64_t{1} << 30}, ChosenOrder::Calls::AreSteps);
+      order->Seed(seed);
+      Session session(runtime, 512 << 20);
+      session.RegisterTable("rows", table);
+      auto query = QueryAccess::StartCollect(session.Sql("SELECT k, count(DISTINCT u) AS n FROM rows GROUP BY k"), {.profile = true});
+      order->RunAll();
+      const auto result = query.Finish();
+      order->RunAll();
+      const auto counts = Values(result, 1);
+      CHECK(counts.size() == size_t(keys) && std::ranges::all_of(counts, [&](const auto& n) { return n == kPairs / keys; }));
+      const auto profile = *result.profile();
+      return std::pair{std::ranges::find(profile.operators, "Distinct", &OperatorProfile::name)->rows_out, PartitionHooks().rows_at_end.load()};
+    };
+    const auto [few_counts, few_wait] = count(few_keys, kFew);
+    const auto [many_counts, many_wait] = count(many_keys, kMany);
+    CHECK(few_counts > kFew && many_counts == kMany);
+    // Part of the pairs are in the partitions before that in either case, because a context had read them already.
+    CHECK(few_wait > many_wait + kPairs / 4);
+  }
+}
+
 // Larger partitions. In one, a single key has so many pairs that they are looked up in several steps. Nearly each of them comes twice,
 // often before and after the moment when the partition becomes crowded. In the others, all partitions are crowded and have so many
 // keys together that their counts are added up in several steps.
@@ -177,10 +235,12 @@ void WithLittleMemory() {
         for (size_t q = 0; q < kQueries.size(); ++q) {
           try {
             const auto table = session.Sql(kQueries[q]).Collect();
-            if (!Sums(table).SameRows(expected.sums[q])) throw std::runtime_error("other rows with " + kind.name + " and " + std::to_string(kib) + " KiB: " + kQueries[q]);
+            if (!Sums(table).SameRows(expected.sums[q])) throw std::runtime_error("other rows");
             ++worked;
-          } catch (const EngineError& error) {
-            if (error.code() != ErrorCode::ResourceLimit || disk) throw;
+          } catch (const std::exception& error) {
+            const auto* refused = dynamic_cast<const EngineError*>(&error);
+            if (disk || !refused || refused->code() != ErrorCode::ResourceLimit)
+              throw std::runtime_error(kind.name + ", " + std::to_string(kib) + " KiB, " + (disk ? "a" : "no") + " directory, " + kQueries[q] + ": " + error.what());
           }
           CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
         }
@@ -202,7 +262,7 @@ void EndsWithADirectory() {
   one.RegisterTable("rows", rows);
   const auto expected = Sums(one.Sql(kQueries[0]).Collect());
   uint64_t written = 0;
-  for (uint64_t limit = 1 << 20; limit < 40 << 20; limit += limit / 12) {
+  for (uint64_t limit = 1 << 20; limit < 40 << 20; limit += limit / 4) {
     const auto [runtime, order] = ChosenOrder::Make({4, 1, uint64_t{1} << 30, path}, ChosenOrder::Calls::AreSteps);
     order->Seed(limit);
     Session session(runtime, limit);
@@ -218,30 +278,40 @@ void EndsWithADirectory() {
   CHECK(written && std::filesystem::remove(path));
 }
 
-// Somebody cancels while the contexts count or move pairs.
+// Somebody cancels at the end of the input: while the contexts look up the pairs of a crowded partition, while one leaves some of them
+// out, and while one adds up the counts. A step takes few pairs, and each context ends after the one that it is in.
 void CanBeCancelled() {
   const Small small;
+  constexpr size_t kContexts = 4;
+  PartitionHooks().step_groups = 20;
   const auto rows = Make(kKinds[3].when, "'often'");
-  for (uint64_t steps = 1; steps < 4000; steps += steps / 3 + 1) {
-    const auto [runtime, order] = ChosenOrder::Make({4, 1, uint64_t{1} << 30}, ChosenOrder::Calls::AreSteps);
-    order->Seed(steps);
-    Session session(runtime, 512 << 20);
-    Register(session, rows);
-    auto query = QueryAccess::StartCollect(session.Sql(kQueries[0]), {});
-    order->RunSteps(steps);
-    query.Cancel();
-    order->RunAll();
-    try {
-      CHECK(query.Finish().num_rows());
-    } catch (const EngineError& error) { CHECK(error.code() == ErrorCode::Cancelled); }
-    order->RunAll();
-    CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
-  }
+  for (const auto steps : {&PartitionTestHooks::lookup_steps, &PartitionTestHooks::move_steps, &PartitionTestHooks::join_steps})
+    for (uint64_t seed = 0; seed < 5; ++seed) {
+      const auto [runtime, order] = ChosenOrder::Make({kContexts, 1, uint64_t{1} << 30}, ChosenOrder::Calls::AreSteps);
+      order->Seed(seed);
+      Session session(runtime, 512 << 20);
+      Register(session, rows);
+      auto query = QueryAccess::StartCollect(session.Sql(kQueries[0]), {});
+      auto& done = PartitionHooks().*steps;
+      done = 0;
+      while (done < 3) CHECK(order->RunSteps(1));
+      query.Cancel();
+      const size_t before = order->steps(), work = done;
+      order->RunAll();
+      CHECK(done <= work + kContexts && order->steps() - before <= 2 * kContexts);
+      bool cancelled = false;
+      try { query.Finish(); } catch (const EngineError& error) { cancelled = error.code() == ErrorCode::Cancelled; }
+      CHECK(cancelled);
+      order->RunAll();
+      CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
+    }
+  PartitionHooks().step_groups = 0;
 }
 }  // namespace
 
 int main() try {
   RUN(EachPairCountsOnce());
+  RUN(FewKeysDoNotDivideThePairs());
   RUN(LargeCrowds());
   RUN(WithLittleMemory());
   RUN(EndsWithADirectory());

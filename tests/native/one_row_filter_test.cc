@@ -68,7 +68,8 @@ const std::vector<Case> kCases = {
     // A small table that has one row, without any subquery.
     {"SELECT count(*) FROM f, one WHERE id >= v", 50, 1},
     {"SELECT count(*) FROM f JOIN one ON id >= v", 50, 1},
-    {"SELECT count(*) FROM f, three WHERE id < v", 3, 10},
+    // Of several rows the scan gets the range that their values leave.
+    {"SELECT count(*) FROM f, three WHERE id < v", 3, 1},
     // Through the steps between the scan and the comparison.
     {"SELECT count(*) FROM (SELECT id AS n, half FROM f) WHERE n >= (SELECT v FROM one)", 50, 1},
     {"SELECT count(*) FROM (SELECT id, count(*) FROM f GROUP BY id) WHERE id >= (SELECT v FROM one)", 50, 1},
@@ -99,6 +100,7 @@ const std::vector<Case> kCases = {
     {"SELECT count(*) FROM big FULL JOIN f ON n = id WHERE id >= (SELECT v FROM one) OR n > (SELECT v FROM one) + 1000", 297, 10},
     // The key of the left row says the same about the right one. But a row of `f` that has no left row comes out with a NULL there.
     {"SELECT count(*) FROM big LEFT JOIN f ON n = id WHERE n BETWEEN (SELECT v FROM one) AND 1009", 180, 1},
+    {"SELECT count(*) FROM big LEFT JOIN f ON n = id AND n % 7 <> 3 WHERE n BETWEEN (SELECT v FROM one) AND 1009", 180, 1},  // Some rows have no key there.
     {"SELECT count(*) FROM big RIGHT JOIN f ON n = id WHERE n >= (SELECT v FROM one)", 150, 1},
     {"SELECT count(*) FROM (SELECT n FROM big WHERE n >= 500) RIGHT JOIN f ON n = id WHERE n >= (SELECT v FROM one) OR n IS NULL", 650, 10},
     {"SELECT count(*) FROM big LEFT JOIN f ON n = id WHERE n >= (SELECT v FROM one) AND n + coalesce(id, 5000) >= (SELECT v FROM one) + 4000", 3000, 1},

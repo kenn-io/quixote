@@ -62,16 +62,16 @@ class Groups {
       const auto& run = runs[turn_++ % runs.size()];
       const auto text = sql + Text(page);
       QueryProfile profile;
-      const auto groups = Collect(text, run, &profile);
+      const auto groups = Collect(text, run, &profile, true);
       Expect(static_cast<int64_t>(groups.num_rows()) == std::clamp<int64_t>(count - page.offset, 0, page.limit), text, run);
       main_.RegisterTable("page", groups);
-      Expect(groups.schema().fields == full.schema().fields, text + "\nThe types", run);
+      Expect(groups.schema().fields == full.schema().fields, text, run, "wrong types");
       Expect(Number("SELECT count(*) FROM (SELECT * FROM page EXCEPT ALL SELECT * FROM full) x") == 0, text, run);
       // The rows of most other groups are dropped early, and a scan does not even read them if the key is one number without NULLs.
       if (run.disk || count < 1000 || page.limit + page.offset > 100 || sql.find("HAVING") != std::string::npos || sql.find("WHERE") != std::string::npos) continue;
       for (const auto& step : profile.operators)
         if (step.name == "GroupBy" || step.name == "Distinct" || (step.name == "ParquetScan" && sql.starts_with("SELECT a")))
-          Expect(step.rows_out < rows_->num_rows() / 8, text + "\n" + step.name + " gave " + std::to_string(step.rows_out) + " rows", run);
+          Expect(step.rows_out < rows_->num_rows() / 8, text, run, step.name + " gave " + std::to_string(step.rows_out) + " rows");
     }
   }
 
@@ -99,17 +99,18 @@ class Groups {
       const auto most = Number("SELECT count(*) FROM full WHERE o IS NOT DISTINCT FROM (SELECT o FROM full ORDER BY o " + direction + ", id LIMIT 1 OFFSET " + last + ")");
       const auto sorted_groups = static_cast<uint64_t>(run.disk ? all.num_rows() / 4 : page.limit + page.offset + most);
       for (const auto& step : profile.operators)
-        if (step.name == "TopK") Expect(step.rows_in <= sorted_groups, text + "\nThe sort got " + std::to_string(step.rows_in) + " groups", run);
+        if (step.name == "TopK") Expect(step.rows_in <= sorted_groups, text, run, "the sort got " + std::to_string(step.rows_in) + " groups");
     }
   }
 
  private:
   static std::string Text(const Page& page) { return " LIMIT " + std::to_string(page.limit) + " OFFSET " + std::to_string(page.offset); }
-  static void Expect(bool condition, const std::string& text, const Run& run) {
-    if (!condition) throw std::runtime_error("wrong groups with " + std::to_string(run.threads) + " threads" + (run.file ? ", from a file" : "") + "\n" + text);
+  static void Expect(bool condition, const std::string& text, const Run& run, const std::string& what = "wrong groups") {
+    if (!condition) throw std::runtime_error(what + " with " + std::to_string(run.threads) + " threads" + (run.file ? ", from a file" : "") + "\n" + text);
   }
   int64_t Number(const std::string& sql) { return *Values(main_.Sql(sql).Collect())[0]; }
-  Table Collect(const std::string& sql, const Run& run, QueryProfile* profile = nullptr) {
+  // `any`: without an order, so that a page can be complete before all groups are there.
+  Table Collect(const std::string& sql, const Run& run, QueryProfile* profile, bool any = false) {
     auto& runtime = runtimes_[{run.threads, run.disk}];
     if (!runtime) runtime = MakeTestRuntime({run.threads, 1, uint64_t{1} << 30, run.disk ? folder_.path / "disk" : std::filesystem::path()});
     const auto spilled = runtime->stats().total_spilled_bytes;
@@ -118,10 +119,12 @@ class Groups {
     if (run.file) RegisterParquet(session, "t", file_); else
 #endif
     session.RegisterTable("t", *rows_);
-    const auto result = session.Sql(sql).Collect({.profile = profile != nullptr});
-    if (profile) *profile = *result.profile();
-    Expect((runtime->stats().total_spilled_bytes > spilled) == run.disk, sql + "\nThe disk", run);
-    Expect(!runtime->stats().working_live_bytes && !runtime->stats().spilled_bytes, sql + "\nSomething is left", run);
+    const auto result = session.Sql(sql).Collect({.profile = true});
+    *profile = *result.profile();
+    // With several threads, chance decides whether that is before the groups have to go to disk.
+    if (const bool wrote = runtime->stats().total_spilled_bytes > spilled; wrote || !any || run.threads == 1)
+      Expect(wrote == run.disk, sql, run, wrote ? "groups went to disk" : "no groups went to disk");
+    Expect(!runtime->stats().working_live_bytes && !runtime->stats().spilled_bytes, sql, run, "memory or a file is left");
     return result;
   }
 
@@ -210,9 +213,9 @@ void OtherGroups() {
   // Of a page with one group that is NULL, a scan needs none of the numbers.
   Groups null("SELECT range AS i, CASE WHEN range % 9 > 1 THEN range END AS k FROM range(60)", 2, 6);
   null.AnyPages("SELECT k, count(*) AS c FROM t GROUP BY k", {{1, 0}, {1, 0}, {1, 0}}, {{1}, {1, true}, {4, true}});
-  // Several threads read the groups back, and each keeps its first ones.
+  // Several threads read the groups back, and each keeps its first ones. With 16 MiB all groups fit if one thread gets nearly all rows.
   Groups numbers("SELECT range AS i, range * 7919 % 200003 * 4294967296 AS k, range % 1009 AS v FROM range(200000)", 4096, 20000);
-  for (const auto& [by, direction] : {std::pair{"sum(v)", "DESC"}, {"k", ""}}) numbers.FirstPages("k", by, direction, "", {{5, 0}, {9, 90}}, {{4, false, 16 << 20, true}, {2, false, 8 << 20, true}});
+  for (const auto& [by, direction] : {std::pair{"sum(v)", "DESC"}, {"k", ""}}) numbers.FirstPages("k", by, direction, "", {{5, 0}, {9, 90}}, {{4, false, 8 << 20, true}, {2, false, 8 << 20, true}});
   // A page takes no more memory than all groups.
   Groups one("SELECT range AS i, 7 AS k FROM range(32768)", 32768, 32768);
   one.AnyPages("SELECT k, count(*) AS c FROM t GROUP BY k", {{1, 0}, {1, 0}}, {{1, false, 96 << 10}, {1, false, 192 << 10}});
@@ -220,6 +223,7 @@ void OtherGroups() {
 }  // namespace
 
 int main(int argc, char** argv) {
+  quixote::detail::PrepareMergeHooks().all_begin = true;  // These tests say which context gets which rows, or count on tables in all of them.
   try {
     // CTest runs the parts side by side.
     const std::string part = argc > 1 ? argv[1] : "";

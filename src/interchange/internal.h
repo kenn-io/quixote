@@ -32,8 +32,7 @@ void CheckSchemaTree(const ArrowSchema* schema);
 [[noreturn]] void RefuseType(const ArrowSchema* schema);
 // A column by itself. Errors do not name it.
 Field ReadColumn(const ArrowSchema* schema);
-// With `unread`, columns of such a type are not in the schema, but there. Without it, or if there is no other column, they
-// are an error.
+// With `unread`, columns of such a type are not in the schema, but there. It can be all of them. Without it they are an error.
 Schema ReadSchema(const ArrowSchema* schema, UnreadColumns* unread = nullptr);
 void WriteSchema(const Schema& schema, ArrowSchema* out);
 // Takes over the array, unless it fails. A batch keeps the array only as long as one of its buffers is from there, so
@@ -42,12 +41,14 @@ void WriteSchema(const Schema& schema, ArrowSchema* out);
 // What is inside of nested columns is always checked. That can take long for a few rows of a large array: with `cut`, for
 // which there has to be a schema, only the items and fields of these rows are looked at, and their lists get offsets of their own.
 Batch ReadArray(const ArrowSchema* schema, ArrowArray* array, std::shared_ptr<void>* owner = nullptr,
-                bool check = true, bool cut = false);
+                bool check = true, bool cut = false, uint64_t most_bytes = UINT64_MAX);
 // ImportStream and ImportArray without the columns that cannot be read, which go to `unread`.
 std::shared_ptr<BatchSource> ImportReadable(ArrowArrayStream* stream, UnreadColumns& unread);
 Batch ImportReadable(const ArrowSchema* schema, Owned<ArrowArray>& array, UnreadColumns& unread);
 // Whether a source is from ImportStream and has record batches, so that SelectColumns can take it.
 bool HasColumns(const BatchSource& source);
+// Per-column flag (1/0) indicating which columns of an ImportStream have Arrow dictionaries.
+std::vector<uint8_t> DictionaryColumns(const BatchSource& source);
 // Takes over such a source, which nobody has read yet, and imports only these columns of each batch, in this order.
 // Nothing looks at the others: they are not checked or converted, and no batch has them.
 std::shared_ptr<BatchSource> SelectColumns(const std::shared_ptr<BatchSource>& source, std::span<const std::size_t> columns);

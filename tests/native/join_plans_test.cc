@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 // What the planner makes of outer joins, subqueries, set operations and conditions: which join it chooses, how often it reads a
 // table, and that the work grows with a statement and not faster. The answers are in tests/sql and tests/sql_templates.
+#include <algorithm>
 #include <filesystem>
 #include <functional>
 #include <map>
@@ -10,6 +11,7 @@
 #include <thread>
 #include <vector>
 
+#include "plan_work.h"
 #include "plans.h"
 #include "quixote/error.h"
 #include "quixote/parquet.h"
@@ -95,6 +97,60 @@ void ConditionsAboveOuterJoins(const std::shared_ptr<Runtime>& runtime) {
 }
 
 // Conditions that can fail keep their place in a query, and all others may move.
+// `a LEFT JOIN b ON a.k = b.k WHERE b.k IS NULL` keeps the rows of a that have no match, as NOT EXISTS does. An anti join makes no row for each match.
+// It is one only if the condition is never true for a match, and if nobody misses an error.
+void RowsWithoutAMatch(const std::shared_ptr<Runtime>& runtime) {
+  Session session(runtime, 128 << 20);
+  Run(session, {"CREATE TABLE a AS SELECT * FROM (VALUES (1::BIGINT, 1::BIGINT), (2, 0), (3, NULL), (NULL, 2)) AS v(k, x)", "CREATE TABLE narrow AS SELECT k::INTEGER AS k, x FROM a",
+                "CREATE TABLE b AS SELECT * FROM (VALUES (1::BIGINT, 0::BIGINT), (1, 3), (2, NULL), (NULL, 3)) AS v(k, y)", "CREATE VIEW seen AS SELECT k, y FROM b",
+                "CREATE TABLE marked (k BIGINT, here BIGINT NOT NULL)", "INSERT INTO marked VALUES (1, 1), (NULL, 2)"});
+  const auto check = [&](const std::string& from, const std::string& where, int anti) {
+    for (const std::string select : {"*", "a.x", "count(*) AS n"}) {
+      const auto sql = "SELECT " + select + " FROM " + from + " WHERE " + where;
+      // The one that became an anti join was a left or right join.
+      Check(session, {{sql, {{"anti join", anti}}}});
+    }
+  };
+  const std::string equal = "a LEFT JOIN b ON a.k = b.k";
+  for (const std::string where : {"b.k IS NULL", "NOT (b.k IS NOT NULL)", "b.k IS NULL AND a.x > 0", "a.x > 0 AND b.k IS NULL", "b.k IS NULL AND b.y IS NULL", "b.y IS NULL AND b.k IS NULL",
+                                  "b.k IS NULL AND (a.x > 1 OR b.y IS NULL)", "(b.k IS NULL AND a.x > 1) OR (a.x < 1 AND b.k IS NULL)",
+                                  // The first sees all rows of a either way, and the second only those without a match.
+                                  "10 // (a.x + 1) > 1 AND b.k IS NULL", "b.k IS NULL AND 10 // (a.x + 1) > 1"})
+    check(equal, where, 1);
+  // In a row with a match b.k is the same as a.k, and b.y meets the condition on it.
+  for (const auto& [from, where] : std::vector<std::pair<std::string, std::string>>{
+           {"b RIGHT JOIN a ON a.k = b.k", "b.k IS NULL"}, {"a LEFT JOIN b USING (k)", "b.k IS NULL"}, {"b RIGHT JOIN a USING (k)", "b.k IS NULL"}, {"a NATURAL LEFT JOIN b", "b.k IS NULL"},
+           {"narrow AS a LEFT JOIN b ON a.k = b.k", "b.k IS NULL"}, {"a LEFT JOIN b ON a.k = b.k + 1", "b.k IS NULL"}, {"a LEFT JOIN b ON a.x < b.y", "b.y IS NULL"},
+           {equal + " AND b.y > 1", "b.y IS NULL"}, {equal + " AND a.x <= b.y", "b.y IS NULL"}, {equal + " AND a.x > 1", "b.k IS NULL"}, {equal + " AND b.y IS NOT NULL", "b.y IS NULL"},
+           {"a LEFT JOIN b ON (a.k = b.k AND b.y = 0) OR (a.k = b.k AND a.x = 0)", "b.k IS NULL"}, {"a LEFT JOIN b ON a.k IS NOT DISTINCT FROM b.k AND a.x = b.y", "b.y IS NULL"},
+           {"a LEFT JOIN seen AS b ON a.k = b.k", "b.k IS NULL"}, {"a LEFT JOIN (SELECT k, count(*) AS n FROM b GROUP BY k) AS b ON a.k = b.k", "b.k IS NULL"},
+           {"a LEFT JOIN (SELECT b.k FROM b JOIN marked m ON b.k = m.k) AS b ON a.k = b.k", "b.k IS NULL"}, {"a LEFT JOIN (SELECT k FROM b UNION ALL SELECT k FROM marked) AS b ON a.k = b.k", "b.k IS NULL"},
+           // These columns have no NULL.
+           {"a LEFT JOIN marked AS b ON a.k = b.k", "b.here IS NULL"}, {"a LEFT JOIN marked AS b ON a.k IS NOT DISTINCT FROM b.k", "b.here IS NULL"}, {"marked AS b RIGHT JOIN a ON a.k = b.k OR a.x = b.k", "b.here IS NULL"},
+           // Another condition leaves no row of b without a match.
+           {"a FULL JOIN b ON a.k = b.k", "b.k IS NULL AND a.x > 0"}, {"b FULL JOIN a ON a.k = b.k", "a.k = 3 AND b.k IS NULL"},
+           {equal + " LEFT JOIN marked m ON a.k = m.k", "b.k IS NULL"}, {equal + " LEFT JOIN marked m ON b.k = m.k", "b.k IS NULL"}, {equal + ", marked m", "b.k IS NULL AND m.k = a.k"}})
+    check(from, where, 1);
+  check(equal + " LEFT JOIN marked m ON a.k = m.k", "b.k IS NULL AND m.k IS NULL", 2);
+  Check(session, {{"WITH w AS (SELECT * FROM b) SELECT a.* FROM a LEFT JOIN w ON a.k = w.k WHERE w.k IS NULL", {{"anti join", 1}}}});
+  // A row with a match can meet the condition, or both sides keep rows without one.
+  for (const auto& [from, where] : std::vector<std::pair<std::string, std::string>>{
+           {equal, "b.y IS NULL"}, {"b RIGHT JOIN a ON a.k = b.k", "b.y IS NULL"}, {equal, "a.k IS NULL"}, {"b RIGHT JOIN a ON a.k = b.k", "a.k IS NULL"}, {"a LEFT JOIN b USING (k)", "k IS NULL"},
+           {"a FULL JOIN b ON a.k = b.k", "b.k IS NULL"}, {"b FULL JOIN a ON a.k = b.k", "b.k IS NULL"}, {"a FULL JOIN b USING (k)", "b.k IS NULL"}, {equal, "b.k IS NULL OR a.x > 0"}, {equal, "b.k IS NULL OR b.y IS NULL"},
+           {equal, "coalesce(b.k, 1) = 1"}, {equal, "b.k IS NOT NULL"}, {"a LEFT JOIN b ON a.k IS NOT DISTINCT FROM b.k", "b.k IS NULL"}, {"a LEFT JOIN b ON a.k = b.k OR a.x = b.y", "b.k IS NULL"},
+           {"b RIGHT JOIN a ON a.k = b.k OR a.x = b.y", "b.y IS NULL"}, {"a LEFT JOIN b ON a.k = coalesce(b.k, 1)", "b.k IS NULL"}, {equal + " AND (b.y = 1 OR a.x = 1)", "b.y IS NULL"},
+           {"a ASOF LEFT JOIN b ON a.k = b.k AND a.x >= b.y", "b.k IS NULL"}, {"a JOIN b ON a.k = b.k", "b.k IS NULL"}})
+    check(from, where, 0);
+  // ON, a condition, a key that has to be cast, or a column of b can fail.
+  for (const auto& [from, where] : std::vector<std::pair<std::string, std::string>>{
+           {equal + " AND 10 // b.y > 1", "b.k IS NULL"}, {"b RIGHT JOIN a ON a.k = b.k AND 10 // b.y > 1", "b.k IS NULL"}, {"narrow AS a LEFT JOIN b USING (k)", "b.k IS NULL"}, {equal, "coalesce(10 // b.y, 5) > 1 AND b.k IS NULL"},
+           {equal, "(b.k IS NULL AND 10 // b.y > 1) OR (b.k IS NULL AND a.x = 1)"}, {"b RIGHT JOIN a ON a.k = b.k", "(10 // b.y > 1 AND b.k IS NULL) OR (b.k IS NULL AND a.x = 1)"},
+           {"a LEFT JOIN (SELECT k, 10 // y AS y FROM b) AS b ON a.k = b.k", "b.k IS NULL"}, {"(SELECT k, 10 // y AS y FROM b) AS b RIGHT JOIN a ON a.k = b.k", "b.k IS NULL"},
+           {"a LEFT JOIN (SELECT k FROM b WHERE 10 // y > 1) AS b ON a.k = b.k", "b.k IS NULL"}, {"a LEFT JOIN (SELECT k, sum(10 // y) AS y FROM b GROUP BY k) AS b ON a.k = b.k", "b.k IS NULL"},
+           {"a LEFT JOIN (SELECT b.k FROM b JOIN marked m ON b.k = m.k AND 10 // b.y > 1) AS b ON a.k = b.k", "b.k IS NULL"}, {"a LEFT JOIN b ON a.k = b.y::VARCHAR::BIGINT", "b.y IS NULL"}})
+    check(from, where, 0);
+}
+
 void OrderOfJoins(const std::shared_ptr<Runtime>& runtime) {
   Session session(runtime, 128 << 20);
   Run(session, {
@@ -108,7 +164,10 @@ void OrderOfJoins(const std::shared_ptr<Runtime>& runtime) {
       "CREATE TABLE ones AS SELECT 1::BIGINT AS one, range AS id, 10 + range AS ten_more FROM range(20)"});
   const std::string four = " FROM days, sales, items, shops WHERE days.day = sales.day AND sales.item = items.item AND sales.shop = shops.shop AND days.day = 3";
   for (const std::string condition : {"code <> zip", "substring(code, 1, 2) <> substring(zip, 1, 2)", "left(code, 2) <> right(zip, 2)", "most <= 0.5 * price", "pack + size > 1",
-                                      "rate <= 0.5e0 * price", "(pack + size) % 3 > 0"}) {
+                                      "rate <= 0.5e0 * price", "(pack + size) % 3 > 0",
+                                      // These fail only where no data is, such as for a text of 2 GiB.
+                                      "upper(code) <> lower(zip)", "code || zip <> 'x'", "concat_ws('-', code, zip) <> 'x'", "length(code || zip) > 1", "replace(code, zip, '') <> 'x'",
+                                      "CAST(pack AS VARCHAR) <> zip", "round(price, 1) <> most"}) {
     // In the order of the FROM clause, the first join would keep all sales in its hash table.
     int64_t rows = 0;
     for (const auto ok : Values(session.Sql("SELECT " + condition + " AS ok" + four).Collect())) rows += ok.value_or(0);
@@ -137,6 +196,61 @@ void OrderOfJoins(const std::shared_ptr<Runtime>& runtime) {
   const auto profile = *session.Sql("SELECT count(*) AS n FROM items, shops WHERE items.item = shops.shop AND"
                                     " ((left(items.code, 1) = '1' AND shops.size = 1) OR (left(items.code, 1) = '1' AND shops.size = 2))").Collect({.profile = true}).profile();
   for (const auto& op : profile.operators) CHECK(!(op.name == "Filter" && op.rows_in == 12) && !(op.name == "HashJoin" && op.rows_in > 12 + 7));
+}
+
+// The plain parts of an OR over two tables filter both, whatever else its arms ask for. Without that, the join gets all rows.
+void AnOrFiltersBothTables(const std::shared_ptr<Runtime>& runtime) {
+  Session session(runtime, 128 << 20);
+  Run(session, {"CREATE TABLE parts AS SELECT range AS part, range % 10 AS brand, 'b' || (range % 3) AS box FROM range(100)",
+                "CREATE TABLE sales AS SELECT range % 100 AS part, range % 7 AS mode, 'note' || (range % 5) AS note, DATE '2024-01-01' + (range % 50)::INTEGER AS day, (range % 30)::DECIMAL(12, 2) AS price,"
+                " range % 9 AS units FROM range(1000)"});
+  for (const std::string condition : {
+           "upper(note) = 'NOTE1'", "lower(note) = 'note1'", "length(note) = 5", "replace(note, 'n', 'm') <> 'x'", "note || 'x' <> 'x'", "concat(note, 'x') <> 'x'", "note || box <> 'x'", "reverse(note) <> 'x'",
+           "trim(note) <> ''", "lpad(note, 9, ' ') <> 'x'", "regexp_replace(note, 'n', 'm') <> 'x'", "regexp_matches(note, '^n')", "CAST(units AS VARCHAR) <> 'x'", "CAST(day AS VARCHAR) <> 'x'",
+           "day + INTERVAL 30 DAY > DATE '2024-02-01'", "day - DATE '2024-01-01' > 1", "date_trunc('month', day) = DATE '2024-01-01'", "extract(year FROM day) = 2024", "round(price, 0) > 1", "abs(units) > 1",
+           "sqrt(units) >= 0", "units + brand > 1", "coalesce(note, 'x') <> 'x'", "CASE WHEN units > 1 THEN 1 ELSE 2 END > 0",
+           // Some rows make these fail. They only get fewer rows to fail on.
+           "10 // units > 0", "CAST(right(note, 1) AS INTEGER) >= 0"}) {
+    const std::string from = "SELECT count(*) AS n FROM sales JOIN parts ON sales.part = parts.part WHERE ";
+    for (const std::string where : {"(brand = 1 AND mode = 2 AND units <> 0 AND " + condition + ") OR (mode = 3 AND brand = 4 AND units <> 0)",
+                                    "(units <> 0 AND brand = 4 AND mode = 3) OR (" + condition + " AND units <> 0 AND mode = 2 AND brand = 1)"})
+      Check(session, {{.sql = from + where, .shown = {{"table -> filter", 2}}}});
+  }
+  // A part that makes a text for each row is left out alone, and not with the rest of its arm.
+  Check(session, {{.sql = "SELECT count(*) AS n FROM sales JOIN parts ON sales.part = parts.part WHERE (brand = 1 AND mode = 2 AND left(note, 2) = 'no') OR (brand = 4 AND mode = 3 AND substring(note, 1, 1) = 'n')",
+                   .shown = {{"table -> filter", 2}}}});
+  // An arm that says nothing plain of a table lets all of its rows through.
+  Check(session, {{.sql = "SELECT count(*) AS n FROM sales JOIN parts ON sales.part = parts.part WHERE (brand = 1 AND upper(note) = 'NOTE1') OR (mode = 3 AND brand = 4)", .shown = {{"table -> filter", 1}}}});
+}
+
+// Whether an integer can overflow is asked about the whole query. Asked for each of many conditions, that took seconds for 400, and the
+// limit for the work of planning refused 800.
+void ManyConditionsThatComputeTexts(const std::shared_ptr<Runtime>& runtime) {
+  Session session(runtime, 128 << 20);
+  constexpr int kMany = 100;
+  const auto columns = Join(Times(kMany, [](int i) { return "'x' AS s" + std::to_string(i); }), ", ");
+  for (const std::string table : {"a", "b"}) Run(session, {"CREATE TABLE " + table + " AS SELECT 1 AS k, " + columns});
+  Run(session, {"CREATE TABLE c AS SELECT 1 AS k"});
+  const auto sql = "SELECT count(*) AS n FROM a, b, c WHERE a.k = b.k AND b.k = c.k AND " +
+                   Join(Times(kMany, [](int i) { return Fill("upper(a.s{i}) = upper(b.s{i})", {{"i", std::to_string(i)}}); }), " AND ");
+  const auto usual = std::exchange(detail::max_plan_work, 4000);
+  Check(session, {{.sql = sql, .rows = Strings{"1"}}});
+  detail::max_plan_work = usual;
+}
+
+// A lookup takes longer in a large table than in a small one. So of two joins that leave about as many rows, that with the small table
+// comes first, and then fewer rows are looked up in the large one. A join that leaves far fewer rows comes first in any case.
+void LookupsInASmallTableComeFirst(const std::shared_ptr<Runtime>& runtime) {
+  Session session(runtime, 128 << 20);
+  Run(session, {"CREATE TABLE sales AS SELECT range * 7919 % 20000 AS item, range * 31 % 200 AS day FROM range(20000)",
+                "CREATE TABLE items AS SELECT range AS item FROM range(20000)", "CREATE TABLE days AS SELECT range AS day FROM range(200)"});
+  for (const auto& [items, first] : {std::pair<std::string, uint64_t>{"10000", 104}, {"2000", 2000}}) for (const std::string tables : {"items, days", "days, items"}) {
+    const auto result = session.Sql("SELECT count(*) AS n FROM sales, " + tables + " WHERE sales.item = items.item AND sales.day = days.day AND items.item < " + items + " AND days.day < 104")
+                            .Collect({.profile = true});
+    const auto profile = *result.profile();
+    const auto join = std::ranges::find(profile.operators, "HashJoin", &OperatorProfile::name);
+    CHECK(join != profile.operators.end() && join->build_rows == first);
+  }
 }
 
 // What the planner knows of the keys that come out of a UNION ALL, from the statistics of files.
@@ -516,7 +630,7 @@ void DistinctCounts(const std::shared_ptr<Runtime>& runtime, const std::string& 
   EnableParquetSql(session);
   Run(session, {"CREATE TABLE t AS SELECT k::INTEGER AS k, x, s FROM (VALUES (1, -9223372036854775807 - 1, 'a'), (1, -1, 'a'), (1, -1, 'b'), (2, NULL, 'b'), (2, NULL, NULL), (NULL, 9223372036854775807, NULL), (NULL, NULL, NULL)) AS v(k, x, s)",
                 "COPY (SELECT * FROM (VALUES (1), (2), (3), (2), (1)) AS v(x)) TO '" + folder + "/dense.parquet' (FORMAT PARQUET)",
-                "COPY (SELECT i % 2 AS few, i // 100 AS many, i * 1000 AS x FROM range(1000) AS r(i)) TO '" + folder + "/keys.parquet' (FORMAT PARQUET)"});
+                "COPY (SELECT i % 2 AS few, i // 10 AS many, i * 1000 AS x FROM range(1000) AS r(i)) TO '" + folder + "/keys.parquet' (FORMAT PARQUET)"});
   WriteParquet(session.Sql("SELECT x::SMALLINT AS x FROM (VALUES (0), (0), (NULL), (6), (6), (NULL)) AS v(x)"), folder + "/filtered.parquet", {.row_group_rows = 3, .page_rows = 3});
   const std::string distinct = " -> distinct [";
   Check(session, {
@@ -528,10 +642,11 @@ void DistinctCounts(const std::shared_ptr<Runtime>& runtime, const std::string& 
       {.sql = "SELECT count(DISTINCT k) AS keys, count(DISTINCT x) AS vals FROM t", .shown = {{distinct, 0}}, .rows = Strings{"2 | 3"}},
       // A file says that there are few keys, or only that there could be many.
       {.sql = "SELECT few, count(DISTINCT x) AS n FROM read_parquet('" + folder + "/keys.parquet') GROUP BY few ORDER BY few", .shown = {{distinct, 0}, {" -> group [", 1}}, .rows = Strings{"0 | 500", "1 | 500"}},
-      {.sql = "SELECT many, count(DISTINCT x) AS n FROM read_parquet('" + folder + "/keys.parquet') GROUP BY many ORDER BY many LIMIT 2", .shown = {{distinct, 1}, {" -> group [", 1}}, .rows = Strings{"0 | 100", "1 | 100"}},
-      // The numbers of the file lie close together, so a bit for each is enough. Texts are looked up once.
+      {.sql = "SELECT many, count(DISTINCT x) AS n FROM read_parquet('" + folder + "/keys.parquet') GROUP BY many ORDER BY many LIMIT 2", .shown = {{distinct, 1}, {" -> group [", 1}}, .rows = Strings{"0 | 10", "1 | 10"}},
+      // The numbers of the file lie close together, so a bit for each is enough.
       {.sql = "SELECT count(DISTINCT x) AS n FROM read_parquet('" + folder + "/dense.parquet')", .shown = {{distinct, 1}}, .rows = Strings{"3"}},
-      {.sql = "SELECT count(DISTINCT s) AS n FROM t", .shown = {{distinct, 1}}, .rows = Strings{"2"}},
+      {.sql = "SELECT count(DISTINCT s) AS n FROM t", .shown = {{distinct, 0}, {" -> reduce [", 1}}, .rows = Strings{"2"}},
+      {.sql = "SELECT count(DISTINCT x % 7) AS n FROM t", .shown = {{distinct, 0}, {" -> reduce [", 1}}, .rows = Strings{"2"}},
       {.sql = "SELECT s, count(DISTINCT x) AS n FROM t GROUP BY s ORDER BY s NULLS LAST", .shown = {{distinct, 1}}, .rows = Strings{"'a' | 2", "'b' | 1", "NULL | 1"}}});
   // The scan of a file tests a condition itself, and leaves out what its statistics rule out.
   for (const std::string condition : {"x <> 0", "0 <> x", "x IN (-1, 6)", "x BETWEEN 1 AND 6"}) {
@@ -549,7 +664,11 @@ int main() {
   struct Cleanup { std::filesystem::path path; ~Cleanup() { std::filesystem::remove_all(path); } } cleanup{dir};
   auto runtime = MakeTestRuntime({2, 1, 256 << 20});
   RUN(ConditionsAboveOuterJoins(runtime));
+  RUN(RowsWithoutAMatch(runtime));
   RUN(OrderOfJoins(runtime));
+  RUN(AnOrFiltersBothTables(runtime));
+  RUN(ManyConditionsThatComputeTexts(runtime));
+  RUN(LookupsInASmallTableComeFirst(runtime));
   RUN(KeysOfUnions(runtime, dir.generic_string()));
   RUN(SubqueriesReadOnce(runtime));
   RUN(KeysThatSubqueriesNeed(runtime));

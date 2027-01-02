@@ -14,6 +14,12 @@ struct ScanKeyFilter {
   size_t column;  // Index in the eager column list.
   const RuntimeFilter* filter;
 };
+// What a context has seen of one of these filters. A join that compares the keys of all rows itself can do without it, and if nearly every
+// row passes, a test of each one costs more than it saves.
+struct KeyTrial {
+  uint64_t tested = 0, left_out = 0;  // rows since the last decision
+  uint64_t rest = 0;                  // rows that pass without a test before the next ones are tested again
+};
 struct KernelScratch;
 struct ProfileSlot;
 struct ScanWork {
@@ -35,6 +41,13 @@ struct ScanWork {
   // The same for the entries of a dictionary, which are tested once. So a wrong guess costs little there, and what the
   // rows before them took does not count.
   double entry_room = std::numeric_limits<double>::infinity();
+  // One for each of `runtime_filters`, or none if all rows have to be tested. The scan counts in them.
+  std::span<KeyTrial> key_trials{};
+  bool Rests(size_t key) const { return key < key_trials.size() && key_trials[key].rest; }
+  bool TestsKeys() const {
+    for (size_t k = 0; k < runtime_filters.size(); ++k) if (!Rests(k)) return true;
+    return false;
+  }
   uint64_t tested_rows = 0;  // For how many rows the scan has just evaluated the predicates.
   bool cut = false;          // Whether there were more rows than fit.
   // Rows that leave unseen take no room. A call can pass so many of them, if that is more than it may take.
@@ -141,12 +154,20 @@ class ScanState {
   // Whether Next has nothing for this context for now, until another one or the caller goes on. The query is woken then.
   // A stage asks before it gives the context a place for its rows, which others may wait for.
   virtual bool HasToRest(const QueryState&, std::size_t /*context*/) const { return false; }
+  // The same, and the only reason is that there is no room. Then the scan wakes the query as soon as there is.
+  virtual bool HasNoRoom(std::size_t /*context*/) const { return false; }
+  // Whether `rows` rows that this context and others have read can wait for their turn, and one more batch, beside all that the
+  // readers need. Only the context itself asks.
+  virtual bool OneMoreCanWait(std::size_t /*context*/, uint64_t /*rows*/) const { return true; }
   // The caller takes the rows as they come, and may want only the first ones. Comes before the first pull.
   virtual void CallerMayStop() {}
   // Called before the first pull. A scan without metadata bounds may check
   // the key during execution. Only mark groups in Next if their interiors
   // are proven disjoint from all other groups, including other files.
   virtual bool EnableKeyOrderCheck(size_t /*column*/) { return false; }
+  // Whether the values of this column of the files are surely not in order over all rows that Next returns, also if each part is
+  // sorted. False if nobody knows. On any thread.
+  virtual bool IsOutOfOrder(size_t /*column*/) const { return false; }
   virtual ScanResult Next(QueryState&, std::size_t context, uint64_t max_rows,
                           ScanWork&) = 0;
   // The first source row that Next would return on this context, which is not reading at the moment. For
@@ -154,6 +175,10 @@ class ScanState {
   // Next has nothing but Finished for this context, and nothing if the scan cannot say.
   static constexpr uint64_t no_more_rows = UINT64_MAX;
   virtual std::optional<uint64_t> NextOrdinal(std::size_t /*context*/) const { return {}; }
+  // For a consumer that may soon have enough, while the rows before `ordinal` are out. If reads are slow, those of the first part
+  // that is still open should not wait behind many others. So only as many parts can be open as have ended, and `more`. This gives
+  // the source row that has to be out before this context takes another part, or nothing if it need not wait.
+  virtual std::optional<uint64_t> WaitsForRow(std::size_t /*context*/, uint64_t /*ordinal*/, std::size_t /*more*/) const { return {}; }
   // Consume all rows and borrow immutable source-positioned output, or miss
   // without advancing any payload. Call once after Ready, instead of Hydrate.
   virtual std::optional<std::span<const Column>> BorrowOutput(std::size_t context,
@@ -184,9 +209,6 @@ class ScanState {
   // Called before publication only when the complete reduction bound fits.
   virtual void EnableAdaptiveIO() {}
 #endif
-};
-struct SinkProducerBound {
-  uint64_t working_bytes = 0, rows = 0, variable_bytes = 0;
 };
 struct ScanColumnStats {
   bool has_int_bounds = false;
@@ -227,6 +249,8 @@ struct UnreadColumn {
   std::string name, type, why;  // The type as the file or the data call it, and a sentence for an error.
   bool is_struct;
   ErrorCode code = ErrorCode::NotImplemented;
+  bool no_values = false;  // Its type has none, as that of a column of only None in PyArrow.
+  bool nullable = true;
   bool operator==(const UnreadColumn&) const = default;
 };
 using UnreadColumns = std::vector<UnreadColumn>;
@@ -249,6 +273,15 @@ struct FieldPath {
   auto operator<=>(const FieldPath&) const = default;
 };
 
+// A value that a scan computes from the texts of one column: see ScanPlan::WithEntryValues.
+struct EntryValue {
+  size_t column;                              // of the scan, with the texts
+  std::shared_ptr<const BoundExpr> value;     // reads them as its column 0
+  std::shared_ptr<const BoundExpr> original;  // the same over the columns of the scan
+  // A value that is a text has at most about `times` as many bytes as the text that it is made of, and `bytes` more.
+  double times = 1, bytes = 0;
+};
+
 // What a query reads of a nested value: all of it, or only some fields of the structs in it. Of a list it always knows the number of
 // elements, and of each value whether it is NULL.
 struct Parts {
@@ -259,6 +292,9 @@ struct Parts {
 };
 // The type of a value of which only these parts are read.
 Type Narrowed(const Type& type, const Parts& parts);
+
+// Whether it is known before the first row that a column has no value: not known, or all rows are null, or its type has none.
+enum class NoValues : uint8_t { Unknown, InRows, OfType };
 
 class ScanPlan {
  public:
@@ -294,12 +330,6 @@ class ScanPlan {
   // The bounds of an integer column without nulls, if a caller may start to
   // filter it through ScanWork::runtime_filters between two calls of Next.
   virtual std::optional<std::pair<int64_t, int64_t>> LateFilterBounds(size_t) const { return {}; }
-  // Bound all producer contexts, ordered output slots and pages leased by a
-  // contiguous sink window. Logical output sizes also cover later groups.
-  virtual std::optional<SinkProducerBound> SinkBound(const ScanProjection&, size_t, uint64_t retained_rows,
-                                                    uint64_t cap) const {
-    return {};
-  }
   // Complete charged scan storage, including Open. cap means no certificate.
   virtual uint64_t ReductionWorkingBytes(const ScanProjection&, std::size_t contexts,
                                          uint64_t cap) const { return cap; }
@@ -321,6 +351,15 @@ class ScanPlan {
   virtual TextSize TextBytes(size_t /*column*/, std::span<const std::shared_ptr<const BoundExpr>> /*predicates*/) const { return {}; }
   // Whether metadata tell that each part of the file has at most one different value of a column for 256 rows.
   virtual bool HasFewValues(size_t /*column*/) const { return false; }
+  // About how many different values a column has at most, if it has few: then each one has many rows. It can be several times the real number,
+  // but is rarely less. As many as there are rows if it has many: a writer uses dictionaries for a column with few. Nothing if nobody knows.
+  virtual std::optional<double> MostValues(size_t /*column*/) const { return {}; }
+  // Whether the texts of a column come as the numbers of dictionary entries to a step that takes these. Then a row with such a text costs
+  // little to hand on.
+  virtual bool ComesAsNumbers(size_t /*column*/) const { return false; }
+  // Whether these dictionaries have at most one entry for four rows, so that it is less work to compute something for each entry than for each row.
+  // With more entries it took up to 1.25 times the instructions. To find out can take a call of the application.
+  virtual bool HasFewEntries(size_t /*column*/) const { return false; }
   // Nothing if metadata does not tell.
   virtual std::optional<ScanCosts> CostsOf(std::span<const size_t> /*columns*/) const { return {}; }
   // Whether the scan can test rows against a top-K whose first sort key is this column.
@@ -334,6 +373,7 @@ class ScanPlan {
   virtual bool IsPositionFetch() const { return false; }
   // Whether the metadata say that no row has a null in this column. False if they do not tell.
   virtual bool HasNoNulls(size_t /*column*/) const { return false; }
+  virtual NoValues HasNoValues(size_t /*column*/) const { return NoValues::Unknown; }
   // Whether Next leaves out rows of the source even if the query has no condition.
   virtual bool HidesRows() const { return false; }
   // How many row groups of files that the application reads can have a row for `predicates`, but at most `most`.
@@ -351,9 +391,11 @@ class ScanPlan {
   // Predicate column indices must be in scan schema coordinates. `wanted` has an entry for
   // each column of the schema. The bounds of a column that is not wanted stay unknown,
   // because reading them from a large footer takes most of the time to plan a join.
+  // Who needs only a rough number asks for a sample of at most `most_groups` row groups from all over the scan, as there can be
+  // many thousands. Then the surviving rows and groups are scaled up to the whole scan, and bounds can be too narrow.
   virtual std::optional<ScanFilterEstimate> EstimateScan(
       std::span<const std::shared_ptr<const BoundExpr>> /*predicates*/,
-      const std::vector<bool>& /*wanted*/) const {
+      const std::vector<bool>& /*wanted*/, size_t /*most_groups*/ = SIZE_MAX) const {
     return {};
   }
   // What the metadata alone say of all rows, so that a query need not read them. It fails like a scan if a file is no longer
@@ -369,10 +411,26 @@ class ScanPlan {
   };
   virtual std::optional<std::vector<PartOfPiece>> SomeRows(const std::vector<bool>& /*wanted*/, std::span<const uint64_t> /*begins*/,
                                                      uint64_t /*rows*/) const { return {}; }
+  // Some rows for the planner, if the metadata do not tell how many pass a condition: `rows` from a few places, which are spread
+  // over all rows that the metadata leave for these conditions. Always the same places. All of it happens on this thread and in at most
+  // `memory` bytes. It takes nothing of the runtime, where all threads and all memory can belong to a query that waits for this plan. Nothing
+  // if nobody knows how long a read takes. It can fail where the query does not.
+  struct SomeOfFile {
+    std::vector<Column> columns;  // Those that are not wanted have no values.
+    uint32_t rows;
+    uint32_t places = 1;  // For how many of the places these rows stand.
+  };
+  virtual std::vector<SomeOfFile> ReadSome(const std::vector<bool>& /*wanted*/, std::span<const std::shared_ptr<const BoundExpr>> /*predicates*/,
+                                           uint32_t /*rows*/, uint64_t /*memory*/) const { return {}; }
   // The same scan with one more column for each of these fields, behind its own ones. So a query can read a field without the
   // rest of its struct, and test it like any other column. A field that is itself nested comes as its struct with nothing else
   // in it. Null if the scan cannot do that.
   virtual std::shared_ptr<ScanPlan> WithFields(std::span<const FieldPath>) const { return {}; }
+  // The same scan with one more column for each of these values, behind its own ones. Where the texts come as the numbers of dictionary entries,
+  // it computes a value once for each entry, and a value that is a text comes as such a number again. Null if the scan cannot do that.
+  virtual std::shared_ptr<ScanPlan> WithEntryValues(std::span<const EntryValue>) const { return {}; }
+  // Those of this scan, in the order of their columns. These are the last ones of the schema.
+  virtual std::span<const EntryValue> EntryValues() const { return {}; }
   // The same scan with fewer fields in its nested columns, which have the types from Narrowed(). `parts` has one entry for each
   // column. Null if the scan cannot do that.
   virtual std::shared_ptr<ScanPlan> WithParts(std::span<const Parts> /*parts*/) const { return {}; }

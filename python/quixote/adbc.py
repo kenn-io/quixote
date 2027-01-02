@@ -1,7 +1,8 @@
 """ADBC 1.1 driver for Quixote.
 
-The driver is a standalone shared library bundled in this package; it links no
-Python, Arrow or Parquet libraries. Load it with any ADBC driver manager:
+The driver is the Python module of this package itself. It links no Arrow or
+Parquet libraries, and a program without Python can load it as well. Load it with
+any ADBC driver manager:
 
     import quixote.adbc
     with quixote.adbc.connect() as conn, conn.cursor() as cur:
@@ -29,18 +30,10 @@ __all__ = ["driver_path", "connect", "manifest", "user_manifest_dir", "install_m
 
 
 def driver_path() -> pathlib.Path:
-    """Return the path of the bundled Quixote ADBC driver library."""
+    """Return the path of the Quixote ADBC driver library."""
     from . import _native
 
-    if sys.platform == "win32":
-        name = "quixote_adbc.dll"
-    else:
-        name = "libquixote_adbc.dylib" if sys.platform == "darwin" else "libquixote_adbc.so"
-    # The driver is installed beside the compiled extension (also for editable installs).
-    path = pathlib.Path(_native.__file__).with_name(name)
-    if not path.is_file():
-        raise FileNotFoundError(f"the Quixote ADBC driver is not installed: {path}")
-    return path
+    return pathlib.Path(_native.__file__)
 
 
 def connect(*, db_kwargs: Mapping[str, str] | None = None, conn_kwargs: Mapping[str, str] | None = None):

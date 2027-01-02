@@ -39,13 +39,16 @@ void ProfileMaximum(uint64_t& value, uint64_t sample) {
   auto current = ref.load(std::memory_order_relaxed);
   while (current < sample && !ref.compare_exchange_weak(current, sample, std::memory_order_relaxed)) {}
 }
-QueryProfiler::QueryProfiler(std::shared_ptr<MemoryLedger> ledger, size_t cpu_threads, size_t io_threads)
+QueryProfiler::QueryProfiler(std::shared_ptr<MemoryLedger> ledger, size_t cpu_threads, size_t io_threads, size_t query_threads,
+                             std::optional<double> estimated_seconds)
     : origin(Wall()), metadata_(ledger, sizeof(QueryProfiler)) {
   result_.lease_.ledger_ = std::move(ledger);
   result_.start_unix_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
       std::chrono::system_clock::now().time_since_epoch()).count();
   result_.cpu_threads = cpu_threads;
   result_.io_threads = io_threads;
+  result_.query_threads = query_threads;
+  result_.estimated_cpu_ns = static_cast<uint64_t>(std::min(estimated_seconds.value_or(0), 1e9) * 1e9);
   std::random_device random;
   constexpr char digits[] = "0123456789abcdef";
   result_.trace_id.resize(32);

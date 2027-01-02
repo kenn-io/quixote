@@ -1,68 +1,71 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 454" width="760" height="454" role="img" aria-label="TPC-H: Quixote and the next fastest engine" font-family="-apple-system, BlinkMacSystemFont, &#x27;Inter&#x27;, &#x27;Segoe UI&#x27;, Roboto, Helvetica, Arial, sans-serif">
-  <rect x="0.5" y="0.5" width="759" height="453" rx="12" fill="#fafafa" stroke="#e4e4e7"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 496" width="760" height="496" role="img" aria-label="TPC-H: Quixote and the next fastest engine" font-family="-apple-system, BlinkMacSystemFont, &#x27;Inter&#x27;, &#x27;Segoe UI&#x27;, Roboto, Helvetica, Arial, sans-serif">
+  <rect x="0.5" y="0.5" width="759" height="495" rx="12" fill="#fafafa" stroke="#e4e4e7"/>
   <text x="24.0" y="36.0" font-size="19" font-weight="650" text-anchor="start" fill="#09090b" stroke="#fafafa" stroke-width="4" paint-order="stroke">TPC-H: Quixote and the next fastest engine</text>
   <text x="24.0" y="59.0" font-size="14.5" font-weight="400" text-anchor="start" fill="#71717a" stroke="#fafafa" stroke-width="4" paint-order="stroke">Bright: total time of Quixote SQL. Faint: the next fastest engine. Warm sessions</text>
-  <text x="24.0" y="440.0" font-size="10.5" font-weight="400" text-anchor="start" fill="#71717a" stroke="#fafafa" stroke-width="4" paint-order="stroke">Medians of all runs. Quixote SQL 0.6.0, Polars plans 2.2.0, DuckDB development build 2.1.0.dev2612211253.</text>
+  <text x="24.0" y="440.0" font-size="10.5" font-weight="400" text-anchor="start" fill="#71717a" stroke="#fafafa" stroke-width="4" paint-order="stroke">Medians of all runs. Laptop, TPC-H SF 100: Quixote SQL 0.7.2, Polars plans 2.2.0, DuckDB development build</text>
+  <text x="24.0" y="454.0" font-size="10.5" font-weight="400" text-anchor="start" fill="#71717a" stroke="#fafafa" stroke-width="4" paint-order="stroke">2.1.0.dev2612211253. Mini-PC, TPC-H SF 10: Quixote SQL 0.8.0, Polars plans 2.2.0, DuckDB development build</text>
+  <text x="24.0" y="468.0" font-size="10.5" font-weight="400" text-anchor="start" fill="#71717a" stroke="#fafafa" stroke-width="4" paint-order="stroke">2.1.0.dev2612211253. Server, TPC-H SF 100: Quixote SQL 0.8.0, Polars plans 2.2.0, DuckDB development build</text>
+  <text x="24.0" y="482.0" font-size="10.5" font-weight="400" text-anchor="start" fill="#71717a" stroke="#fafafa" stroke-width="4" paint-order="stroke">2.1.0.dev2612211253.</text>
   <text x="178.0" y="92.0" font-size="14.5" font-weight="650" text-anchor="start" fill="#52525b" stroke="#fafafa" stroke-width="4" paint-order="stroke">V1 files</text>
   <text x="468.0" y="92.0" font-size="14.5" font-weight="650" text-anchor="start" fill="#52525b" stroke="#fafafa" stroke-width="4" paint-order="stroke">V2 files</text>
   <text x="24.0" y="122.0" font-size="15" font-weight="400" text-anchor="start" fill="#09090b" stroke="#fafafa" stroke-width="4" paint-order="stroke">Server, 8 threads</text>
   <text x="24.0" y="141.0" font-size="13.5" font-weight="400" text-anchor="start" fill="#71717a" stroke="#fafafa" stroke-width="4" paint-order="stroke">TPC-H SF 100</text>
   <path d="M178.0 108.0H360.0a4.0 4.0 0 0 1 4.0 4.0V122.0a4.0 4.0 0 0 1 -4.0 4.0H178.0Z" fill="#71717a" opacity="0.3"/>
-  <path d="M178.0 108.0H301.2a4.0 4.0 0 0 1 4.0 4.0V122.0a4.0 4.0 0 0 1 -4.0 4.0H178.0Z" fill="#257de0"/>
-  <text x="372.0" y="122.0" font-size="14.5" font-weight="650" text-anchor="start" fill="#09090b" stroke="#fafafa" stroke-width="4" paint-order="stroke">−32%</text>
-  <text x="178.0" y="141.0" font-size="13.5" font-weight="400" text-anchor="start" fill="#71717a" stroke="#fafafa" stroke-width="4" paint-order="stroke">53.4 s, Polars plans 78.1 s</text>
+  <path d="M178.0 108.0H295.0a4.0 4.0 0 0 1 4.0 4.0V122.0a4.0 4.0 0 0 1 -4.0 4.0H178.0Z" fill="#257de0"/>
+  <text x="372.0" y="122.0" font-size="14.5" font-weight="650" text-anchor="start" fill="#09090b" stroke="#fafafa" stroke-width="4" paint-order="stroke">−35%</text>
+  <text x="178.0" y="141.0" font-size="13.5" font-weight="400" text-anchor="start" fill="#71717a" stroke="#fafafa" stroke-width="4" paint-order="stroke">50.8 s, Polars plans 78.1 s</text>
   <path d="M468.0 108.0H650.0a4.0 4.0 0 0 1 4.0 4.0V122.0a4.0 4.0 0 0 1 -4.0 4.0H468.0Z" fill="#71717a" opacity="0.3"/>
-  <path d="M468.0 108.0H553.4a4.0 4.0 0 0 1 4.0 4.0V122.0a4.0 4.0 0 0 1 -4.0 4.0H468.0Z" fill="#257de0"/>
-  <text x="662.0" y="122.0" font-size="14.5" font-weight="650" text-anchor="start" fill="#09090b" stroke="#fafafa" stroke-width="4" paint-order="stroke">−52%</text>
-  <text x="468.0" y="141.0" font-size="13.5" font-weight="400" text-anchor="start" fill="#71717a" stroke="#fafafa" stroke-width="4" paint-order="stroke">20.8 s, DuckDB development build 43.4 s</text>
+  <path d="M468.0 108.0H552.1a4.0 4.0 0 0 1 4.0 4.0V122.0a4.0 4.0 0 0 1 -4.0 4.0H468.0Z" fill="#257de0"/>
+  <text x="662.0" y="122.0" font-size="14.5" font-weight="650" text-anchor="start" fill="#09090b" stroke="#fafafa" stroke-width="4" paint-order="stroke">−53%</text>
+  <text x="468.0" y="141.0" font-size="13.5" font-weight="400" text-anchor="start" fill="#71717a" stroke="#fafafa" stroke-width="4" paint-order="stroke">20.5 s, DuckDB development build 43.4 s</text>
   <text x="24.0" y="172.0" font-size="15" font-weight="400" text-anchor="start" fill="#09090b" stroke="#fafafa" stroke-width="4" paint-order="stroke">Server, 16 threads</text>
   <text x="24.0" y="191.0" font-size="13.5" font-weight="400" text-anchor="start" fill="#71717a" stroke="#fafafa" stroke-width="4" paint-order="stroke">TPC-H SF 100</text>
   <path d="M178.0 158.0H360.0a4.0 4.0 0 0 1 4.0 4.0V172.0a4.0 4.0 0 0 1 -4.0 4.0H178.0Z" fill="#71717a" opacity="0.3"/>
-  <path d="M178.0 158.0H297.1a4.0 4.0 0 0 1 4.0 4.0V172.0a4.0 4.0 0 0 1 -4.0 4.0H178.0Z" fill="#257de0"/>
-  <text x="372.0" y="172.0" font-size="14.5" font-weight="650" text-anchor="start" fill="#09090b" stroke="#fafafa" stroke-width="4" paint-order="stroke">−34%</text>
-  <text x="178.0" y="191.0" font-size="13.5" font-weight="400" text-anchor="start" fill="#71717a" stroke="#fafafa" stroke-width="4" paint-order="stroke">27.5 s, Polars plans 41.5 s</text>
+  <path d="M178.0 158.0H291.5a4.0 4.0 0 0 1 4.0 4.0V172.0a4.0 4.0 0 0 1 -4.0 4.0H178.0Z" fill="#257de0"/>
+  <text x="372.0" y="172.0" font-size="14.5" font-weight="650" text-anchor="start" fill="#09090b" stroke="#fafafa" stroke-width="4" paint-order="stroke">−37%</text>
+  <text x="178.0" y="191.0" font-size="13.5" font-weight="400" text-anchor="start" fill="#71717a" stroke="#fafafa" stroke-width="4" paint-order="stroke">26.2 s, Polars plans 41.5 s</text>
   <path d="M468.0 158.0H650.0a4.0 4.0 0 0 1 4.0 4.0V172.0a4.0 4.0 0 0 1 -4.0 4.0H468.0Z" fill="#71717a" opacity="0.3"/>
-  <path d="M468.0 158.0H549.4a4.0 4.0 0 0 1 4.0 4.0V172.0a4.0 4.0 0 0 1 -4.0 4.0H468.0Z" fill="#257de0"/>
-  <text x="662.0" y="172.0" font-size="14.5" font-weight="650" text-anchor="start" fill="#09090b" stroke="#fafafa" stroke-width="4" paint-order="stroke">−54%</text>
-  <text x="468.0" y="191.0" font-size="13.5" font-weight="400" text-anchor="start" fill="#71717a" stroke="#fafafa" stroke-width="4" paint-order="stroke">11.3 s, DuckDB development build 24.7 s</text>
+  <path d="M468.0 158.0H548.5a4.0 4.0 0 0 1 4.0 4.0V172.0a4.0 4.0 0 0 1 -4.0 4.0H468.0Z" fill="#257de0"/>
+  <text x="662.0" y="172.0" font-size="14.5" font-weight="650" text-anchor="start" fill="#09090b" stroke="#fafafa" stroke-width="4" paint-order="stroke">−55%</text>
+  <text x="468.0" y="191.0" font-size="13.5" font-weight="400" text-anchor="start" fill="#71717a" stroke="#fafafa" stroke-width="4" paint-order="stroke">11.2 s, DuckDB development build 24.7 s</text>
   <text x="24.0" y="222.0" font-size="15" font-weight="400" text-anchor="start" fill="#09090b" stroke="#fafafa" stroke-width="4" paint-order="stroke">Server, 32 threads</text>
   <text x="24.0" y="241.0" font-size="13.5" font-weight="400" text-anchor="start" fill="#71717a" stroke="#fafafa" stroke-width="4" paint-order="stroke">TPC-H SF 100</text>
   <path d="M178.0 208.0H360.0a4.0 4.0 0 0 1 4.0 4.0V222.0a4.0 4.0 0 0 1 -4.0 4.0H178.0Z" fill="#71717a" opacity="0.3"/>
-  <path d="M178.0 208.0H292.7a4.0 4.0 0 0 1 4.0 4.0V222.0a4.0 4.0 0 0 1 -4.0 4.0H178.0Z" fill="#257de0"/>
-  <text x="372.0" y="222.0" font-size="14.5" font-weight="650" text-anchor="start" fill="#09090b" stroke="#fafafa" stroke-width="4" paint-order="stroke">−36%</text>
-  <text x="178.0" y="241.0" font-size="13.5" font-weight="400" text-anchor="start" fill="#71717a" stroke="#fafafa" stroke-width="4" paint-order="stroke">14.5 s, Polars plans 22.8 s</text>
+  <path d="M178.0 208.0H287.7a4.0 4.0 0 0 1 4.0 4.0V222.0a4.0 4.0 0 0 1 -4.0 4.0H178.0Z" fill="#257de0"/>
+  <text x="372.0" y="222.0" font-size="14.5" font-weight="650" text-anchor="start" fill="#09090b" stroke="#fafafa" stroke-width="4" paint-order="stroke">−39%</text>
+  <text x="178.0" y="241.0" font-size="13.5" font-weight="400" text-anchor="start" fill="#71717a" stroke="#fafafa" stroke-width="4" paint-order="stroke">13.9 s, Polars plans 22.8 s</text>
   <path d="M468.0 208.0H650.0a4.0 4.0 0 0 1 4.0 4.0V222.0a4.0 4.0 0 0 1 -4.0 4.0H468.0Z" fill="#71717a" opacity="0.3"/>
-  <path d="M468.0 208.0H549.2a4.0 4.0 0 0 1 4.0 4.0V222.0a4.0 4.0 0 0 1 -4.0 4.0H468.0Z" fill="#257de0"/>
-  <text x="662.0" y="222.0" font-size="14.5" font-weight="650" text-anchor="start" fill="#09090b" stroke="#fafafa" stroke-width="4" paint-order="stroke">−54%</text>
-  <text x="468.0" y="241.0" font-size="13.5" font-weight="400" text-anchor="start" fill="#71717a" stroke="#fafafa" stroke-width="4" paint-order="stroke">6.8 s, DuckDB development build 14.8 s</text>
+  <path d="M468.0 208.0H548.3a4.0 4.0 0 0 1 4.0 4.0V222.0a4.0 4.0 0 0 1 -4.0 4.0H468.0Z" fill="#257de0"/>
+  <text x="662.0" y="222.0" font-size="14.5" font-weight="650" text-anchor="start" fill="#09090b" stroke="#fafafa" stroke-width="4" paint-order="stroke">−55%</text>
+  <text x="468.0" y="241.0" font-size="13.5" font-weight="400" text-anchor="start" fill="#71717a" stroke="#fafafa" stroke-width="4" paint-order="stroke">6.7 s, DuckDB development build 14.8 s</text>
   <text x="24.0" y="272.0" font-size="15" font-weight="400" text-anchor="start" fill="#09090b" stroke="#fafafa" stroke-width="4" paint-order="stroke">Server, 64 threads</text>
   <text x="24.0" y="291.0" font-size="13.5" font-weight="400" text-anchor="start" fill="#71717a" stroke="#fafafa" stroke-width="4" paint-order="stroke">TPC-H SF 100</text>
   <path d="M178.0 258.0H360.0a4.0 4.0 0 0 1 4.0 4.0V272.0a4.0 4.0 0 0 1 -4.0 4.0H178.0Z" fill="#71717a" opacity="0.3"/>
-  <path d="M178.0 258.0H286.1a4.0 4.0 0 0 1 4.0 4.0V272.0a4.0 4.0 0 0 1 -4.0 4.0H178.0Z" fill="#257de0"/>
-  <text x="372.0" y="272.0" font-size="14.5" font-weight="650" text-anchor="start" fill="#09090b" stroke="#fafafa" stroke-width="4" paint-order="stroke">−40%</text>
-  <text x="178.0" y="291.0" font-size="13.5" font-weight="400" text-anchor="start" fill="#71717a" stroke="#fafafa" stroke-width="4" paint-order="stroke">9.6 s, Polars plans 16.0 s</text>
+  <path d="M178.0 258.0H281.4a4.0 4.0 0 0 1 4.0 4.0V272.0a4.0 4.0 0 0 1 -4.0 4.0H178.0Z" fill="#257de0"/>
+  <text x="372.0" y="272.0" font-size="14.5" font-weight="650" text-anchor="start" fill="#09090b" stroke="#fafafa" stroke-width="4" paint-order="stroke">−42%</text>
+  <text x="178.0" y="291.0" font-size="13.5" font-weight="400" text-anchor="start" fill="#71717a" stroke="#fafafa" stroke-width="4" paint-order="stroke">9.3 s, Polars plans 16.1 s</text>
   <path d="M468.0 258.0H650.0a4.0 4.0 0 0 1 4.0 4.0V272.0a4.0 4.0 0 0 1 -4.0 4.0H468.0Z" fill="#71717a" opacity="0.3"/>
-  <path d="M468.0 258.0H558.6a4.0 4.0 0 0 1 4.0 4.0V272.0a4.0 4.0 0 0 1 -4.0 4.0H468.0Z" fill="#257de0"/>
-  <text x="662.0" y="272.0" font-size="14.5" font-weight="650" text-anchor="start" fill="#09090b" stroke="#fafafa" stroke-width="4" paint-order="stroke">−49%</text>
-  <text x="468.0" y="291.0" font-size="13.5" font-weight="400" text-anchor="start" fill="#71717a" stroke="#fafafa" stroke-width="4" paint-order="stroke">5.6 s, DuckDB development build 11.1 s</text>
+  <path d="M468.0 258.0H556.8a4.0 4.0 0 0 1 4.0 4.0V272.0a4.0 4.0 0 0 1 -4.0 4.0H468.0Z" fill="#257de0"/>
+  <text x="662.0" y="272.0" font-size="14.5" font-weight="650" text-anchor="start" fill="#09090b" stroke="#fafafa" stroke-width="4" paint-order="stroke">−50%</text>
+  <text x="468.0" y="291.0" font-size="13.5" font-weight="400" text-anchor="start" fill="#71717a" stroke="#fafafa" stroke-width="4" paint-order="stroke">5.5 s, DuckDB development build 11.1 s</text>
   <text x="24.0" y="330.0" font-size="15" font-weight="400" text-anchor="start" fill="#09090b" stroke="#fafafa" stroke-width="4" paint-order="stroke">Mini-PC, 12 threads</text>
   <text x="24.0" y="349.0" font-size="13.5" font-weight="400" text-anchor="start" fill="#71717a" stroke="#fafafa" stroke-width="4" paint-order="stroke">TPC-H SF 10</text>
   <path d="M178.0 316.0H360.0a4.0 4.0 0 0 1 4.0 4.0V330.0a4.0 4.0 0 0 1 -4.0 4.0H178.0Z" fill="#71717a" opacity="0.3"/>
-  <path d="M178.0 316.0H299.8a4.0 4.0 0 0 1 4.0 4.0V330.0a4.0 4.0 0 0 1 -4.0 4.0H178.0Z" fill="#257de0"/>
-  <text x="372.0" y="330.0" font-size="14.5" font-weight="650" text-anchor="start" fill="#09090b" stroke="#fafafa" stroke-width="4" paint-order="stroke">−32%</text>
+  <path d="M178.0 316.0H297.8a4.0 4.0 0 0 1 4.0 4.0V330.0a4.0 4.0 0 0 1 -4.0 4.0H178.0Z" fill="#257de0"/>
+  <text x="372.0" y="330.0" font-size="14.5" font-weight="650" text-anchor="start" fill="#09090b" stroke="#fafafa" stroke-width="4" paint-order="stroke">−33%</text>
   <text x="178.0" y="349.0" font-size="13.5" font-weight="400" text-anchor="start" fill="#71717a" stroke="#fafafa" stroke-width="4" paint-order="stroke">3.2 s, Polars plans 4.8 s</text>
   <path d="M468.0 316.0H650.0a4.0 4.0 0 0 1 4.0 4.0V330.0a4.0 4.0 0 0 1 -4.0 4.0H468.0Z" fill="#71717a" opacity="0.3"/>
-  <path d="M468.0 316.0H538.4a4.0 4.0 0 0 1 4.0 4.0V330.0a4.0 4.0 0 0 1 -4.0 4.0H468.0Z" fill="#257de0"/>
-  <text x="662.0" y="330.0" font-size="14.5" font-weight="650" text-anchor="start" fill="#09090b" stroke="#fafafa" stroke-width="4" paint-order="stroke">−60%</text>
+  <path d="M468.0 316.0H536.8a4.0 4.0 0 0 1 4.0 4.0V330.0a4.0 4.0 0 0 1 -4.0 4.0H468.0Z" fill="#257de0"/>
+  <text x="662.0" y="330.0" font-size="14.5" font-weight="650" text-anchor="start" fill="#09090b" stroke="#fafafa" stroke-width="4" paint-order="stroke">−61%</text>
   <text x="468.0" y="349.0" font-size="13.5" font-weight="400" text-anchor="start" fill="#71717a" stroke="#fafafa" stroke-width="4" paint-order="stroke">1.5 s, DuckDB development build 3.7 s</text>
   <text x="24.0" y="388.0" font-size="15" font-weight="400" text-anchor="start" fill="#09090b" stroke="#fafafa" stroke-width="4" paint-order="stroke">Laptop, 18 threads</text>
   <text x="24.0" y="407.0" font-size="13.5" font-weight="400" text-anchor="start" fill="#71717a" stroke="#fafafa" stroke-width="4" paint-order="stroke">TPC-H SF 100</text>
   <path d="M178.0 374.0H360.0a4.0 4.0 0 0 1 4.0 4.0V388.0a4.0 4.0 0 0 1 -4.0 4.0H178.0Z" fill="#71717a" opacity="0.3"/>
-  <path d="M178.0 374.0H336.7a4.0 4.0 0 0 1 4.0 4.0V388.0a4.0 4.0 0 0 1 -4.0 4.0H178.0Z" fill="#257de0"/>
-  <text x="372.0" y="388.0" font-size="14.5" font-weight="650" text-anchor="start" fill="#09090b" stroke="#fafafa" stroke-width="4" paint-order="stroke">−13%</text>
-  <text x="178.0" y="407.0" font-size="13.5" font-weight="400" text-anchor="start" fill="#71717a" stroke="#fafafa" stroke-width="4" paint-order="stroke">18.5 s, Polars plans 21.1 s</text>
+  <path d="M178.0 374.0H317.0a4.0 4.0 0 0 1 4.0 4.0V388.0a4.0 4.0 0 0 1 -4.0 4.0H178.0Z" fill="#257de0"/>
+  <text x="372.0" y="388.0" font-size="14.5" font-weight="650" text-anchor="start" fill="#09090b" stroke="#fafafa" stroke-width="4" paint-order="stroke">−23%</text>
+  <text x="178.0" y="407.0" font-size="13.5" font-weight="400" text-anchor="start" fill="#71717a" stroke="#fafafa" stroke-width="4" paint-order="stroke">16.3 s, Polars plans 21.2 s</text>
   <path d="M468.0 374.0H650.0a4.0 4.0 0 0 1 4.0 4.0V388.0a4.0 4.0 0 0 1 -4.0 4.0H468.0Z" fill="#71717a" opacity="0.3"/>
-  <path d="M468.0 374.0H621.0a4.0 4.0 0 0 1 4.0 4.0V388.0a4.0 4.0 0 0 1 -4.0 4.0H468.0Z" fill="#257de0"/>
-  <text x="662.0" y="388.0" font-size="14.5" font-weight="650" text-anchor="start" fill="#09090b" stroke="#fafafa" stroke-width="4" paint-order="stroke">−16%</text>
-  <text x="468.0" y="407.0" font-size="13.5" font-weight="400" text-anchor="start" fill="#71717a" stroke="#fafafa" stroke-width="4" paint-order="stroke">10.8 s, DuckDB development build 12.8 s</text>
+  <path d="M468.0 374.0H617.3a4.0 4.0 0 0 1 4.0 4.0V388.0a4.0 4.0 0 0 1 -4.0 4.0H468.0Z" fill="#257de0"/>
+  <text x="662.0" y="388.0" font-size="14.5" font-weight="650" text-anchor="start" fill="#09090b" stroke="#fafafa" stroke-width="4" paint-order="stroke">−18%</text>
+  <text x="468.0" y="407.0" font-size="13.5" font-weight="400" text-anchor="start" fill="#71717a" stroke="#fafafa" stroke-width="4" paint-order="stroke">10.8 s, DuckDB development build 13.1 s</text>
 </svg>

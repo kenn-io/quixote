@@ -5,6 +5,7 @@
 #include <atomic>
 #include <bit>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <memory_resource>
 #include <optional>
@@ -23,6 +24,12 @@ struct RangeTerms {
   struct Bound {
     Term value;  // from the probe side
     bool inclusive;
+    // Of a difference, such as p.t - b.t <= 5: what is added to the value, or subtracted from it. The bits are those of the difference,
+    // or 0 if it is a floating-point number. Then the bound is a little too wide, and each pair still needs the test.
+    Term shift{};
+    bool minus = false;
+    int bits = 64;
+    bool is_exact() const { return bits; }
   };
   Term key;  // from the build side
   std::vector<Bound> lower, upper;
@@ -45,6 +52,10 @@ struct RangeSearchLimits {
   std::atomic<void (*)()> before_publish{nullptr};  // Called with an order that nobody else can see yet.
   // A sort of so many rows is long. Who needs the order of the key waits for it.
   std::atomic<uint32_t> long_sort{1 << 16};
+  // About so many build rows tell how many have the same key. Only if there are more than 256 times as many, it takes more of them.
+  std::atomic<uint32_t> counted{1 << 14};
+  // Largest index block the search will allocate; defaults to what size_t can address.
+  std::atomic<uint64_t> max_index_bytes{std::numeric_limits<std::size_t>::max()};
 };
 RangeSearchLimits& RangeLimits();
 
@@ -81,14 +92,17 @@ class RangeSearch {
   // an error. Then the join tests the rows of the block one by one. Not while the caller has a Reading.
   bool Bind(size_t context, const Batch& probe, uint64_t begin, uint32_t count) noexcept;
 
-  // Keeps the memory of the order while a thread reads it. Whoever has one must not allocate, since the thread that needs the
-  // memory waits for it.
+  // Keeps the memory of the order while a thread reads it. Whoever has one must not allocate, see `spare_readings`.
   class Reading {
    public:
     Reading() = default;
     Reading(Reading&& other) noexcept : reader_(std::exchange(other.reader_, nullptr)) {}
     Reading& operator=(Reading&&) = delete;
-    ~Reading() { if (reader_) reader_->reads.store(false, std::memory_order_release); }
+    ~Reading() {
+      if (!reader_) return;
+      --spare_readings;
+      reader_->reads.store(false, std::memory_order_release);
+    }
     explicit operator bool() const noexcept { return reader_; }
 
    private:
@@ -117,6 +131,21 @@ class RangeSearch {
     if (tests_.fetch_add(tests, std::memory_order_relaxed) + tests < worth || making_.exchange(true)) return;
     Prepare(context, build, build_rows, free, query);
   }
+
+  // The same at once, for build rows that came back from disk. The join has read only as many of them as leave room for the order.
+  // Returns whether it is ready. Nobody else has the search yet.
+  bool PrepareNow(std::span<const Batch> build, uint32_t build_rows, uint64_t free, const QueryState& query) {
+    from_disk_ = making_ = true;
+    Prepare(0, build, build_rows, free, query);
+    return ready();
+  }
+  // The order takes at most half of what is free, and gives it back if the query needs it.
+  static constexpr uint64_t kShare = 2;
+  // What the order of so many rows takes.
+  static uint64_t Bytes(const RangeTerms& terms, uint64_t rows) noexcept { return (terms.end ? 2 : 1) * 8 * (rows + Places(rows)) + 8 * ((rows + 63) / 64) + 4 * (rows + Places(rows)); }
+  // What the order takes for a build row then, and a sort of its key for a while. `index` is what the index may take, which is a high
+  // guess. So with an index there is room for the ends of the rows.
+  static uint64_t RowBytes(const RangeTerms& terms, uint64_t index) noexcept { return std::max<uint64_t>(index + 40, terms.end ? 64 : 0); }
 
   // After that: counts the rows of one key, and makes its order if that is worth it now. `next(row)` is the next build row with
   // the same key, or `none`. Not while the caller has a Reading. Returns whether others can wait for this. Then the caller has to
@@ -161,6 +190,8 @@ class RangeSearch {
   std::pmr::vector<int64_t> KeysOf(std::span<const Column> both, std::span<const uint32_t> rows, uint32_t count) const;
 
  private:
+  // Each order has at least kFewest rows, and one place in front of them.
+  static constexpr uint64_t Places(uint64_t rows) noexcept { return rows + rows / kFewest + 1; }
   static constexpr uint32_t kPlaced = uint32_t{1} << 31, kLongSort = kPlaced - 1, kWorking = kPlaced - 2, kExact = kPlaced;
   // How many tests a sort of so many rows is worth.
   static uint64_t SortCost(uint32_t rows) noexcept { return uint64_t{rows} * std::max(1, static_cast<int>(std::bit_width(rows)) / 4); }
@@ -193,6 +224,8 @@ class RangeSearch {
   int64_t* ends_ = nullptr;     // of each build row, if the terms have an `end`
   uint64_t* absent_ = nullptr;  // a bit for each build row whose key or end is null
   bool has_absent_ = false;
+  bool has_differences_ = false;  // Whether a bound comes from one. Then these are the least and the greatest key and end of the build rows.
+  std::array<std::pair<int64_t, int64_t>, 2> extremes_{{{INT64_MAX, INT64_MIN}, {INT64_MAX, INT64_MIN}}};
   uint32_t* rows_ = nullptr;    // the build rows in order
   int64_t* times_ = nullptr;    // their keys
   int64_t* tops_ = nullptr;     // the latest end among the rows of the key up to this one
@@ -213,6 +246,6 @@ class RangeSearch {
     Bounds* bounds = nullptr;  // The context uses it only while it reads.
   };
   std::vector<Reader> readers_;
-  bool registered_ = false;
+  bool registered_ = false, from_disk_ = false;
 };
 }  // namespace quixote::detail

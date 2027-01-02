@@ -1,0 +1,153 @@
+# Read-only SQL diagnostic table functions (#1637: settings, memory, spill, queries)
+
+# Quixote-specific diagnostic table functions do not exist in DuckDB.
+skipif duckdb
+query nosort
+DESCRIBE SELECT * FROM quixote_settings()
+----
+column_name utf8  column_type utf8  null utf8  key utf8
+name              utf8              NO         ""
+value             utf8              NO         ""
+scope             utf8              NO         ""
+unit              utf8              NO         ""
+
+# Quixote-specific diagnostic table functions do not exist in DuckDB.
+skipif duckdb
+query nosort
+DESCRIBE SELECT * FROM quixote_memory()
+----
+column_name utf8        column_type utf8  null utf8  key utf8
+active_reserved_bytes   int64             NO         ""
+working_live_bytes      int64             NO         ""
+held_bytes              int64             NO         ""
+imported_logical_bytes  int64             NO         ""
+metadata_logical_bytes  int64             NO         ""
+peak_working_bytes      int64             NO         ""
+peak_reserved_bytes     int64             NO         ""
+peak_held_bytes         int64             NO         ""
+spilled_bytes           int64             NO         ""
+peak_spilled_bytes      int64             NO         ""
+total_spilled_bytes     int64             NO         ""
+kept_bytes              int64             NO         ""
+
+# Quixote-specific diagnostic table functions do not exist in DuckDB.
+skipif duckdb
+query nosort
+DESCRIBE SELECT * FROM quixote_spill()
+----
+column_name utf8     column_type utf8  null utf8  key utf8
+spilled_bytes        int64             NO         ""
+peak_spilled_bytes   int64             NO         ""
+total_spilled_bytes  int64             NO         ""
+max_spill_bytes      int64             NO         ""
+
+# Quixote-specific diagnostic table functions do not exist in DuckDB.
+skipif duckdb
+query nosort
+DESCRIBE SELECT * FROM quixote_queries()
+----
+column_name utf8   column_type utf8  null utf8  key utf8
+execution_id       int64             NO         ""
+session_id         int64             NO         ""
+state              utf8              NO         ""
+elapsed_ms         float64           NO         ""
+admission_wait_ms  float64           NO         ""
+memory_limit       int64             NO         ""
+reserved_bytes     int64             NO         ""
+tag                utf8              NO         ""
+
+# Default session can inspect its own in-flight queries (including this statement).
+skipif duckdb
+query
+SELECT
+    state,
+    count(*) >= 1 AS has_self,
+    min(execution_id) >= 1 AS valid_exec,
+    min(session_id) >= 1 AS valid_sess,
+    min(elapsed_ms) >= 0.0 AS nonneg_elapsed,
+    min(admission_wait_ms) >= 0.0 AS nonneg_wait,
+    min(memory_limit) > 0 AS pos_limit,
+    min(reserved_bytes) > 0 AS pos_reserved
+FROM quixote_queries()
+GROUP BY state
+----
+state utf8  has_self boolean  valid_exec boolean  valid_sess boolean  nonneg_elapsed boolean  nonneg_wait boolean  pos_limit boolean  pos_reserved boolean
+admitted    true              true                true                true                    true                 true               true
+
+# Schema-qualified call and column aliases work for quixote_queries().
+skipif duckdb
+query
+SELECT st FROM main.quixote_queries() AS q(eid, sid, st, ems, wms, lim, res, tg) LIMIT 1
+----
+st utf8
+admitted
+
+# Default sessions expose only their own session settings.
+skipif duckdb
+query
+SELECT name, scope, unit FROM quixote_settings() ORDER BY name
+----
+name utf8            scope utf8  unit utf8
+query_memory_limit   session     bytes
+runtime_diagnostics  session     boolean
+
+# Default session reports runtime_diagnostics = false and positive query_memory_limit.
+skipif duckdb
+query
+SELECT name, CASE WHEN name = 'query_memory_limit' THEN CASE WHEN CAST(value AS BIGINT) > 0 THEN 'ok' ELSE 'bad' END ELSE value END AS status
+FROM quixote_settings()
+ORDER BY name
+----
+name utf8            status utf8
+query_memory_limit   ok
+runtime_diagnostics  false
+
+# Schema-qualified call and column aliases work.
+skipif duckdb
+query
+SELECT k, u FROM main.quixote_settings() AS s(k, v, sc, u) WHERE k = 'runtime_diagnostics'
+----
+k utf8               u utf8
+runtime_diagnostics  boolean
+
+# Runtime-wide diagnostic functions fail by default with a message naming the C++ setter.
+statement error Invalid
+SELECT * FROM quixote_memory()
+----
+Session::SetRuntimeDiagnostics(true)
+
+statement error Invalid
+SELECT * FROM quixote_spill()
+----
+Session::SetRuntimeDiagnostics(true)
+
+# Diagnostic table functions reject positional and named arguments.
+statement error Invalid
+SELECT * FROM quixote_settings(1)
+----
+takes no arguments
+
+statement error Invalid
+SELECT * FROM quixote_settings(scope => 'session')
+----
+takes no arguments
+
+statement error Invalid
+SELECT * FROM quixote_memory(1)
+----
+takes no arguments
+
+statement error Invalid
+SELECT * FROM quixote_spill(1)
+----
+takes no arguments
+
+statement error Invalid
+SELECT * FROM quixote_queries(1)
+----
+takes no arguments
+
+statement error Invalid
+SELECT * FROM quixote_queries(state => 'admitted')
+----
+takes no arguments

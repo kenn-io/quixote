@@ -41,6 +41,10 @@ inline bool StoresBytes(Op op) { return op == Op::Collect || op == Op::KeepFirst
 // For string_agg and list, BoundExpr::value is whether to take each value once, text is the
 // separator, and decimal has two bits for each ordering key: descending, then nulls first.
 inline bool OrdersCollected(Op op) { return op == Op::StringAgg || op == Op::ListAgg || op == Op::FirstKept; }
+// BoundExpr::value of an Op::Collect if all that read it take each value once. So one row for each value of a group is enough, and
+// DistinctInTwoSteps sees to that.
+inline constexpr int64_t kEachOnce = 1;
+inline bool CollectsEachOnce(const BoundExpr& expr) { return expr.op == Op::Collect && expr.value == kEachOnce; }
 
 // The number of some pairs of y and x, their means, and the totals of the products of their distances from these.
 struct PairMoments {
@@ -83,6 +87,16 @@ inline std::pmr::string& CollectedBytes(Accumulator& state, AggregateStorage& st
   state.sum = storage.strings.size();
   return storage.strings.emplace_back();
 }
+// Makes room for so many more bytes. A string doubles like any other, but if there is no memory for a large one twice its size, it
+// grows by half, or by an eighth, or only as far as it has to.
+void GrowCollected(std::pmr::string& values, size_t more);
+inline void MakeRoom(std::pmr::string& values, size_t more) {
+  constexpr size_t kLargeString = 64 << 10;
+  if (values.capacity() >= kLargeString && values.capacity() - values.size() < more) [[unlikely]] GrowCollected(values, more);
+}
+// The most bytes that a row adds to what an aggregate collects, if all of its values are numbers: a quantile, or a list with its
+// condition and its sort keys.
+std::optional<size_t> MostCollected(const Type& type);
 // Collects a batch of numbers if they are already in their stored representation.
 bool CollectNumbers(const Type& type, const Vector& values, uint64_t rows, Selection selection, const RowStates& to);
 // Appends the state that a StoresBytes aggregate has after this row alone.
@@ -201,7 +215,9 @@ void CollectGroupedNumbers(const RowStates& to, size_t rows, size_t width, Get g
     const auto* data = get(r);
     if (!data) continue;
     auto& state = to.states[to.ids[r] * to.stride];
-    CollectedBytes(state, to.storage).append(data, width);
+    auto& out = CollectedBytes(state, to.storage);
+    MakeRoom(out, width);
+    out.append(data, width);
     ++state.count;
   }
 }

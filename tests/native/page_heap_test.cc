@@ -65,7 +65,11 @@ std::byte* Take(PageHeap& heap, std::size_t bytes, bool fresh) {
 std::shared_ptr<Runtime> MakeKeepingRuntime(const RuntimeOptions& options) {
   auto runtime = MakeTestRuntime(options);
   const auto ledger = RuntimeAccess::Ledger(RuntimeAccess::Bind(Session(runtime, options.memory_limit)));
-  if (ledger->pages) ledger->pages = PageHeap::Make(Manual(ledger->pages->cap(), options.memory_limit, options.cpu_threads));
+  if (ledger->pages) {
+    auto manual = Manual(ledger->pages->cap(), options.memory_limit, options.cpu_threads);
+    manual.always = true;
+    ledger->pages = PageHeap::Make(manual);
+  }
   return runtime;
 }
 MemoryStats Idle(const Runtime& runtime) {
@@ -137,6 +141,31 @@ void TouchedMemoryIsSeen() {
 }
 #endif
 
+#if defined(__linux__)
+// How much the kernel would write if this process crashed now: each mapping of its own with a page in use, in full, unless it
+// has the flag "dd".
+uint64_t BytesOfADump() {
+  std::ifstream maps("/proc/self/smaps");
+  uint64_t all = 0, size = 0, used = 0;
+  for (std::string line; std::getline(maps, line);) {
+    if (line.starts_with("Size:")) size = std::stoull(line.substr(5)) << 10;
+    if (line.starts_with("Anonymous:")) used = std::stoull(line.substr(10));
+    if (line.starts_with("VmFlags:") && used && (line + ' ').find(" dd ") == std::string::npos) all += size;
+  }
+  CHECK(all);
+  return all;
+}
+
+// The heap has 4 GiB of addresses here, and uses a block. A crash must not write all of them.
+void ACrashLeavesTheAddressesOut() {
+  const auto before = BytesOfADump();
+  auto heap = PageHeap::Make(Manual(64 * MiB));
+  auto* const block = Take(*heap, kBlock, true);
+  CHECK(BytesOfADump() < before + (uint64_t{1} << 30));
+  heap->Free(block, kBlock);
+}
+#endif
+
 // Three neighbours that are freed in any order serve one request of their joined size.
 void FreedNeighboursServeALargerRequest() {
   auto heap = PageHeap::Make(Manual(64 * MiB));
@@ -195,6 +224,58 @@ void KeepsNoMoreThanItsCap() {
   auto* const late = Take(*heap, kBlock, true);
   heap->Free(late, kBlock);
   CHECK(heap->kept() == 0);
+}
+
+PageHeap::Options NothingBetweenQueries(std::size_t threads = 1) {
+  auto options = Manual(0, 1 << 30, threads);
+  options.always = true;
+  return options;
+}
+
+// With a limit of zero, a query can use again what it has freed, up to a small amount. When the last one ends, all of that goes back.
+void ZeroKeepsNothingBetweenQueries() {
+  CHECK(!PageHeap::Make(Manual(0)));
+  constexpr auto most = PageHeap::kWhileQueriesRun;
+  auto heap = PageHeap::Make(NothingBetweenQueries());
+  CHECK(heap && heap->cap() == 0);
+  auto* const block = Take(*heap, kBlock, true);
+  heap->Free(block, kBlock);
+  CHECK(heap->kept() == 0);
+  heap->QueryBegins(), heap->QueryBegins();
+  CHECK(Take(*heap, kBlock, true) == block);  // The same addresses, with new pages.
+  heap->Free(block, kBlock);
+  CHECK(heap->kept() == kStride && Take(*heap, kBlock, false) == block);
+  auto* const large = Take(*heap, 2 * most, true);
+  heap->Free(block, kBlock), heap->Free(large, 2 * most);
+  CHECK(heap->kept() > 0 && heap->kept() <= most);
+  heap->QueryEnds();
+  CHECK(heap->kept() > 0);
+  auto* const result = Take(*heap, kBlock, false);
+  heap->QueryEnds();
+  CHECK(heap->kept() == 0);
+  heap->Free(result, kBlock);  // It goes back too, although no query ends after it.
+  CHECK(heap->kept() == 0);
+}
+
+// Queries that end at the same time leave nothing either, whichever of them is the last.
+void TheLastQueryLeavesNothing() {
+  constexpr std::size_t threads = 4;
+  auto heap = PageHeap::Make(NothingBetweenQueries(threads));
+  for (int round = 0; round < 200; ++round) {
+    std::vector<std::jthread> queries;
+    for (std::size_t i = 0; i < threads; ++i)
+      queries.emplace_back([&] {
+        for (int query = 0; query < 3; ++query) {
+          heap->QueryBegins();
+          const auto block = heap->Allocate(Span(3));
+          CHECK(block.data);
+          heap->Free(block.data, Span(3));
+          heap->QueryEnds();
+        }
+      });
+    queries.clear();
+    CHECK(heap->kept() == 0);
+  }
 }
 
 // Close() comes while other threads free their blocks. Each block goes back, whether Close()
@@ -852,9 +933,14 @@ int main() {
     RUN(FreedNeighboursServeALargerRequest());
     RUN(SmallRequestsStayWithTheirThread());
     RUN(KeepsNoMoreThanItsCap());
+    RUN(ZeroKeepsNothingBetweenQueries());
+    RUN(TheLastQueryLeavesNothing());
     RUN(ClosedHeapKeepsNothingThatIsFreedMeanwhile());
     RUN(MakingRoomWaitsForOtherThreads());
     RUN(ReleasedPagesLeaveTheProcess());
+#if defined(__linux__)
+    RUN(ACrashLeavesTheAddressesOut());
+#endif
 #if defined(__linux__) && defined(__x86_64__) && defined(MADV_HUGEPAGE)
     RUN(AddressesForgetThatTheyAskedForLargePages());
     RUN(TouchedMemoryIsSeen());

@@ -27,6 +27,12 @@ struct Condition {
   // What it saves to drop a row before the grouping that the condition has passed, in comparisons of two numbers.
   // Zero above all groupings. There it is where the planner wanted it, and gets no copy.
   uint64_t saves;
+  // Which one of those that Place() knows it comes from, and whether it still says all that this one does.
+  size_t origin = 0;
+  bool exact = true;
+  bool holds = false;  // Constants of a step say that every row passes it there.
+  // It has passed a window. Then it is tested below, whatever it drops: a row costs a window far more than any comparison.
+  bool pays = false;
 };
 using Conditions = std::vector<Condition>;
 
@@ -42,20 +48,24 @@ ExprPtr Both(Op op, ExprPtr left, ExprPtr right) {
 // A condition without any column stays where it is. It says nothing about a key, and an aggregate without keys gives
 // a row also for an input that has none.
 template <class F>
-std::optional<ExprPtr> Over(const ExprPtr& condition, const F& column) {
+std::optional<ExprPtr> Over(const ExprPtr& condition, const F& column, bool* exact = nullptr) {
   CheckStack();
   if (condition->op == Op::And || condition->op == Op::Or) {
-    auto left = Over(condition->left, column), right = Over(condition->right, column);
+    auto left = Over(condition->left, column, exact), right = Over(condition->right, column, exact);
     if (left && right) return Both(condition->op, std::move(*left), std::move(*right));
     if (condition->op == Op::Or) return {};
+    if (exact) *exact = false;
     return left ? std::move(left) : std::move(right);
   }
-  bool any = false, all = true;
+  bool any = false, all = true, same = true;
   VisitColumnRefs(*condition, [&](size_t c) {
     any = true;
-    all = all && column(c);
+    const auto other = column(c);
+    all = all && other;
+    same = same && other == c;
   });
   if (!any || !all) return {};
+  if (same) return condition;
   return RemapColumns(condition, [&](size_t c) { return *column(c); });
 }
 
@@ -123,7 +133,9 @@ std::vector<ExprPtr> ChooseCopies(const Input& input, const std::vector<ExprPtr>
   };
   std::optional<uint64_t> before;  // How many rows pass so far.
   int looks = 0;
-  for (const auto& [expr, saves] : conditions) {
+  for (const auto& condition : conditions) {
+    const auto& expr = condition.expr;
+    const auto saves = condition.saves;
     const auto cost = CostOf(*expr);
     if (!saves || !cost || (in_memory ? *cost >= saves : !input.scan)) continue;
     if (++looks > kMostLooks) break;
@@ -166,11 +178,136 @@ bool Computes(const BoundPlan& stage) {
   return !stage.ExtendsRows() && !stage.single_row && !stage.row_limit && stage.order.empty();
 }
 
+// Whether the groups must all be there because a sum of decimals could fail. If all values fit their type, that takes a
+// trillion rows of the largest ones, unless the type has more digits than that leaves. Doubles become infinite instead.
+bool SumCanOverflow(const ExprPtr& value) {
+  const auto op = BaseAggregateOp(value->op);
+  return op == Op::Sum && value->type.id() == TypeId::Decimal128 &&
+         (value->left->type.id() != TypeId::Decimal128 || value->left->type.precision() + 12 > value->type.precision());
+}
+
+// Whether something that the stage computes for a row can fail. A total that is too large is about a group. It is an error
+// also in a group that nobody wants, because to test each row for that would take longer than most groupings.
+bool CanFail(const BoundPlan& stage) {
+  const auto fails = [](const ExprPtr& e) { return CanFailOnAnyRow(*e); };
+  if (std::ranges::any_of(stage.predicates, fails)) return true;
+  if (!stage.aggregate) return std::ranges::any_of(stage.values, fails);
+  const auto overflows = [](const ExprPtr& e) { return MayOverflow(*e); };
+  return GroupingCanFail(stage) || std::ranges::any_of(stage.keys, overflows) || std::ranges::any_of(stage.values, overflows);
+}
+
+bool ReadsColumns(const BoundExpr& expr) {
+  bool any = false;
+  VisitColumnRefs(expr, [&](size_t) { any = true; });
+  return any;
+}
+
+// A value that is the same in every row, such as the year that a branch gives to all rows of its file.
+bool IsConstant(const BoundExpr& expr) { return !ReadsColumns(expr) && !CanFailOnAnyRow(expr); }
+
+// Whether a condition without columns holds.
+bool Holds(const ExprPtr& condition) {
+  BoundPlan test;
+  test.predicates = {condition};
+  std::pmr::monotonic_buffer_resource memory;
+  KernelScratch scratch(&memory);
+  std::pmr::vector<uint32_t> selection(&memory);
+  return !SelectRows(scratch, test, {}, 0, 1, selection, nullptr).empty();
+}
+
+// What is left of a condition after its parts without columns are decided. Nothing if all of it is, and then `holds` says how.
+// A part that is null passes no row, as one that is false. One that fails is an error only if there is a row, so it is left.
+ExprPtr Undecided(const ExprPtr& condition, bool& holds) {
+  CheckStack();
+  if (!ReadsColumns(*condition) && !CanFailOnAnyRow(*condition)) {
+    holds = Holds(condition);
+    return nullptr;
+  }
+  if (condition->op != Op::And && condition->op != Op::Or) return condition;
+  const bool both = condition->op == Op::And;
+  bool left_holds = false, right_holds = false;
+  auto left = Undecided(condition->left, left_holds), right = Undecided(condition->right, right_holds);
+  if (left && right) return Both(condition->op, std::move(left), std::move(right));
+  // Here at most one of them is left. What the other one says can be enough.
+  const bool other = left ? right_holds : left_holds;
+  if (left || right) {
+    if (other == both) return left ? left : right;
+    holds = other;
+    return nullptr;
+  }
+  holds = both ? left_holds && right_holds : left_holds || right_holds;
+  return nullptr;
+}
+
+// Whether the condition compares columns with constants or with each other. Then it needs all of them for every row, unlike a CASE.
+bool Compares(const BoundExpr& e) {
+  CheckStack();
+  const auto plain = [](const ExprPtr& part) { return !part || part->op == Op::Column || part->op == Op::Literal; };
+  switch (e.op) {
+    case Op::Not: return Compares(*e.left);
+    case Op::Equal: case Op::NotEqual: case Op::Less: case Op::LessEqual: case Op::Between: case Op::IsIn: case Op::IsNull: case Op::IsNotNull:
+      return plain(e.left) && plain(e.right) && plain(e.otherwise);
+    default: return false;
+  }
+}
+
+bool OnlyCompares(const BoundExpr& e) {
+  CheckStack();
+  return e.op == Op::And || e.op == Op::Or ? OnlyCompares(*e.left) && OnlyCompares(*e.right) : Compares(e);
+}
+
+// Whether a stage that can fail may do so for a row that the condition on its columns drops. If only a value can fail that the condition
+// needs as well, such as date_trunc('month', d) at the end of the calendar, then it fails for the row wherever the condition is tested,
+// and to compute it once more for that takes time. Only for a + b in front of a grouping it is worth that, because the condition can drop
+// many rows there.
+bool FailsBeside(const BoundPlan& stage, const BoundExpr& condition) {
+  const auto fails = [](const ExprPtr& e) { return e && CanFailOnAnyRow(*e); };
+  if (!Compares(condition) || std::ranges::any_of(stage.predicates, fails)) return true;
+  const auto& columns = stage.aggregate ? stage.keys : stage.values;
+  const bool groups = stage.aggregate || stage.distinct != BoundPlan::Distinct::None;
+  std::vector<bool> read(columns.size());
+  VisitColumnRefs(condition, [&](size_t c) { if (c < read.size()) read[c] = true; });
+  for (size_t c = 0; c < columns.size(); ++c) if ((!read[c] || (!groups && MayOverflow(*columns[c]))) && fails(columns[c])) return true;
+  // What an aggregate computes for each row.
+  return stage.aggregate && std::ranges::any_of(stage.values, [&](const ExprPtr& e) {
+    return fails(e->left) || fails(e->right) || fails(e->otherwise) || std::ranges::any_of(e->fields, fails);
+  });
+}
+
+// The steps that were asked so far. A plan has few, so a list is enough.
+using Asked = std::vector<std::pair<const BoundPlan*, bool>>;
+bool CanFail(const BoundPlan& stage, Asked& asked) {
+  for (const auto& [plan, fails] : asked) if (plan == &stage) return fails;
+  return asked.emplace_back(&stage, CanFail(stage)).second;
+}
+
+bool FailsBelowCondition(const JoinChild& part, bool tested, Asked& asked);
+
+// Whether the step gives the columns of the one below it, and does nothing else.
+bool DoesNothing(const BoundPlan& stage) {
+  if (!stage.upstream || !stage.predicates.empty() || stage.aggregate || stage.distinct != BoundPlan::Distinct::None || stage.ExtendsRows() ||
+      stage.single_row || stage.row_limit || stage.row_offset || !stage.order.empty() || stage.emit_row_position || stage.upstream->emit_row_position ||
+      stage.hidden != stage.upstream->hidden) return false;
+  const auto &fields = stage.schema.fields, &from = stage.upstream->schema.fields;
+  if (fields.size() != from.size()) return false;
+  for (size_t c = 0; c < fields.size(); ++c)
+    if (stage.values[c]->op != Op::Column || stage.values[c]->column != c || fields[c].name != from[c].name || fields[c].nullable != from[c].nullable ||
+        !(fields[c].type == from[c].type)) return false;
+  return true;
+}
+
 class Pusher {
  public:
-  // `overflows` tells that a value below a condition can overflow.
-  explicit Pusher(bool overflows) : overflows_(overflows) {}
-  JoinChild Run(const JoinChild& part) { return Place(part, {}, false); }
+  // `fails` tells that a value below a condition can fail, and `copies` whether a grouping has so many rows that a copy of a condition can pay.
+  explicit Pusher(bool fails, Asked asked = {}, bool copies = true) : fails_(fails), copies_(copies), asked_(std::move(asked)) {}
+  JoinChild Run(const JoinChild& part) { return Place(part, {}, false).part; }
+
+  // What the conditions on the left rows of a join say about its right rows. Those that fail it have keys that no left row has.
+  static Conditions OnRightKeys(const JoinPlan& join) {
+    Conditions out;
+    AddOnKeys(KnownOf(join.left), *join.left.plan, join.left_keys, *join.right.plan, join.right_keys, out);
+    return out;
+  }
 
   // What conditions on the rows of a stage say about the rows that pass its own conditions.
   WaitingConditions Through(const BoundPlan& stage, const WaitingConditions& conditions) const {
@@ -179,7 +316,7 @@ class Pusher {
     const bool selects = Computes(stage) && !stage.aggregate && stage.distinct == BoundPlan::Distinct::None;
     const auto converts = [&](const auto& value) { return value->op != Op::Column && ConvertsColumn(*value); };
     if (!LetsThrough(stage) &&
-        !(selects && std::ranges::all_of(stage.values, [&](const auto& e) { return IsNonThrowingScanExpr(*e, Overflow::MayHide) || converts(e); }))) return below;
+        !(selects && std::ranges::all_of(stage.values, [&](const auto& e) { return IsNonThrowingScanExpr(*e, Overflow::AllMayHide) || converts(e); }))) return below;
     for (const auto& condition : conditions.exprs) {
       if (selects) {
         bool some = false;
@@ -201,102 +338,226 @@ class Pusher {
   // The same for a part that several readers share, after all of them. A row has to stay if one of them needs it.
   JoinChild RunShared(const JoinChild& part, const SharedResult* result) {
     const auto found = wanted_.find(result);
-    if (recursion_ || found == wanted_.end() || !found->second.expr) return Run(part);
-    return Place(part, {{found->second.expr, 0}}, false);
+    if (recursion_ || found == wanted_.end()) return Run(part);
+    const auto& expr = fails_ && FailsBelowCondition(part, true, asked_) ? found->second.all : found->second.expr;
+    return expr ? Place(part, {{expr, 0}}, false).part : Run(part);
   }
 
  private:
-  // Whether nobody misses an error if these are not computed for some rows. The exact question takes longer.
+  // Whether these need not be computed for a row that a later step drops. If one of them can fail, its error is none there.
   bool CanSkip(const std::vector<ExprPtr>& exprs) const {
-    return std::ranges::all_of(exprs, [&](const auto& e) {
-      return IsNonThrowingScanExpr(*e, Overflow::MayHide) || (overflows_ && !CanFailOnAnyRow(*e, Overflow::MayHide));
-    });
+    return fails_ || std::ranges::all_of(exprs, [](const auto& e) { return IsNonThrowingScanExpr(*e, Overflow::AllMayHide); });
   }
 
-  // The rows of a shared part that its readers want so far, or null if one of them wants all.
-  struct Wanted { ExprPtr expr; uint64_t cost; };
+  // The rows of a shared part that its readers want so far, or null if one of them wants all. `expr` leaves out conditions
+  // that take long, and `all` has them, too, for a part with a value that can fail.
+  struct Wanted { ExprPtr expr; uint64_t cost; ExprPtr all; };
 
   void AddReader(const SharedResult* result, const Conditions& conditions) {
     // All of them together are tested for each row, apart from what gets lost on the way down. More has no chance.
     constexpr uint64_t kMostCost = 64;
     uint64_t cost = 0;
-    ExprPtr mine;
+    ExprPtr mine, every;
     for (const auto& condition : conditions) {
+      if (fails_ && !CanFailOnAnyRow(*condition.expr)) every = every ? Both(Op::And, std::move(every), condition.expr) : condition.expr;
       const auto one = CostOf(*condition.expr);
       if (!one) continue;
       cost += *one;
       if (cost <= kMostCost) mine = mine ? Both(Op::And, std::move(mine), condition.expr) : condition.expr;
     }
     if (cost > kMostCost) mine = nullptr;
-    const auto [at, first] = wanted_.try_emplace(result, Wanted{mine, cost});
+    const auto [at, first] = wanted_.try_emplace(result, Wanted{mine, cost, every});
     auto& all = at->second;
+    if (!first && all.all && !(every && BoundExprEqual(all.all, every))) all.all = every ? Both(Op::Or, std::move(all.all), std::move(every)) : nullptr;
     if (first || !all.expr || (mine && BoundExprEqual(all.expr, mine))) return;
     all.cost += cost;
     all.expr = mine && all.cost <= kMostCost ? Both(Op::Or, std::move(all.expr), std::move(mine)) : nullptr;
   }
 
-  // Every row that a condition drops may be left out of this part. Nothing in the part that such a row could
-  // make fail may be skipped, so that a query fails with and without the copies. Except for a sum of integers:
-  // if one is too large in a group that is dropped anyway, no error comes, as nobody needs it.
-  JoinChild Place(const JoinChild& part, Conditions conditions, bool below_join) {
+  // What a stage tests besides its own conditions.
+  struct Tests {
+    std::vector<ExprPtr> first;  // Before it computes anything.
+    // After it has computed the columns that these read, and before all others. The second is the same with the values in
+    // place of the columns.
+    std::vector<std::pair<ExprPtr, ExprPtr>> computed;
+
+    bool Empty() const { return first.empty() && computed.empty(); }
+    // `above` is a condition on the columns of the stage, and `ahead` the same with the values in place of the columns. A
+    // text that cannot fail is made for all rows and read twice, and not made twice for the rows that stay. For a number that
+    // would take longer: a filter and a grouping compute one while they read the rows.
+    void Add(const BoundPlan& stage, const ExprPtr& above, const Condition& ahead) {
+      if (ahead.holds) return;
+      const auto& columns = stage.aggregate ? stage.keys : stage.values;
+      bool computes = false, fails = !ahead.exact || stage.emit_row_position;
+      VisitColumnRefs(*above, [&](size_t c) {
+        if (fails || c >= columns.size() || IsLeaf(*columns[c])) return;
+        computes = computes || MakesText(*columns[c]);
+        fails = CanFailOnAnyRow(*columns[c]);
+      });
+      const auto same = [&](const auto& e) { return BoundExprEqual(e, ahead.expr); };
+      if (std::ranges::any_of(stage.predicates, same) || std::ranges::any_of(first, same) ||
+          std::ranges::any_of(computed, [&](const auto& both) { return same(both.second); })) return;
+      if (computes && !fails) computed.emplace_back(above, ahead.expr);
+      else first.push_back(ahead.expr);
+    }
+
+    // Adds them to the stage. Those that read computed columns need a stage below it that computes these. But a condition
+    // that can fail must be tested together with all others, since each of them can drop the row.
+    void PutInto(BoundPlan& stage, const Schema& input) {
+      std::ranges::move(first, std::back_inserter(stage.predicates));
+      if (computed.empty()) return;
+      if (std::ranges::any_of(stage.predicates, [](const auto& e) { return CanFailOnAnyRow(*e); })) {
+        for (auto& both : computed) stage.predicates.push_back(std::move(both.second));
+        return;
+      }
+      auto below = std::make_shared<BoundPlan>();
+      const auto emit = [&](const ExprPtr& value) {
+        const auto slot = below->values.size();
+        below->values.push_back(value);
+        // Nobody refers to these names.
+        below->schema.fields.push_back({std::to_string(slot), value->type, value->nullable, {}});
+        return std::make_shared<const BoundExpr>(BoundExpr{Op::Column, value->type, value->nullable, slot});
+      };
+      // Every column of the input. Those that nobody reads go when the plan is pruned.
+      std::vector<ExprPtr> passed;
+      for (size_t c = 0; c < input.fields.size(); ++c)
+        passed.push_back(emit(std::make_shared<const BoundExpr>(BoundExpr{Op::Column, input.fields[c].type, input.fields[c].nullable, c})));
+      ExprCopies copies, read;
+      auto& columns = stage.aggregate ? stage.keys : stage.values;
+      std::vector<bool> wanted(columns.size());
+      for (const auto& both : computed) VisitColumnRefs(*both.first, [&](size_t c) { wanted[c] = true; });
+      for (size_t c = 0; c < columns.size(); ++c)
+        columns[c] = wanted[c] && !IsLeaf(*columns[c]) ? emit(columns[c]) : ReplaceColumns(columns[c], passed, false, copies);
+      if (stage.aggregate) for (auto& value : stage.values) value = ReplaceColumns(value, passed, false, copies);
+      below->predicates = std::exchange(stage.predicates, {});
+      for (const auto& both : computed) stage.predicates.push_back(ReplaceColumns(both.first, columns, false, read));
+      below->upstream = std::move(stage.upstream);
+      stage.upstream = std::move(below);
+    }
+
+   private:
+    static bool MakesText(const BoundExpr& e) {
+      CheckStack();
+      return (e.type.has_byte_offsets() && !IsLeaf(e)) || (e.left && MakesText(*e.left)) || (e.right && MakesText(*e.right)) ||
+             (e.otherwise && MakesText(*e.otherwise)) || std::ranges::any_of(e.fields, [](const auto& field) { return MakesText(*field); }) ||
+             std::ranges::any_of(e.part_casts, [](const auto& cast) { return cast && MakesText(*cast); });
+    }
+    static bool IsLeaf(const BoundExpr& e) { return e.op == Op::Column || e.op == Op::Literal || e.op == Op::TypedNull; }
+  };
+
+  // A part of the plan in its new form. For each condition above it, `tested` tells whether all rows of the part pass it now.
+  struct Placed { JoinChild part; std::vector<bool> tested; };
+
+  // Every row that a condition drops may be left out of this part, and then it is no error either if a value fails for the
+  // row. A condition that is above a value that can fail is tested before the lowest such value that it can reach. Above
+  // that, no other test of it is necessary. If nothing can fail, a sum of integers in a group is an exception: if it is too
+  // large in a group that is dropped anyway, there may be an error or none.
+  Placed Place(const JoinChild& part, Conditions conditions, bool below_join) {
     CheckStack();
-    std::vector<std::shared_ptr<const BoundPlan>> stages;
-    // What each stage tests besides its own conditions, before it computes a value that can overflow. This is not about
-    // time: such a value is no error in a row that a later step drops.
-    std::vector<std::vector<ExprPtr>> first;
-    for (auto stage = part.plan; stage; stage = stage->upstream) {
+    // `later` are conditions on the rows that the stage gives.
+    struct Stage { const BoundPlan* plan; Tests more; std::vector<ExprPtr> later = {}; bool changed = false; };
+    std::vector<Stage> stages;
+    struct Origin { size_t stage; ExprPtr expr; bool tested; };  // Those from above come first, without a stage.
+    std::vector<Origin> origins;
+    const auto above = conditions.size();
+    for (auto& condition : conditions) condition.origin = origins.size(), condition.exact = true, origins.push_back({SIZE_MAX, condition.expr, false});
+    struct Choice { size_t stage; ExprPtr above; Condition ahead; };  // `above` reads the columns of the stage. Without it the test comes later.
+    std::vector<Choice> choices;
+    for (const auto* stage = part.plan.get(); stage; stage = stage->upstream.get()) {
       Conditions below;
-      first.emplace_back();
+      const auto at = stages.size();
+      stages.push_back({stage});
       // One that runs further down runs before the conditions here.
       if (CanSkip(stage->predicates)) {
+        // Above rows that come as they are, a condition is only worth a copy if that saves something.
+        const bool end = !stage->upstream && !part.input->join && !part.input->set_op && !part.input->shared && !part.input->iterate;
         if (!conditions.empty() && LetsThrough(*stage))
-          for (const auto& condition : conditions) if (auto moved = Below(*stage, condition)) below.push_back(std::move(*moved));
-        if (Computes(*stage) && LetsThrough(*stage) && std::ranges::any_of(stage->values, [](const auto& e) { return MayOverflow(*e); }))
           for (const auto& condition : conditions)
-            if (auto expr = AheadOfValues(*stage, condition); expr &&
-                std::ranges::none_of(stage->predicates, [&](const auto& e) { return BoundExprEqual(e, expr); }))
-              first.back().push_back(std::move(expr));
-        if (Computes(*stage)) for (const auto& predicate : stage->predicates) AddConjuncts(predicate, below);
+            if (!end || condition.saves || IsGrouping(*stage))
+              if (auto moved = Below(*stage, condition)) below.push_back(std::move(*moved));
+        if (!conditions.empty()) {
+          const bool reached = Computes(*stage) && LetsThrough(*stage), fails = fails_ && reached && CanFail(*stage, asked_);
+          for (const auto& condition : conditions) {
+            const bool here = reached && ((condition.pays && !IsGrouping(*stage)) || (fails && FailsBeside(*stage, *condition.expr)));
+            if (auto ahead = here ? AheadOfValues(*stage, condition) : std::nullopt)
+              choices.push_back({at, condition.expr, std::move(*ahead)});
+            // It cannot pass a grouping by other keys, and need not pass one by its own. Still the window has less to do.
+            else if (condition.pays && stage->order.empty() && !stage->emit_row_position && !CanFailOnAnyRow(*condition.expr))
+              choices.push_back({at, nullptr, condition});
+          }
+        }
+        if (!end && Computes(*stage)) {
+          const auto first = below.size();
+          for (const auto& predicate : stage->predicates) AddConjuncts(predicate, below);
+          for (auto c = first; c < below.size(); ++c) below[c].origin = origins.size(), origins.push_back({at, below[c].expr, false});
+        }
       }
       // Those that do not come along are only tested later. It takes time to adapt each one to the stages below.
       constexpr size_t kMostConditions = 16;
-      if (!overflows_ && below.size() > kMostConditions) below.erase(below.begin() + kMostConditions, below.end());
+      if (!fails_ && below.size() > kMostConditions) below.erase(below.begin() + kMostConditions, below.end());
       conditions = std::move(below);
-      stages.push_back(stage);
     }
-    JoinChild out{PlaceInInput(part.input, conditions), nullptr};
-    if (Computes(*stages.back())) {
-      auto own = stages.back()->predicates;
-      own.insert(own.end(), first.back().begin(), first.back().end());
-      std::ranges::copy(ChooseCopies(*part.input, own, conditions, below_join), std::back_inserter(first.back()));
+    auto [input, tested] = PlaceInInput(part.input, conditions);
+    for (size_t c = 0; c < conditions.size(); ++c) if (tested[c] && conditions[c].exact) origins[conditions[c].origin].tested = true;
+    for (auto& choice : std::views::reverse(choices)) {
+      auto& origin = origins[choice.ahead.origin];
+      if (origin.tested) continue;
+      if (choice.above) stages[choice.stage].more.Add(*stages[choice.stage].plan, choice.above, choice.ahead);
+      else stages[choice.stage].later.push_back(choice.ahead.expr);
+      origin.tested = choice.ahead.exact;
     }
-    out.plan = part.plan;
-    if (std::ranges::all_of(first, [](const auto& more) { return more.empty(); })) return out;
-    out.plan = nullptr;
+    Placed out{{std::move(input), part.plan}, {}};
+    for (size_t o = 0; o < above; ++o) out.tested.push_back(origins[o].tested);
+    if (copies_ && Computes(*stages.back().plan)) {
+      auto own = stages.back().plan->predicates;
+      auto& more = stages.back().more.first;
+      own.insert(own.end(), more.begin(), more.end());
+      std::ranges::copy(ChooseCopies(*part.input, own, conditions, below_join), std::back_inserter(more));
+    }
+    for (const auto& origin : origins | std::views::drop(above)) if (origin.tested) stages[origin.stage].changed = true;
+    if (std::ranges::none_of(stages, [](const auto& stage) { return stage.changed || !stage.more.Empty() || !stage.later.empty(); })) return out;
+    out.part.plan = nullptr;
     for (size_t i = stages.size(); i-- > 0;) {
-      auto copy = std::make_shared<BoundPlan>(*stages[i]);
-      if (out.plan) copy->upstream = out.plan;
-      std::ranges::move(first[i], std::back_inserter(copy->predicates));
-      out.plan = std::move(copy);
+      auto copy = std::make_shared<BoundPlan>(*stages[i].plan);
+      if (out.part.plan) copy->upstream = out.part.plan;
+      if (stages[i].changed) {
+        copy->predicates.clear();
+        for (const auto& origin : origins) if (origin.stage == i && !origin.tested) copy->predicates.push_back(origin.expr);
+      }
+      stages[i].more.PutInto(*copy, copy->upstream ? copy->upstream->schema : part.input->schema);
+      if (!stages[i].changed || !DoesNothing(*copy)) out.part.plan = std::move(copy);
+      if (stages[i].later.empty()) continue;
+      auto test = std::make_shared<BoundPlan>(BindInput(stages[i].plan->schema));
+      test->hidden = stages[i].plan->hidden;
+      test->predicates = std::move(stages[i].later);
+      test->upstream = std::move(out.part.plan);
+      out.part.plan = std::move(test);
     }
     return out;
   }
 
-  // Whether the stage gives the same for the rows that stay if others are missing, and cannot fail for these.
-  bool LetsThrough(const BoundPlan& stage) const {
-    if (stage.ExtendsRows() || stage.single_row || stage.row_limit) return false;
-    if (!stage.order.empty()) return true;
-    if (!stage.aggregate) return CanSkip(stage.values);
-    return !stage.keys.empty() && !GroupingCanFail(stage) && std::ranges::none_of(stage.values, SumCanOverflow);
+  // Tests the condition in the last step of a part, before it computes its values. False if that is not possible.
+  bool TestAtEnd(JoinChild& part, const Condition& condition) {
+    if (!Computes(*part.plan) || (part.plan->aggregate && part.plan->keys.empty())) return false;
+    auto ahead = AheadOfValues(*part.plan, condition);
+    if (!ahead || !ahead->exact) return false;
+    Tests more;
+    more.Add(*part.plan, condition.expr, *ahead);
+    if (more.Empty()) return true;
+    auto plan = std::make_shared<BoundPlan>(*part.plan);
+    more.PutInto(*plan, plan->upstream ? plan->upstream->schema : part.input->schema);
+    part.plan = std::move(plan);
+    return true;
   }
 
-  // Whether the groups must all be there because a sum of decimals could fail. If all values fit their type, that takes a
-  // trillion rows of the largest ones, unless the type has more digits than that leaves. Doubles become infinite instead.
-  // A sum of integers can fail too, see Place().
-  static bool SumCanOverflow(const std::shared_ptr<const BoundExpr>& value) {
-    const auto op = BaseAggregateOp(value->op);
-    return op == Op::Sum && value->type.id() == TypeId::Decimal128 &&
-           (value->left->type.id() != TypeId::Decimal128 || value->left->type.precision() + 12 > value->type.precision());
+  // Whether the stage gives the same for the rows that stay if others are missing, and cannot fail for these.
+  bool LetsThrough(const BoundPlan& stage) const {
+    if (stage.single_row || stage.row_limit) return false;
+    if (stage.window) return stage.window->partition_keys > 0;  // Another partition changes nothing, and an error in one that nobody wants is none.
+    if (stage.ExtendsRows()) return false;
+    if (!stage.order.empty()) return true;
+    if (!stage.aggregate) return CanSkip(stage.values);
+    return !stage.keys.empty() && (fails_ || (!GroupingCanFail(stage) && std::ranges::none_of(stage.values, SumCanOverflow)));
   }
 
   // What it takes at least to group a row by these keys, in comparisons of two numbers.
@@ -318,63 +579,124 @@ class Pusher {
 
   // The column of the rows that a stage reads which it hands on as this one, or none if it computes it.
   static std::optional<size_t> ColumnBelow(const BoundPlan& stage, size_t c) {
-    const bool groups = stage.aggregate || stage.distinct != BoundPlan::Distinct::None;
+    if (stage.window) return PartitionKey(stage, c, false);
     const auto& columns = stage.aggregate ? stage.keys : stage.values;
-    // Only a column costs nothing to look at twice. A group of floating-point numbers can have both zeros,
-    // and shows one of them.
-    if (c >= columns.size() || columns[c]->op != Op::Column) return {};
-    if (groups && (columns[c]->type.is_floating() || columns[c]->type.is_nested())) return {};
+    // Only a column costs nothing to look at twice.
+    if (c >= columns.size() || columns[c]->op != Op::Column || (IsGrouping(stage) && !SameInGroup(columns[c]->type))) return {};
     return columns[c]->column;
   }
 
+  // The column of the rows before a window that it hands on as this one, or none if rows of a partition can differ in it. A window can leave
+  // out the last columns of its input.
+  static std::optional<size_t> PartitionKey(const BoundPlan& stage, size_t c, bool compares) {
+    const auto& window = *stage.window;
+    if (c >= stage.schema.fields.size() - window.functions.size()) return {};
+    const auto below = window.pass_through.empty() ? c : window.pass_through[c];
+    const auto keys = std::span(window.keys).first(window.partition_keys);
+    if (std::ranges::find(keys, below, &BoundPlan::OrderKey::column) == keys.end() || !SameInGroup(stage.schema.fields[c].type, compares)) return {};
+    return below;
+  }
+
+  static bool IsGrouping(const BoundPlan& stage) { return stage.aggregate || stage.distinct != BoundPlan::Distinct::None; }
+
   // The condition on the rows that the stage reads. None if it says something else there.
-  static std::optional<Condition> Below(const BoundPlan& stage, const Condition& condition) {
+  std::optional<Condition> Below(const BoundPlan& stage, const Condition& condition) const {
     if (!stage.order.empty()) return condition;
-    const bool groups = stage.aggregate || stage.distinct != BoundPlan::Distinct::None;
-    auto expr = Over(condition.expr, [&](size_t c) { return c >= WaitingConditions::kFirstValue ? std::optional(c) : ColumnBelow(stage, c); });
-    if (!expr) return {};
-    return Condition{std::move(*expr), groups ? WorkForRow(stage.aggregate ? stage.keys : stage.values) : condition.saves};
-  }
-
-  // The same for the stage itself, which can test it before it computes its values. In place of a column it then has a
-  // constant, such as the number that each branch of a UNION ALL gives its rows, or computes a number once more. If that
-  // number overflows, the stage fails on the row anyway. The condition itself must not fail: another one above can drop
-  // the row.
-  static ExprPtr AheadOfValues(const BoundPlan& stage, const Condition& condition) {
-    bool simple = !stage.aggregate && stage.distinct == BoundPlan::Distinct::None && !CanFailOnAnyRow(*condition.expr);
-    if (simple) VisitColumnRefs(*condition.expr, [&](size_t c) {
-      const auto& value = *stage.values.at(c);
-      simple = simple && (value.op == Op::Column || value.op == Op::Literal || value.type.integer_bits() || value.type == Type::Boolean);
-    });
-    if (simple) {
-      ExprCopies copies;
-      return ReplaceColumns(condition.expr, stage.values, false, copies);
+    if (stage.window) {
+      bool exact = condition.exact;
+      auto expr = Over(condition.expr, [&, compares = OnlyCompares(*condition.expr)](size_t c) {
+        return c >= WaitingConditions::kFirstValue ? std::optional(c) : PartitionKey(stage, c, compares);
+      }, &exact);
+      if (!expr) return {};
+      return Condition{std::move(*expr), condition.saves, condition.origin, exact, false, true};
     }
-    const auto below = Below(stage, condition);
-    return below && !CanFailOnAnyRow(*below->expr) ? below->expr : nullptr;
+    const bool groups = IsGrouping(stage);
+    const auto saves = groups ? WorkForRow(stage.aggregate ? stage.keys : stage.values) : condition.saves;
+    if (fails_ || (stage.upstream && stage.upstream->window)) {
+      bool exact = condition.exact, waits = false;
+      auto expr = WithValues(stage, condition.expr);
+      VisitColumnRefs(*condition.expr, [&](size_t c) { waits = waits || c >= WaitingConditions::kFirstValue; });
+      // Of a condition that reads totals, too, what it says about the keys.
+      if (!expr && !waits && stage.aggregate)
+        if (const auto keys = Over(condition.expr, [&](size_t c) { return c < stage.keys.size() ? std::optional(c) : std::nullopt; }, &exact)) expr = WithValues(stage, *keys);
+      if (expr) return Condition{std::move(expr), saves, condition.origin, exact, false, condition.pays && !groups};
+    }
+    bool exact = condition.exact;
+    auto expr = Over(condition.expr, [&](size_t c) { return c >= WaitingConditions::kFirstValue ? std::optional(c) : ColumnBelow(stage, c); }, &exact);
+    if (!expr) return {};
+    return Condition{std::move(*expr), saves, condition.origin, exact, false, condition.pays && !groups};
   }
 
-  TreePtr<Input> PlaceInInput(const TreePtr<Input>& input, const Conditions& conditions) {
+  // A group of floating-point numbers can have both zeros, and shows one of them. Only a comparison says the same of both.
+  static bool SameInGroup(const Type& type, bool compares = false) { return !type.is_nested() && (compares || !type.is_floating()); }
+
+  // The whole condition over what the stage reads, with the values that the stage computes in place of its columns, such as
+  // year(d), or the number that each branch of a UNION ALL gives its rows. Null if it reads something else, or gets too long.
+  static ExprPtr WithValues(const BoundPlan& stage, const ExprPtr& condition) {
+    const bool groups = IsGrouping(stage);
+    const auto& columns = stage.aggregate ? stage.keys : stage.values;
+    bool all = true, same = true;
+    const bool compares = OnlyCompares(*condition);
+    VisitColumnRefs(*condition, [&](size_t c) {
+      all = all && c < columns.size() && !(groups && !SameInGroup(columns[c]->type, compares)) && !IsWholeColumn(*columns[c]);
+      same = same && all && columns[c]->op == Op::Column && columns[c]->column == c;
+    });
+    if (!all) return nullptr;
+    if (same) return condition;
+    ExprCopies copies;
+    auto expr = ReplaceColumns(condition, columns, false, copies);
+    int room = 100;
+    return IsShort(*expr, room) ? expr : nullptr;
+  }
+
+  // The same for the stage itself, which can test it before it computes its values. If one of these values fails in the
+  // condition, the stage fails on the row anyway. But the condition itself must not fail: another one above can drop the row.
+  // What it says about constants of the stage, such as the year of a file, is decided here.
+  std::optional<Condition> AheadOfValues(const BoundPlan& stage, const Condition& condition) const {
+    if (CanFailOnAnyRow(*condition.expr)) return {};
+    auto ahead = Below(stage, condition);
+    if (!ahead && condition.pays) if (auto expr = WithValues(stage, condition.expr)) ahead = Condition{std::move(expr), 0, condition.origin, condition.exact};
+    if (ahead && ReadsConstant(stage, *condition.expr)) if (auto left = Undecided(ahead->expr, ahead->holds)) ahead->expr = std::move(left);
+    return ahead;
+  }
+
+  static bool ReadsConstant(const BoundPlan& stage, const BoundExpr& condition) {
+    bool any = false;
+    if (!stage.aggregate && Computes(stage)) VisitColumnRefs(condition, [&](size_t c) { any = any || (c < stage.values.size() && IsConstant(*stage.values[c])); });
+    return any;
+  }
+
+  struct PlacedInput { TreePtr<Input> input; std::vector<bool> tested; };
+
+  PlacedInput PlaceInInput(const TreePtr<Input>& input, const Conditions& conditions) {
     if (input->shared) AddReader(input->shared.get(), conditions);
     if (input->iterate) recursion_ = true;
-    if (!input->join && !input->set_op) return input;
+    if (!input->join && !input->set_op) return {input, std::vector<bool>(conditions.size())};
     // Readers that compute a part again, each for itself, have it as one input here.
     const auto known = conditions.empty() ? done_.find(input.get()) : done_.end();
-    if (known != done_.end()) return known->second.second;
+    if (known != done_.end()) return {known->second.second, {}};
     auto out = input->join ? PlaceInJoin(input, conditions) : PlaceInSetOperation(input, conditions);
-    if (conditions.empty()) done_.emplace(input.get(), std::pair{input, out});  // Keeps the address in use.
+    if (conditions.empty()) done_.emplace(input.get(), std::pair{input, out.input});  // Keeps the address in use.
     return out;
   }
 
-  TreePtr<Input> PlaceInSetOperation(const TreePtr<Input>& input, const Conditions& conditions) {
+  PlacedInput PlaceInSetOperation(const TreePtr<Input>& input, const Conditions& conditions) {
     const auto& plan = *input->set_op;
-    const auto inside = plan.kind == SetKind::UnionAll ? conditions : Conditions{};
+    const bool all = plan.kind == SetKind::UnionAll;
+    const auto inside = all ? conditions : Conditions{};
     auto left = Place(plan.left, inside, false), right = Place(plan.right, inside, false);
-    if (Same(left, plan.left) && Same(right, plan.right)) return input;
-    return std::make_shared<Input>(input->schema, std::make_shared<const SetPlan>(std::move(left), std::move(right), plan.kind));
+    std::vector<bool> tested(conditions.size());
+    // If one side tests a condition, the other one does it as well. Then nobody has to do it above. But one about a constant of a side stays
+    // there, too: a side that nobody wants goes as a whole later on, see MoveFiltersIntoUnions.
+    if (all) for (size_t c = 0; c < conditions.size(); ++c)
+      tested[c] = !ReadsConstant(*plan.left.plan, *conditions[c].expr) && !ReadsConstant(*plan.right.plan, *conditions[c].expr) &&
+                  (left.tested[c] || right.tested[c]) && (left.tested[c] || TestAtEnd(left.part, conditions[c])) &&
+                  (right.tested[c] || TestAtEnd(right.part, conditions[c]));
+    if (Same(left.part, plan.left) && Same(right.part, plan.right)) return {input, std::move(tested)};
+    return {std::make_shared<Input>(input->schema, std::make_shared<const SetPlan>(std::move(left.part), std::move(right.part), plan.kind)), std::move(tested)};
   }
 
-  TreePtr<Input> PlaceInJoin(const TreePtr<Input>& input, const Conditions& conditions) {
+  PlacedInput PlaceInJoin(const TreePtr<Input>& input, const Conditions& conditions) {
     const auto& join = *input->join;
     const size_t left_columns = join.left.plan->schema.fields.size();
     const auto type = join.type;
@@ -383,20 +705,28 @@ class Pusher {
     const bool left_free = type != JoinType::Right && type != JoinType::Full && !only_right;
     const bool right_free = type == JoinType::Inner || type == JoinType::Cross || type == JoinType::Right || only_right;
     Conditions left, right;
+    std::vector<std::pair<size_t, size_t>> from_left_side, from_right_side;  // Which one of `conditions` is which one of a side.
     // The join tests fewer pairs then. One that aggregates over a range of time stays as it is, since a sum can fail.
     if ((!join.filter || CanSkip(join.filter->predicates)) && !(join.asof && join.asof->aggregates)) {
-      for (const auto& condition : conditions) {
+      for (size_t i = 0; i < conditions.size(); ++i) {
+        const auto& condition = conditions[i];
+        bool exact = true;
         const auto in = [&](bool is_right) {
+          exact = true;
           return Over(condition.expr, [&](size_t c) -> std::optional<size_t> {
             if (!join.output_columns.empty()) c = join.output_columns.at(c);
             else if (only_right) c += left_columns;
             if ((c >= left_columns) != is_right) return {};
             return is_right ? c - left_columns : c;
-          });
+          }, &exact);
         };
-        if (auto expr = left_free ? in(false) : std::nullopt) left.push_back({std::move(*expr), condition.saves});
-        else if (auto expr = right_free && !join.asof && !join.one_partner ? in(true) : std::nullopt)
-          right.push_back({std::move(*expr), condition.saves});
+        if (auto expr = left_free ? in(false) : std::nullopt) {
+          if (exact) from_left_side.push_back({i, left.size()});
+          left.push_back({.expr = std::move(*expr), .saves = condition.saves, .pays = condition.pays});
+        } else if (auto expr = right_free && !join.asof && !join.one_partner ? in(true) : std::nullopt) {
+          if (exact) from_right_side.push_back({i, right.size()});
+          right.push_back({.expr = std::move(*expr), .saves = condition.saves, .pays = condition.pays});
+        }
       }
       // Rows whose keys no row of the other side can have never meet one, and they can come from a grouping as well.
       // This also holds for NOT IN, since the query counts the nulls among the keys beside the join.
@@ -409,18 +739,43 @@ class Pusher {
       }
     }
     auto new_left = Place(join.left, left, true), new_right = Place(join.right, right, true);
-    if (Same(new_left, join.left) && Same(new_right, join.right)) return input;
+    std::vector<bool> tested(conditions.size());
+    for (const auto& [i, side] : from_left_side) tested[i] = new_left.tested[side];
+    for (const auto& [i, side] : from_right_side) tested[i] = new_right.tested[side];
+    if (Same(new_left.part, join.left) && Same(new_right.part, join.right)) return {input, std::move(tested)};
     auto plan = std::make_shared<JoinPlan>(join);
-    plan->left = std::move(new_left);
-    plan->right = std::move(new_right);
-    return std::make_shared<Input>(input->schema, std::shared_ptr<const JoinPlan>(std::move(plan)));
+    plan->left = std::move(new_left.part);
+    plan->right = std::move(new_right.part);
+    return {std::make_shared<Input>(input->schema, std::shared_ptr<const JoinPlan>(std::move(plan))), std::move(tested)};
   }
 
-  // Conditions that hold for every row that a plan gives: those of its stages, and `later` ones for all that matter.
-  static std::vector<ExprPtr> Known(const BoundPlan& plan, const Conditions& later) {
-    std::vector<const BoundPlan*> stages;
-    for (const auto* stage = &plan; stage && !stage->ExtendsRows(); stage = stage->upstream.get()) stages.push_back(stage);
+  // Conditions that hold for every row of a part, also by the joins below it that keep their left rows.
+  static std::vector<ExprPtr> KnownOf(const JoinChild& part) {
+    CheckStack();
     std::vector<ExprPtr> known;
+    const auto* join = part.input->join.get();
+    if (join && (join->type == JoinType::Inner || join->type == JoinType::Cross || join->type == JoinType::Left ||
+                 join->type == JoinType::LeftSemi || join->type == JoinType::LeftAnti))
+      for (const auto& condition : KnownOf(join->left)) {
+        const auto& columns = join->output_columns;
+        auto moved = Over(condition, [&](size_t c) -> std::optional<size_t> {
+          if (columns.empty()) return c;
+          const auto at = std::ranges::find(columns, c);
+          if (at == columns.end()) return {};
+          return at - columns.begin();
+        });
+        if (moved) known.push_back(std::move(*moved));
+      }
+    return Known(*part.plan, {}, std::move(known));
+  }
+
+  // Conditions that hold for every row that a plan gives: those `known` of the rows that it reads, those of its stages, and `later`
+  // ones for all that matter.
+  static std::vector<ExprPtr> Known(const BoundPlan& plan, const Conditions& later, std::vector<ExprPtr> known = {}) {
+    std::vector<const BoundPlan*> stages;
+    const auto* lowest = &plan;
+    for (; lowest && !lowest->ExtendsRows(); lowest = lowest->upstream.get()) stages.push_back(lowest);
+    if (lowest) known.clear();  // That stage makes rows of its own.
     for (const auto* stage : std::views::reverse(stages)) {
       if (stage->single_row) known.clear();  // It gives a row of nulls if it gets none.
       if (!Computes(*stage)) continue;  // It passes the columns on.
@@ -463,7 +818,8 @@ class Pusher {
 
   std::unordered_map<const Input*, std::pair<TreePtr<Input>, TreePtr<Input>>> done_;
   std::unordered_map<const SharedResult*, Wanted> wanted_;
-  const bool overflows_;
+  const bool fails_, copies_;
+  Asked asked_;
   bool recursion_ = false;  // Its rounds can read any shared part, and nobody looks into them here.
 };
 
@@ -481,32 +837,35 @@ bool ReadsManyRows(const Input& input) {
   return rows && rows >= RowsWorthFiltering();
 }
 
-// Whether there is a grouping of many rows below a condition. `tested` says that one is above this part. Most plans
-// have none, and small queries notice what it takes to look for a place for each condition.
-bool GroupsBelowCondition(const JoinChild& part, bool tested) {
+// Whether there is such a step below a condition: a grouping of many rows, or a window with partitions. `tested` says that a condition is above
+// this part. Most plans have none, and small queries notice what it takes to look for a place for each condition.
+enum class Step { Grouping, Window };
+bool IsBelowCondition(Step step, const JoinChild& part, bool tested) {
   CheckStack();
   for (const auto* stage = part.plan.get(); stage; stage = stage->upstream.get()) {
-    if (tested && (stage->aggregate || stage->distinct != BoundPlan::Distinct::None)) return ReadsManyRows(*part.input);
+    // However few rows there are, or if nobody knows: to sort them takes longer than to test them.
+    if (step == Step::Window && tested && stage->window && stage->window->partition_keys) return true;
+    if (step == Step::Grouping && tested && (stage->aggregate || stage->distinct != BoundPlan::Distinct::None)) return ReadsManyRows(*part.input);
     tested = tested || !stage->predicates.empty();
   }
   if (const auto* join = part.input->join.get())
-    return GroupsBelowCondition(join->left, tested || Tests(join->right.plan.get())) ||
-           GroupsBelowCondition(join->right, tested || Tests(join->left.plan.get()));
+    return IsBelowCondition(step, join->left, tested || Tests(join->right.plan.get())) ||
+           IsBelowCondition(step, join->right, tested || Tests(join->left.plan.get()));
   if (const auto* both = part.input->set_op.get())
-    return GroupsBelowCondition(both->left, tested) || GroupsBelowCondition(both->right, tested);
+    return IsBelowCondition(step, both->left, tested) || IsBelowCondition(step, both->right, tested);
   return false;
 }
 
-// The same for a value that can overflow.
-bool OverflowsBelowCondition(const JoinChild& part, bool tested) {
+// The same for a value that can fail.
+bool FailsBelowCondition(const JoinChild& part, bool tested, Asked& asked) {
   CheckStack();
   if (!part.input->join && !part.input->set_op && !tested && !part.plan->upstream) return false;
   for (const auto* stage = part.plan.get(); stage; stage = stage->upstream.get()) {
-    if (tested && std::ranges::any_of(stage->values, [](const auto& e) { return MayOverflow(*e); })) return true;
+    if (tested && CanFail(*stage, asked)) return true;
     tested = tested || !stage->predicates.empty();
   }
-  if (const auto* join = part.input->join.get()) return OverflowsBelowCondition(join->left, tested) || OverflowsBelowCondition(join->right, tested);
-  if (const auto* both = part.input->set_op.get()) return OverflowsBelowCondition(both->left, tested) || OverflowsBelowCondition(both->right, tested);
+  if (const auto* join = part.input->join.get()) return FailsBelowCondition(join->left, tested, asked) || FailsBelowCondition(join->right, tested, asked);
+  if (const auto* both = part.input->set_op.get()) return FailsBelowCondition(both->left, tested, asked) || FailsBelowCondition(both->right, tested, asked);
   return false;
 }
 }  // namespace
@@ -540,49 +899,6 @@ bool CanGo(const JoinChild& part, bool tested = false) {
   }
   const auto& input = *part.input;
   return IsUnionAll(input) ? CanGo(input.set_op->left, tested) && CanGo(input.set_op->right, tested) : input.scan || input.table;
-}
-
-bool ReadsColumns(const BoundExpr& expr) {
-  bool any = false;
-  VisitColumnRefs(expr, [&](size_t) { any = true; });
-  return any;
-}
-
-// A value that is the same in every row, such as the year that a branch gives to all rows of its file.
-bool IsConstant(const BoundExpr& expr) { return !ReadsColumns(expr) && !CanFailOnAnyRow(expr); }
-
-// Whether a condition without columns holds.
-bool Holds(const ExprPtr& condition) {
-  BoundPlan test;
-  test.predicates = {condition};
-  std::pmr::monotonic_buffer_resource memory;
-  KernelScratch scratch(&memory);
-  std::pmr::vector<uint32_t> selection(&memory);
-  return !SelectRows(scratch, test, {}, 0, 1, selection, nullptr).empty();
-}
-
-// What is left of a condition after its parts without columns are decided. Nothing if all of it is, and then `holds` says how.
-// A part that is null passes no row, as one that is false.
-ExprPtr Undecided(const ExprPtr& condition, bool& holds) {
-  CheckStack();
-  if (!ReadsColumns(*condition)) {
-    holds = Holds(condition);
-    return nullptr;
-  }
-  if (condition->op != Op::And && condition->op != Op::Or) return condition;
-  const bool both = condition->op == Op::And;
-  bool left_holds = false, right_holds = false;
-  auto left = Undecided(condition->left, left_holds), right = Undecided(condition->right, right_holds);
-  if (left && right) return Both(condition->op, std::move(left), std::move(right));
-  // Here at most one of them has columns. What the other one says can be enough.
-  const bool other = left ? right_holds : left_holds;
-  if (left || right) {
-    if (other == both) return left ? left : right;
-    holds = other;
-    return nullptr;
-  }
-  holds = both ? left_holds && right_holds : left_holds || right_holds;
-  return nullptr;
 }
 
 // Moves the conditions above a UNION ALL into its branches. One that only reads constants of a branch is decided here: the
@@ -735,8 +1051,10 @@ class UnionFilter {
         ExprCopies copies;
         const auto own = ReplaceColumns(condition, plan.values, false, copies);
         bool holds = false;
-        if (auto left = Undecided(own, holds)) out->predicates.push_back(std::move(left));
-        else if (holds) continue;
+        if (auto left = Undecided(own, holds)) {
+          // Where a value can fail, the branch has it already.
+          if (std::ranges::none_of(out->predicates, [&](const auto& e) { return BoundExprEqual(e, left); })) out->predicates.push_back(std::move(left));
+        } else if (holds) continue;
         else if (!CanGo(branch)) out->predicates.push_back(own);
         else return Nothing(plan.schema, columns);
       }
@@ -861,11 +1179,13 @@ WaitingConditions OnRightRows(const JoinPlan& join, const BoundPlan& above, cons
   if (join.filter) for (const auto& condition : join.filter->predicates) out.Add(*condition, nullptr, WaitingConditions::Copy::Weaker);
   for (const auto& condition : above.predicates) out.Add(*condition, nullptr, WaitingConditions::Copy::Weaker);
   const auto &left = join.left.plan->schema.fields, &right = join.right.plan->schema.fields;
-  // A key can be a copy of a column beside it.
+  // A key can be a copy of a column beside it, or that column for some rows and missing for the others, which have no partner.
   const auto same = [&](size_t a, size_t b) {
     const auto& values = join.left.plan->values;
-    return a == b || (!join.left.plan->aggregate && std::max(a, b) < values.size() && values[a]->op == Op::Column && values[b]->op == Op::Column &&
-                      values[a]->column == values[b]->column);
+    if (a == b) return true;
+    if (join.left.plan->aggregate || std::max(a, b) >= values.size()) return false;
+    const auto& key = values[a]->op == Op::IfElse && values[a]->otherwise->op == Op::TypedNull ? *values[a]->right : *values[a];
+    return key.op == Op::Column && values[b]->op == Op::Column && key.column == values[b]->column;
   };
   for (const auto& condition : Pusher(false).Through(above, later).exprs) {
     // A key of the left row is that of each right row that it meets. Zeros are equal and differ.
@@ -890,6 +1210,13 @@ WaitingConditions OnRightRows(const JoinPlan& join, const BoundPlan& above, cons
     out.Add(*condition, std::move(moved), WaitingConditions::Copy::Complete);
   }
   return out;
+}
+
+void AddRightKeys(const JoinPlan& join, WaitingConditions& conditions) {
+  for (auto& condition : Pusher::OnRightKeys(join)) {
+    const auto& expr = *condition.expr;
+    conditions.Add(expr, std::move(condition.expr), WaitingConditions::Copy::Weaker);
+  }
 }
 
 bool DropsMany(const Input& input, const std::vector<ExprPtr>& own, const std::vector<ExprPtr>& conditions) {
@@ -923,11 +1250,16 @@ std::atomic<uint64_t>& RowsWorthFiltering() {
 
 void PushFiltersBelowGroupings(JoinChild& root, std::vector<SharedProducer>& producers) {
   // The readers of a shared part can have conditions on it.
-  const bool overflows = OverflowsBelowCondition(root, false) ||
-      std::ranges::any_of(producers, [](const auto& p) { return OverflowsBelowCondition({p.input, p.plan}, true); });
-  if (!overflows && !GroupsBelowCondition(root, false) &&
-      std::ranges::none_of(producers, [](const auto& p) { return GroupsBelowCondition({p.input, p.plan}, true); })) return;
-  Pusher pusher(overflows);
+  Asked asked;
+  const bool fails = FailsBelowCondition(root, false, asked) ||
+      std::ranges::any_of(producers, [&](const auto& p) { return FailsBelowCondition({p.input, p.plan}, true, asked); });
+  const auto below = [&](Step step) {
+    return IsBelowCondition(step, root, false) ||
+           std::ranges::any_of(producers, [&](const auto& p) { return IsBelowCondition(step, {p.input, p.plan}, true); });
+  };
+  const bool copies = fails || below(Step::Grouping);
+  if (!copies && !below(Step::Window)) return;
+  Pusher pusher(fails, std::move(asked), copies);
   root = pusher.Run(root);
   // A part comes before those that read it.
   for (auto& producer : std::views::reverse(producers)) {

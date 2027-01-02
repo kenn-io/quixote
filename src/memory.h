@@ -8,6 +8,7 @@
 #include <optional>
 #include <mutex>
 #include <span>
+#include <string>
 #include <utility>
 #include <unordered_map>
 #include <vector>
@@ -82,6 +83,11 @@ struct MemoryLedger {
   uint64_t memory_limit = 0;
   // Queries that wait until there is memory for them.
   std::atomic<uint32_t> waiting{0};
+  // Open results that nobody reads and that have given back what they did not use: how many, and what they still have. See
+  // QueryBudget::GiveBack. Changes under the mutex.
+  uint64_t idle_results = 0, idle_bytes = 0;
+  // What open results have lent to others in this way and do not have again. They will want all of it. Changes under the mutex.
+  uint64_t lent_bytes = 0;
 
  private:
   mutable std::mutex budgets_mutex_;
@@ -102,6 +108,7 @@ class MetadataCharge {
   ~MetadataCharge();
   void Resize(uint64_t bytes);
   void Release() noexcept;
+  uint64_t bytes() const noexcept { return bytes_; }
   MetadataCharge(const MetadataCharge&) = delete;
   MetadataCharge& operator=(const MetadataCharge&) = delete;
  private:
@@ -114,6 +121,14 @@ class MetadataCharge {
 // little, and several processes on one machine come too near to what it has.
 constexpr uint64_t kMostSixteenths = 8;
 
+// How much spare memory this thread is reading, see BudgetState::AddSpare, if whoever takes that back has to wait for it. Until it
+// is zero again, the thread must not ask for memory, except with TryAllocate. It would wait for itself if nothing is left.
+inline thread_local constinit uint32_t spare_readings = 0;
+
+// For the errors about open results: "6.1 GiB", and "3 open results hold 6.1 GiB".
+std::string SizeText(uint64_t bytes);
+std::string OpenResults(uint64_t results, uint64_t bytes);
+
 class QueryProfiler;
 struct BudgetState {
   virtual ~BudgetState();
@@ -123,6 +138,9 @@ struct BudgetState {
   void AddSpare(void* owner, void (*give_back)(void* owner) noexcept);
   // After this, nobody calls it any more.
   void RemoveSpare(void* owner) noexcept;
+  // How often a thread asked for memory in spite of `spare_readings`. That is a mistake, and a query fails for it if nothing is
+  // left. Tests look here, since there is nearly always enough.
+  static inline constinit std::atomic<uint64_t> asked_while_reading{0};
   // Who keeps memory and cannot use temporary files says so here. If the query runs out of memory, the error has what
   // `reason(owner, limit)` returns, whoever has asked for the last bytes. It returns nothing if the owner keeps too little
   // to matter. It is called like `give_back`, so it takes no lock.
@@ -149,6 +167,10 @@ struct BudgetState {
   // How far. A query of which nobody has set the limit begins with a quarter of the runtime's memory, and can get more once it
   // would have to go to disk or to fail. See AskForMore.
   const uint64_t most;
+  // A stream can stay open for ever and keep what it uses. So it only gets more if its rows do not stand in the way of others: besides the
+  // quarter for the next query, there has to be a sixteenth for what callers hold, and all that idle streams have lent. Set before the
+  // query runs.
+  bool may_stay_open = false;
   // Raises the limit by a step if nobody else needs the memory, and says whether it is higher than `seen` now. The steps are
   // small, because other processes can ask the system at the same moment: what they take shows only when they use it. Three of
   // them that use nothing yet would still get their quarter.
@@ -177,6 +199,8 @@ struct BudgetState {
   std::atomic<bool> active{true};
   // What the query was granted. Changes under the ledger mutex and Exact, together with `remaining`.
   std::atomic<uint64_t> reservation;
+  // What it has given back of that and does not have again, see QueryBudget::GiveBack. Changes like the grant.
+  std::atomic<uint64_t> given_back{0};
   // Odd while a thread changes `announced` and the sum of the ledger, and higher after each change.
   std::atomic<uint32_t> announcements{0};
   // What the rows take that sorts have. See SortClaims.
@@ -210,6 +234,13 @@ struct BudgetState {
   static constexpr uint64_t kSpareSteps = 2;
   bool TakeStep(uint64_t seen) noexcept;
   virtual void Grew() noexcept {}  // For the profile. Under the mutex of the ledger.
+  // So much of what it has given back as the runtime has free. With the mutex of the ledger and Exact.
+  uint64_t TakeBackLocked(uint64_t most) noexcept;
+  void RaiseLocked(uint64_t bytes) noexcept;
+  void EndIdleLocked() noexcept;
+  // Whether it counts in MemoryLedger::idle_results, and with how many bytes. Under that mutex.
+  bool idle_ = false;
+  uint64_t idle_bytes_ = 0;
   std::atomic<uint32_t> refused_{0};  // How often AskForMore got nothing since the last look.
   bool WaitForOthers() const noexcept;
   bool AnnouncedFits() const noexcept;
@@ -243,13 +274,31 @@ class QueryBudget {
   QueryBudget& operator=(const QueryBudget&) = delete;
   void Close() noexcept;
   bool RestrictRemaining(uint64_t additional_bytes);
+  // For an open result that nobody reads: it keeps what it uses and `additional_bytes`, and others can have the rest. None of its
+  // contexts runs until TakeBack() returns true. That takes back the whole, or nothing if that is not free. With `what_is_there`,
+  // it takes what there is, and the query goes on with less than it was promised. A claim then takes more as soon as it is free, or
+  // fails with an error that names the open results.
+  void GiveBack(uint64_t additional_bytes) noexcept;
+  bool TakeBack(bool what_is_there) noexcept;
   const std::shared_ptr<BudgetState>& state() const noexcept { return state_; }
  private:
+  // With the mutex of the ledger and Exact. Returns how much less the query has now.
+  uint64_t RestrictLocked(uint64_t additional_bytes) noexcept;
   std::shared_ptr<BudgetState> state_;
 };
 
 std::shared_ptr<std::pmr::memory_resource> NewDeleteResource() noexcept;
-std::size_t CheckedSize(std::size_t count, std::size_t width);
+[[noreturn]] void ThrowSizeOverflow();
+inline std::size_t CheckedSize(uint64_t bytes) {
+  if constexpr (sizeof(std::size_t) < sizeof(uint64_t)) {
+    if (bytes > std::numeric_limits<std::size_t>::max()) ThrowSizeOverflow();
+  }
+  return static_cast<std::size_t>(bytes);
+}
+inline std::size_t CheckedSize(uint64_t count, uint64_t width) {
+  if (width != 0 && count > std::numeric_limits<std::size_t>::max() / width) ThrowSizeOverflow();
+  return static_cast<std::size_t>(count * width);
+}
 
 // Unknown or overflowing bounds retain the caller's original query budget.
 class WorkingBound {
@@ -321,6 +370,17 @@ struct ResourceAllocator {
   std::shared_ptr<BudgetResource> resource;
 };
 
+// Gives back what `data` has reserved beyond its size. That takes a copy, and without memory for one `data` stays as it is.
+// With vector::shrink_to_fit a query on Windows would fail then: only there it lets the exception out.
+template <class T>
+void ShrinkIfPossible(std::pmr::vector<T>& data) {
+  try {
+    std::pmr::vector<T>(data, data.get_allocator()).swap(data);
+  } catch (const EngineError& error) {
+    if (error.code() != ErrorCode::ResourceLimit) throw;
+  }
+}
+
 // While a thread has one of these, memory of the application that it lets go of stays in `kept`. The runtime has one around
 // each step of a query, and frees `kept` afterwards. When the last reference to such memory goes, a release function runs,
 // which is code of the application: it can wait for what other steps do, or cancel the query. In the middle of a step
@@ -376,6 +436,8 @@ class Buffer {
     std::size_t bytes = 0;
   };
   Storage storage() const noexcept;
+  // Whether it is memory of the application. A view of it can keep much more alive, for example all columns of an Arrow table.
+  bool FromApplication() const noexcept;
   // Whether another view keeps the same allocation alive too.
   bool shared() const noexcept { return owner_.use_count() > 1; }
   bool ChargedTo(const QueryBudget& budget) const noexcept;
