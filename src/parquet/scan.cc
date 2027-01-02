@@ -1139,7 +1139,26 @@ struct BoundMetadata {
       data.unread = as ? nullptr : decoded.front().unread;
       std::vector<Type> noted;
       for (const auto& field : data.schema.fields) noted.push_back(field.type);
-      for (const auto& file : decoded)
+      std::shared_ptr<UnreadColumns> merged_unread;
+      for (const auto& file : decoded) {
+        if (!as) {
+          if (bool(data.unread) != bool(file.unread)) return false;
+          if (data.unread) {
+            if (data.unread->size() != file.unread->size()) return false;
+            for (size_t u = 0; u < data.unread->size(); ++u) {
+              const auto& cur = (*data.unread)[u];
+              const auto& other = (*file.unread)[u];
+              if (cur.place != other.place || cur.name != other.name || cur.type != other.type) return false;
+              if (!cur.nullable && other.nullable) {
+                if (!merged_unread) {
+                  merged_unread = std::make_shared<UnreadColumns>(*data.unread);
+                  data.unread = merged_unread;
+                }
+                (*merged_unread)[u].nullable = true;
+              }
+            }
+          }
+        }
         for (size_t c = 0; c < data.schema.fields.size(); ++c) {
           auto& field = data.schema.fields[c];
           const auto& other = file.schema.fields[c];
@@ -1150,6 +1169,7 @@ struct BoundMetadata {
           field.type = std::move(*type);
           noted[c] = std::move(*length);
         }
+      }
       return true;
     };
     std::exception_ptr differs;

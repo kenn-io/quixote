@@ -249,12 +249,53 @@ void AllFilesHaveTheSameColumns() {
 
 void ARegisteredFileThatChanges() {
   Tables tables;
+  const std::string info_sql =
+      "SELECT column_name, data_type, is_nullable FROM information_schema.columns "
+      "WHERE table_name = 't' ORDER BY ordinal_position";
+  const Lines before = {
+      "i|int64|YES",
+      "x|FIXED_LEN_BYTE_ARRAY(32) with the annotation DECIMAL (cannot be read)|YES",
+      "s|utf8|YES",
+  };
   for (int i = 0; i < 2; ++i) {
     tables.Is("SELECT sum(i) AS n FROM t", {"6"});
     tables.Unread("SELECT * FROM t");
+    tables.Is(info_sql, before);
   }
   Save(tables.dir / "t", *Made(Numbers("x", {4, 5, 6})));
   tables.Is("SELECT * FROM t WHERE i = 2", {"2|5|b"});
+  const Lines after = {
+      "i|int64|YES",
+      "x|int64|YES",
+      "s|utf8|YES",
+  };
+  CHECK(Rows(*tables.session.Execute("DESCRIBE t").table) ==
+        Lines({"i|int64|YES|", "x|int64|YES|", "s|utf8|YES|"}));
+  tables.Is(info_sql, after);
+  // If the file disappears after registration, information_schema falls back to registration metadata.
+  std::filesystem::remove(tables.dir / "t");
+  tables.Is(info_sql, before);
+}
+
+void MultiFileUnreadNullability() {
+  Tables tables;
+  tables.Put("req", Made(Wide("x", false)));
+  tables.Put("opt", Made(Wide("x", true)));
+  RegisterParquet(tables.session, "req_opt", {tables.Path("req"), tables.Path("opt")});
+  RegisterParquet(tables.session, "opt_req", {tables.Path("opt"), tables.Path("req")});
+  RegisterParquet(tables.session, "req_req", {tables.Path("req"), tables.Path("req")});
+  for (const std::string name : {"req_opt", "opt_req"}) {
+    CHECK(Rows(*tables.session.Execute("DESCRIBE " + name).table) ==
+          Lines({"i|int64|YES|", "x|FIXED_LEN_BYTE_ARRAY(32) with the annotation DECIMAL (cannot be read)|YES|", "s|utf8|YES|"}));
+    tables.Is("SELECT column_name, data_type, is_nullable FROM information_schema.columns "
+              "WHERE table_name = '" + name + "' ORDER BY ordinal_position",
+              {"i|int64|YES", "x|FIXED_LEN_BYTE_ARRAY(32) with the annotation DECIMAL (cannot be read)|YES", "s|utf8|YES"});
+  }
+  CHECK(Rows(*tables.session.Execute("DESCRIBE req_req").table) ==
+        Lines({"i|int64|YES|", "x|FIXED_LEN_BYTE_ARRAY(32) with the annotation DECIMAL (cannot be read)|NO|", "s|utf8|YES|"}));
+  tables.Is("SELECT column_name, data_type, is_nullable FROM information_schema.columns "
+            "WHERE table_name = 'req_req' ORDER BY ordinal_position",
+            {"i|int64|YES", "x|FIXED_LEN_BYTE_ARRAY(32) with the annotation DECIMAL (cannot be read)|NO", "s|utf8|YES"});
 }
 }  // namespace
 
@@ -270,4 +311,5 @@ int main() {
   RUN(NobodyReadsItForNothing());
   RUN(AllFilesHaveTheSameColumns());
   RUN(ARegisteredFileThatChanges());
+  RUN(MultiFileUnreadNullability());
 }

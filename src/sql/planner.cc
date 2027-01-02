@@ -915,8 +915,19 @@ Relation ResolveNamedTable(PlannerState& st, const TableRefAst& ref) {
   }
   if (folded_schema == "information_schema" &&
       (folded_catalog.empty() || folded_catalog == detail::FoldAscii(main_catalog.default_catalog()))) {
+    auto open_file = [&](const std::string& format,
+                         const std::vector<std::string>& paths) -> std::shared_ptr<detail::ScanPlan> {
+      auto key = std::tuple{format, paths, detail::FileScanOptions{}};
+      if (auto it = st.statement.file_scans.find(key); it != st.statement.file_scans.end()) return it->second;
+      auto hooks = detail::CatalogAccess::Get(st.session)->GetFormatHooks(format);
+      if (!hooks.scan) return nullptr;
+      Query q = hooks.scan(st.session, paths, {});
+      auto scan = detail::QueryAccess::Data(q).input->scan;
+      if (scan) st.statement.file_scans.emplace(std::move(key), scan);
+      return scan;
+    };
     if (auto table = BuildInformationSchemaTable(st.session, st.statement.active, st.catalog, folded_name,
-                                                 st.allow_temp_in_view)) {
+                                                 st.allow_temp_in_view, open_file)) {
       std::vector<ColumnRef> cols;
       Query q = RenameToFresh(st, st.session.FromTable(std::move(*table)), disp_qual, cols, aliases);
       return {std::move(q), std::move(cols)};

@@ -221,7 +221,8 @@ Table BuildTables(const detail::CatalogSnapshot& snapshot, bool include_temp) {
 // --- 3. information_schema.columns ------------------------------------------
 
 Table BuildColumns(const Session& session, const detail::ActiveStatement& active,
-                   const detail::CatalogSnapshot& snapshot, bool include_temp) {
+                   const detail::CatalogSnapshot& snapshot, bool include_temp,
+                   const FileScanOpener& open_file) {
   Schema schema{{
       {"table_catalog", Type::Utf8, false, {}},
       {"table_schema", Type::Utf8, false, {}},
@@ -287,18 +288,36 @@ Table BuildColumns(const Session& session, const detail::ActiveStatement& active
   std::vector<Row> rows;
   ForEachLocalObject(snapshot, include_temp, [&](const detail::StoredCatalogObject& obj, bool is_temp) {
     active.Check();
-    const Schema obj_schema = obj.kind() == CatalogObjectKind::View
-                                  ? ListedViewSchema(session, active, snapshot, obj, is_temp)
-                                  : obj.table_schema();
-    std::shared_ptr<const detail::UnreadColumns> query_unread;
+    Schema obj_schema;
+    std::shared_ptr<const detail::UnreadColumns> owned_unread;
     const detail::UnreadColumns* unread = nullptr;
-    if (const auto* table = std::get_if<detail::TableCatalogEntry>(&obj.payload)) {
-      unread = table->unread.get();
+    if (obj.kind() == CatalogObjectKind::View) {
+      obj_schema = ListedViewSchema(session, active, snapshot, obj, is_temp);
     } else if (const auto* file = std::get_if<detail::FileCatalogEntry>(&obj.payload)) {
-      unread = file->unread.get();
-    } else if (const auto* query = std::get_if<detail::QueryCatalogEntry>(&obj.payload)) {
-      query_unread = detail::QueryAccess::UnreadOf(query->query);
-      unread = query_unread.get();
+      std::shared_ptr<detail::ScanPlan> opened;
+      if (open_file) {
+        try {
+          opened = open_file(file->format, file->paths);
+        } catch (const EngineError& error) {
+          if (error.code() == ErrorCode::Cancelled) throw;
+        }
+      }
+      if (opened) {
+        obj_schema = opened->schema();
+        owned_unread = opened->unread();
+        unread = owned_unread.get();
+      } else {
+        obj_schema = obj.table_schema();
+        unread = file->unread.get();
+      }
+    } else {
+      obj_schema = obj.table_schema();
+      if (const auto* table = std::get_if<detail::TableCatalogEntry>(&obj.payload)) {
+        unread = table->unread.get();
+      } else if (const auto* query = std::get_if<detail::QueryCatalogEntry>(&obj.payload)) {
+        owned_unread = detail::QueryAccess::UnreadOf(query->query);
+        unread = owned_unread.get();
+      }
     }
     const size_t others = unread ? unread->size() : 0;
     const size_t total = obj_schema.fields.size() + others;
@@ -517,10 +536,11 @@ std::optional<Table> BuildInformationSchemaTable(const Session& session,
                                                  const detail::ActiveStatement& active,
                                                  const detail::CatalogSnapshot& snapshot,
                                                  std::string_view folded_name,
-                                                 bool include_temp) {
+                                                 bool include_temp,
+                                                 const FileScanOpener& open_file) {
   if (folded_name == "schemata") return BuildSchemata(snapshot, include_temp);
   if (folded_name == "tables") return BuildTables(snapshot, include_temp);
-  if (folded_name == "columns") return BuildColumns(session, active, snapshot, include_temp);
+  if (folded_name == "columns") return BuildColumns(session, active, snapshot, include_temp, open_file);
   if (folded_name == "views") return BuildViews(snapshot, include_temp);
   if (folded_name == "table_constraints") return BuildTableConstraints(snapshot, include_temp);
   if (folded_name == "key_column_usage") return BuildKeyColumnUsage(snapshot, include_temp);
