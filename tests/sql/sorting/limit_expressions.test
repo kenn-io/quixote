@@ -59,6 +59,12 @@ x int64
 3
 4
 
+query
+SELECT x FROM five ORDER BY x LIMIT {'n': NULL::VARCHAR}.n OFFSET 4
+----
+x int64
+4
+
 # In each place where a query can stand.
 query
 SELECT x FROM five WHERE x IN (SELECT x FROM five ORDER BY x DESC LIMIT 1 + 1) ORDER BY x

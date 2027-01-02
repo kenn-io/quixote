@@ -5542,10 +5542,12 @@ static std::optional<uint64_t> ValueOfLimit(PlannerState& st, const OpenLimit& l
     Fail(ast.pos, (ast.kind == ExprKind::Param ? "parameter $" + std::to_string(ast.param_index) : std::string("the number")) + " after " + limit.clause +
                       " must be a whole number from 0 on, not " + given, code);
   };
+  // A parameter without a value yet says nothing about the number.
+  const bool computed = st.param_refs_seen == unknown_before && !bound.type.is_nested();
+  const auto value = computed ? FoldConstant(st.session, bound.expr, bound.type) : std::nullopt;
+  if (computed && !value) return {};  // NULL, of any type
   if (!bound.type.integer_bits()) refuse("a value of type " + bound.type.ToString(), ErrorCode::Type);
-  if (st.param_refs_seen != unknown_before) return {};  // A parameter without a value yet says nothing about the number.
-  const auto value = FoldConstant(st.session, bound.expr, bound.type);
-  if (!value) return {};
+  if (!computed) return {};
   const auto number = detail::ExprAccess::Get(*value).value;
   if (!bound.type.is_unsigned_integer() && number < 0) refuse(std::to_string(number), ErrorCode::Invalid);
   return static_cast<uint64_t>(number);
@@ -6907,8 +6909,9 @@ std::vector<std::optional<Type>> PlanForTypes(
 void ValidateStatement(const Session& session, const StatementAst& stmt, const std::vector<BoundParam>& params) {
   detail::ActiveStatement::Plan(session, [&](const detail::ActiveStatement& active) {
     StatementState statement(active, &stmt);
-    if (stmt.param_count == 0) (void)WithLimits(statement, session, stmt, params);  // for an error in them, such as LIMIT -1
-    auto types = PlanForTypesAs(statement, session, stmt, {}, params, nullptr);
+    // Without parameters, the limits are known. One can be wrong, and a query in brackets that has one is a query of its own.
+    const auto limited = stmt.param_count == 0 ? WithLimits(statement, session, stmt, params) : std::nullopt;
+    auto types = PlanForTypesAs(statement, session, limited ? *limited : stmt, {}, params, nullptr);
     if (!params.empty() || stmt.param_count == 0) return types;
     std::vector<BoundParam> typed_nulls(stmt.param_count);
     for (size_t i = 0; i < types.size(); ++i) {
