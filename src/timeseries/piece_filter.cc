@@ -249,9 +249,15 @@ std::optional<size_t> PieceFilter::Choose(const std::shared_ptr<BudgetResource>&
   const auto go = [&](auto visit) {
     for (uint64_t begin = 0; begin < rows; begin += kStep) {
       const auto count = static_cast<size_t>(std::min<uint64_t>(kStep, rows - begin));
+      ReadTimes(schema.fields[time].type, columns[time], begin, std::span(times).first(count));
+      if (!takes_one && (all || only_series_)) {
+        // The ranges lie close together, so mostly no row is among them.
+        unsigned inside = 0;
+        for (size_t i = 0; i < count; ++i) inside |= unsigned(times[i] >= earliest_) & unsigned(times[i] <= latest_);
+        if (!inside) continue;
+      }
       HashSeries(schema, keys, columns, begin, count, series.data(), valid.data());
       ClearNulls(columns[time], begin, count, valid.data());
-      ReadTimes(schema.fields[time].type, columns[time], begin, std::span(times).first(count));
       for (size_t i = 0; i < count; ++i) {
         const auto piece = static_cast<uint64_t>(times[i] >> shift_);
         bool touched = times[i] >= earliest_ && times[i] <= latest_;
