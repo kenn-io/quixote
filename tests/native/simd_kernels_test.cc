@@ -194,7 +194,7 @@ void CheckCompoundMask() {
       .Not().Or(Col("y").IsNull());
   const auto plan = BindFilter(BindInput(schema), expr);
   PredicateMask predicate;
-  CHECK(predicate.Bind(*plan.predicates[0], Columns(input), 1));
+  CHECK(predicate.Bind(*plan.predicates[0], Columns(input), 1, 69));
   CHECK(predicate.Mask(0, 0) == 0);
   CHECK(predicate.Mask(0, 64) == UINT64_C(0x7ffffffffffffffa));
   CHECK(predicate.Mask(64, 5) == 0b11010);
@@ -226,13 +226,51 @@ void CheckMaskOfOpenRows() {
                            x_.IsNull().Or(is(1)).Not(), s_.IsIn({texts[0], texts[2], texts[5]}).Or(x_.IsIn({int64_t{1}, int64_t{2}}))}) {
     const auto plan = BindFilter(BindInput(schema), expr);
     PredicateMask predicate;
-    CHECK(plan.predicates.size() == 1 && predicate.Bind(*plan.predicates[0], columns, 1));
+    CHECK(plan.predicates.size() == 1 && predicate.Bind(*plan.predicates[0], columns, 1, 69));
     for (const unsigned count : {1u, 17u, 63u, 64u}) {
       const auto all = predicate.Mask(3, count);
       CHECK(all <= UINT64_MAX >> (64 - count));
       for (const uint64_t open : {UINT64_C(0), UINT64_C(1), UINT64_C(0x8000000000000000), UINT64_C(0x0101010101010101), UINT64_C(0xfffffffffffffffe), UINT64_C(0x5a5a5a5a5a5a5a5a)})
         CHECK(predicate.Mask(3, count, open) == (all & open));
     }
+  }
+}
+
+// A text is looked up once among the entries of a dictionary, and the rows are compared by their numbers. Nobody has checked the dictionary of a file
+// before. So this must leave it alone where it would read what is not there, or where the few rows are compared sooner than all entries.
+void CheckTextsByNumber() {
+  using namespace quixote;
+  const auto ledger = std::make_shared<MemoryLedger>();
+  const auto budget = std::make_shared<QueryBudget>(ledger, uint64_t{1} << 24);
+  const auto import = [&]<class T>(const std::vector<T>& values) {
+    const auto kept = std::make_shared<std::vector<T>>(values);
+    return Buffer::Import(ledger, kept, std::as_bytes(std::span(*kept)));
+  };
+  const std::string all = "airmailair";
+  struct Case { const char* what; std::vector<int32_t> offsets; std::vector<uint32_t> numbers; std::string text; uint64_t want; bool looks; };
+  std::vector<Case> cases{{"a text", {0, 3, 7, 7}, {0, 1, 2, 1, 0}, "mail", 0b01010, true}, {"the empty text", {0, 3, 7, 7}, {0, 1, 2, 1, 0}, "", 0b00100, true},
+                          {"a text that is not there", {0, 3, 7, 7}, {0, 1, 2, 1, 0}, "rail", 0, true}, {"two entries with one text", {0, 3, 7, 10}, {0, 1, 2}, "air", 0b101, true},
+                          {"an unused entry behind the texts", {0, 3, 7, 1000}, {0, 1, 1}, "mail", 0b110, false}, {"an unused entry that ends before it begins", {0, 3, -5, 7}, {0, 0}, "air", 0b11, false},
+                          {"many entries for few rows", std::vector<int32_t>(1001, 3), {0, 1, 2}, "air", 0b001, false}};
+  cases.back().offsets[0] = 0;
+  for (const auto& [what, offsets, numbers, text, want, looks] : cases) {
+    Column column(import(numbers), {}, 0);
+    column.children = NestedColumns::MakeDictionary(budget, Type::Utf8, offsets.size() - 1, Column(import(std::vector<char>(all.begin(), all.end())), {}, 0, 0, import(offsets), 4));
+    const auto plan = BindFilter(BindInput({{{"s", Type::Utf8}}}), Col("s").Equal(LitUtf8(text)));
+    PredicateMask predicate;
+    const auto before = TextsLookedUp().load();
+    const std::vector<Column> columns{column};
+    if (!predicate.Bind(*plan.predicates[0], columns, 0, numbers.size()) || predicate.Mask(0, static_cast<unsigned>(numbers.size())) != want || (TextsLookedUp().load() != before) != looks)
+      throw std::runtime_error(what);
+  }
+  // Every row is NULL. Then a dictionary can come without entries, and without the offset where the first would begin.
+  Column nothing(import(std::vector<uint32_t>{7, 7, 7}), import(std::vector<std::byte>{std::byte{0}}), 0);
+  nothing.children = NestedColumns::MakeDictionary(budget, Type::Utf8, 0, Column({}, {}, 0, 0, {}, 4));
+  const std::vector<Column> columns{nothing};
+  for (const auto& expr : {Col("s").Equal(LitUtf8("")), Col("s").Equal(LitUtf8("air")).Not()}) {
+    const auto plan = BindFilter(BindInput({{{"s", Type::Utf8}}}), expr);
+    PredicateMask predicate;
+    CHECK(predicate.Bind(*plan.predicates[0], columns, 0, 3) && predicate.Mask(0, 3) == 0);
   }
 }
 
@@ -283,7 +321,7 @@ void CheckTextRanges() {
     const auto check = [&](const Expr& expr, const auto& holds) {
       const auto plan = BindFilter(BindInput(schema), expr);
       PredicateMask predicate;
-      CHECK(plan.predicates.size() == 1 && predicate.Bind(*plan.predicates[0], columns, begin_row));
+      CHECK(plan.predicates.size() == 1 && predicate.Bind(*plan.predicates[0], columns, begin_row, rows - skipped));
       for (size_t first = 0; first < rows - skipped; first += 61) {
         const auto count = static_cast<unsigned>(std::min<size_t>(61, rows - skipped - first));
         uint64_t want = 0;
@@ -675,6 +713,7 @@ int main() {
   CheckFilters<int64_t>();
   RUN(CheckCompoundMask());
   RUN(CheckMaskOfOpenRows());
+  RUN(CheckTextsByNumber());
   RUN(CheckTextRanges());
   RUN(CheckCompaction());
   CheckPairMasks<int32_t>();

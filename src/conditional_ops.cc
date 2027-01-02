@@ -400,7 +400,7 @@ QUIXOTE_OWN_FRAME size_t RowsOfArms(const BoundExpr& expr, const KernelScratch& 
   for (; size < kMostArms && next->op == Op::IfElse && next->type == expr.type; next = next->otherwise.get()) {
     // A part that something else needs too is computed on its own.
     if (size && scratch.reuse && scratch.reuse->Repeats(*next, rows) != RepeatedParts::kNone) break;
-    if (!test.Bind(*next->left, batch, begin)) break;
+    if (!test.Bind(*next->left, batch, begin, count)) break;
     if (!size) {
       bits.resize((kMostArms + 1) * words);
       std::fill_n(bits.data(), words, selection ? 0 : -1);
@@ -627,7 +627,7 @@ bool EvaluateCondition(KernelScratch& scratch, const BoundExpr& condition, std::
   // The test reads all rows, 64 at a time.
   if (selection && selection->size() < count / 16) return false;
   PredicateMask test;
-  if (!test.Bind(condition, batch, begin)) return false;
+  if (!test.Bind(condition, batch, begin, count)) return false;
   if (scratch.next == scratch.slots.size()) scratch.slots.emplace_back(scratch.slots.get_allocator().resource());
   auto& bits = scratch.slots[scratch.next++].validity;
   bits.resize((count + 63) / 64 * 8);

@@ -51,7 +51,7 @@ std::optional<size_t> SelectCompound(const BoundExpr& expr, std::span<const Colu
                                      uint64_t begin, uint64_t count, std::span<uint32_t> rows,
                                      bool all) {
   PredicateMask predicate;
-  if (!predicate.Bind(expr, input, begin)) return {};
+  if (!predicate.Bind(expr, input, begin, rows.size())) return {};
   if (all || rows.size() == count) {
     return CompactMasks(count, reinterpret_cast<std::byte*>(rows.data()),
                         [&](size_t row, unsigned n) { return predicate.Mask(row, n); });
@@ -78,10 +78,10 @@ uint64_t Narrow(KernelScratch& scratch, const BoundExpr& predicate, std::span<co
   if (const auto test = TextComparison::Bind(predicate)) {
     const auto& column = input[test->column];
     if (Dictionary(column)) {
-      if (test->literal.empty() && column.children->dictionary_identity &&
-          column.children->dictionary_identity->offsets_valid.load(std::memory_order_acquire)) {
+      if (test->literal.empty() && column.children->dictionary_identity) {
         const uint64_t cached = column.children->dictionary_identity->empty_info.load(std::memory_order_acquire);
-        if (cached || active >= column.children->length) {
+        if ((cached || active >= column.children->length) && EntriesAreValid(*column.children)) {
+          TextsLookedUp().fetch_add(1, std::memory_order_relaxed);
           const auto [empty_count, empty_code] = DictionaryEmptyInfo(*column.children);
           if (empty_count <= 1) {
             const bool want_empty = predicate.op == Op::Equal;
@@ -137,9 +137,8 @@ uint64_t Narrow(KernelScratch& scratch, const BoundExpr& predicate, std::span<co
         const auto* bytes = reinterpret_cast<const char*>(dict->values.data());
         const auto match_codes = [&](auto&& eq_bytes) -> std::pair<uint32_t, uint32_t> {
           const uint64_t entries = column.children->length;
-          if (!entries || entries > active * 2 || !column.children->dictionary_identity ||
-              !column.children->dictionary_identity->offsets_valid.load(std::memory_order_acquire))
-            return {2, 0};
+          if (!entries || entries > active * 2 || !EntriesAreValid(*column.children)) return {2, 0};
+          TextsLookedUp().fetch_add(1, std::memory_order_relaxed);
           const int64_t total_end = StringOffset(offsets, entries, 4);
           if (total_end < 0 || static_cast<uint64_t>(total_end) > dict->values.size()) return {2, 0};
           uint32_t count_found = 0, found_code = 0;

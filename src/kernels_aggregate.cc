@@ -238,7 +238,7 @@ bool ConditionalSum(const BoundExpr& branch, std::span<const Column> input,
       branch.otherwise->value != 0) return false;
   if (branch.right->op == Op::Literal && branch.right->type.integer_bits()) {
     PredicateMask predicate;
-    if (!predicate.Bind(*branch.left, input, begin)) return false;
+    if (!predicate.Bind(*branch.left, input, begin, count)) return false;
     uint64_t hits = 0;
     for (uint64_t base = 0; base < count; base += 64) {
       const auto n = static_cast<unsigned>(std::min<uint64_t>(64, count - base));
@@ -257,7 +257,7 @@ bool ConditionalSum(const BoundExpr& branch, std::span<const Column> input,
   Type type;
   if (!UnwrapIntColumn(*branch.right, index, type)) return false;
   PredicateMask predicate;
-  if (!predicate.Bind(*branch.left, input, begin)) return false;
+  if (!predicate.Bind(*branch.left, input, begin, count)) return false;
   const auto values = ColumnVector(type, input[index], begin);
   uint64_t sum = 0, present = count;
   Int128 wide = 0;
@@ -294,7 +294,7 @@ bool ConditionalCount(const BoundExpr& branch, std::span<const Column> input,
   if (branch.op != Op::IfElse || !branch.left || !branch.right || !branch.otherwise) return false;
   if (branch.right->op != Op::Literal || branch.otherwise->op != Op::TypedNull) return false;
   PredicateMask predicate;
-  if (!predicate.Bind(*branch.left, input, begin)) return false;
+  if (!predicate.Bind(*branch.left, input, begin, count)) return false;
   uint64_t hits = 0;
   if (selection) {
     const auto& sel = *selection;
