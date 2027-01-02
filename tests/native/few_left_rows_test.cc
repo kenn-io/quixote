@@ -338,14 +338,21 @@ void ACopyNeedsRoom() {
   }
 }
 
-// The rows that stay can have nearly all of the bytes. Then a copy of these few takes as much as the table.
-void ACopyOfLongTextsNeedsRoom() {
+// The rows that stay can have nearly all of the bytes. Then a copy of these few takes as much as the table. What comes from a file belongs to the query,
+// so a copy only takes more than there was if the same column is there twice.
+void ACopyOfLongTextsNeedsRoom(const std::string& folder) {
+  const auto path = folder + "/texts.parquet";
   for (const auto& [mib, fewer] : {std::pair{4, false}, {64, true}}) {
     Session session(Runtime::Make({1, 1, 256 << 20}), static_cast<uint64_t>(mib) << 20);
+    EnableParquetSql(session);
     session.Execute("CREATE TABLE texts AS SELECT range AS at, repeat('x', CASE WHEN range % 1000 BETWEEN 480 AND 500 THEN 3000 ELSE 1 END) AS a FROM range(20000)");
-    const auto left = session.Sql("SELECT at FROM texts WHERE at % 1000 = 500"), right = session.Sql("SELECT * FROM texts");
-    const auto got = Run(left.WindowJoin(right, {}, {}, "at", "at", {Col("a").FirstValue().Alias("a")}, {-20, 0}));
-    if (got.rows.size() != 20 || (got.taken < 15'000) != fewer) throw std::runtime_error(std::to_string(mib) + " MiB: the join got " + std::to_string(got.taken) + " rows");
+    if (!std::filesystem::exists(path)) WriteParquet(session.Sql("SELECT * FROM texts"), path, {.row_group_rows = 2000, .page_rows = 2000});
+    const auto left = session.Sql("SELECT at FROM texts WHERE at % 1000 = 500");
+    for (const auto& source : {std::string("texts"), "read_parquet('" + path + "')"}) {
+      const auto right = session.Sql("SELECT at, a, a AS b FROM " + source);
+      const auto got = Run(left.WindowJoin(right, {}, {}, "at", "at", {Col("a").FirstValue().Alias("a"), Col("b").LastValue().Alias("b")}, {-20, 0}));
+      if (got.rows.size() != 20 || (got.taken < 15'000) != fewer) throw std::runtime_error(source + ", " + std::to_string(mib) + " MiB: the join got " + std::to_string(got.taken) + " rows");
+    }
   }
 }
 
@@ -401,7 +408,7 @@ int main() {
   RUN(AViewOfTheTime(tables.session));
   RUN(UnsignedTimes(tables.session));
   RUN(ACopyNeedsRoom());
-  RUN(ACopyOfLongTextsNeedsRoom());
+  RUN(ACopyOfLongTextsNeedsRoom(dir.generic_string()));
   RUN(AStreamCountsAsLarge(tables.session));
   RUN(ALimitFreesTheLeftRows());
 }

@@ -277,7 +277,9 @@ bool PieceFilter::MayCopy(const QueryBudget& budget, const Schema& schema, const
     uint64_t some = 0;
     if (type.has_byte_offsets() || type.is_nested()) for (const auto row : chosen) some += ColumnRangeBytes(type, column, row, 1);
     else some = all / rows * chosen.size();
-    if (column.ChargedTo(budget)) saved += all - std::min(all, some);
+    // A column can be there twice, and its bytes only once. Then its second copy comes on top, too.
+    const bool again = column.values.size() && std::ranges::any_of(columns.first(c), [&](const Column& other) { return other.values.data() == column.values.data() && other.offsets.data() == column.offsets.data(); });
+    if (column.ChargedTo(budget) && !again) saved += all - std::min(all, some);
     else borrowed += all, copied += some;
   }
   return copied <= saved || static_cast<double>(borrowed + kIndexBytes * rows) / static_cast<double>(rows) * static_cast<double>(right_rows_) <=
