@@ -125,6 +125,27 @@ void AGroupingOnTheLeft() {
   CHECK(f.Run("SELECT count(*), sum(s.w)::BIGINT FROM (SELECT DISTINCT j, k FROM t) AS g JOIN s ON g.k = s.k AND g.j = s.j").row == "2|982");
 }
 
+// Between the scan and a join by texts there is another join, by a number, by a computed text or without a key. It has nothing to say, and
+// must not say anything in the name of the join above, whose keys stand at other places.
+void AnotherJoinBelow() {
+  Fixture f;
+  f.File("t", "SELECT k, 'j' || v % 50 AS j, v % 50 AS n, v FROM (" + Numbered("v", 4000) + ")");
+  f.session.Execute("CREATE TABLE s AS SELECT j, k, v AS w FROM rows_of_t WHERE v IN (5, 977)");
+  f.session.Execute("CREATE TABLE numbers AS SELECT range AS n, 'name ' || range AS label FROM range(50)");
+  f.session.Execute("CREATE TABLE names AS SELECT 'name ' || range AS label, range AS n, 'J' || range AS j FROM range(50)");
+  f.session.Execute("CREATE TABLE one AS SELECT 1 AS x, 'z' AS z");
+  for (const std::string below : {"t JOIN numbers AS b ON t.n = b.n", "t JOIN names AS b ON t.n = b.n", "t JOIN names AS b ON upper(t.j) = b.j", "t CROSS JOIN one AS b",
+                                  "t JOIN numbers AS c ON t.n = c.n JOIN names AS b ON t.n = b.n", "t JOIN names AS b ON t.n = b.n AND upper(t.j) = b.j"})
+    for (const std::string on : {"u.k = s.k", "u.j = s.j AND u.k = s.k", "u.n = s.w % 50 AND u.k = s.k"}) {
+      const auto got = f.Run("SELECT count(*), sum(u.v)::BIGINT FROM (SELECT t.k, t.j, t.n, t.v, b.* EXCLUDE (" + std::string(below.find("one") < below.size() ? "x" : below.find("names") < below.size() ? "n, j" : "n") +
+                             ") FROM " + below + ") AS u JOIN s ON " + on);
+      // The scan hears of a key if all steps between it and the join hand that on and none of them can fail.
+      CHECK(got.row == "2|982" && (got.scanned <= 2 * kPage || below.find("upper") < below.size() || below.find("CROSS") < below.size()));
+    }
+  const auto got = f.Run("SELECT count(*), sum(u.v)::BIGINT FROM (SELECT k, v FROM t WHERE n IN (SELECT n FROM numbers)) AS u JOIN s ON u.k = s.k");
+  CHECK(got.row == "2|982" && got.scanned == 2 * kPage);
+}
+
 // A join that goes to disk never has all of its keys in memory. One whose keys are long or many says nothing, or only a range.
 void NothingIsLostWithoutTheKeys() {
   Fixture f;
@@ -176,6 +197,11 @@ void RandomJoins(unsigned seed) {
         "SELECT count(*), sum(t.v)::BIGINT, sum(a.w)::BIGINT FROM T AS t JOIN a ON t.k = a.k AND t.j = a.j WHERE t.v % 3 = 1",
         "SELECT count(*), sum(t.v)::BIGINT, sum(a.w)::BIGINT FROM T AS t JOIN a ON t.k = a.k AND t.v > a.w WHERE t.v > 100",
         "SELECT count(*), sum(t.v)::BIGINT, sum(b.w)::BIGINT FROM T AS t JOIN a ON t.k = a.k JOIN b ON t.j = b.j",
+        "SELECT count(*), sum(t.v)::BIGINT, sum(b.w)::BIGINT FROM T AS t JOIN b ON t.v % 300 = b.w JOIN a ON t.k = a.k",
+        "SELECT count(*), sum(t.v)::BIGINT, sum(b.w)::BIGINT FROM T AS t JOIN b ON t.v = b.w * 3 JOIN a ON t.j = a.j AND t.k = a.k",
+        "SELECT count(*), sum(t.v)::BIGINT, sum(b.w)::BIGINT FROM T AS t JOIN b ON t.v % 300 = b.w JOIN a ON t.k = a.k JOIN b AS c ON t.v % 200 = c.w JOIN a AS d ON t.k = d.k",
+        "SELECT count(*), sum(t.v)::BIGINT, sum(b.w)::BIGINT FROM T AS t JOIN b ON coalesce(t.j, t.k) = b.j AND t.v % 100 = b.w JOIN a ON t.k = a.k",
+        "SELECT count(*), sum(u.v)::BIGINT, sum(a.w)::BIGINT FROM (SELECT * FROM T AS t WHERE v % 250 IN (SELECT w FROM b)) AS u JOIN a ON u.k = a.k",
         "SELECT count(*), sum(t.v)::BIGINT, sum(b.w)::BIGINT FROM T AS t LEFT JOIN a ON t.k = a.k JOIN b ON t.k = b.k",
         "SELECT count(*), sum(u.v)::BIGINT, sum(b.w)::BIGINT FROM (SELECT k AS key, v FROM T WHERE v % 2 = 0) AS u JOIN b ON u.key = b.k",
         "SELECT count(*), sum(u.n)::BIGINT, sum(b.w)::BIGINT FROM (SELECT j, k, count(*) AS n FROM T GROUP BY j, k) AS u JOIN b ON u.k = b.k",
@@ -199,6 +225,7 @@ void RandomJoins(unsigned seed) {
 int main(int argc, char** argv) {
   RUN(OnlyPartsWithAKeyAreRead());
   RUN(AGroupingOnTheLeft());
+  RUN(AnotherJoinBelow());
   RUN(NothingIsLostWithoutTheKeys());
   const unsigned seeds = argc > 1 ? static_cast<unsigned>(std::stoul(argv[1])) : 3;
   for (unsigned seed = 1; seed <= seeds; ++seed) RUN(RandomJoins(seed));

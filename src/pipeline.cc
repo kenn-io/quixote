@@ -7562,9 +7562,9 @@ std::optional<ProbeKey> FindProbeKey(const JoinChild& side, size_t column, bool 
   }
 }
 const Type& KeyType(const JoinPlan& join, size_t key) { return join.left.plan->schema.fields[join.left_keys[key]].type; }
-// Beside those of `above`, which the same scan gives.
+// Beside those of `above`, which the same scan gives. A join without such keys has an empty list of its own, because it writes into what it gets.
 std::shared_ptr<JoinTextKeys> BindTextKeys(const JoinPlan& join, const std::shared_ptr<JoinTextKeys>& above) {
-  std::shared_ptr<JoinTextKeys> keys;
+  auto keys = above ? std::make_shared<JoinTextKeys>() : nullptr;
   for (size_t k = 0; CanFilterProbe(join.type) && k < join.left_keys.size(); ++k) {
     const auto& type = KeyType(join, k);
     if (!type.has_byte_offsets()) continue;
@@ -7573,8 +7573,7 @@ std::shared_ptr<JoinTextKeys> BindTextKeys(const JoinPlan& join, const std::shar
     if (!keys) keys = std::make_shared<JoinTextKeys>();
     keys->keys.push_back({k, found->column, type});
   }
-  if (!keys) return above;
-  keys->above = above;
+  if (keys) keys->above = above;
   return keys;
 }
 // The filters by key for the scan below one side of a join, whose rows can go if the other side does not have their keys.

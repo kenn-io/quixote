@@ -8,10 +8,11 @@ import quixote as qe
 pa = pytest.importorskip("pyarrow")
 
 
-@pytest.mark.parametrize("outside", [12, 1 << 30, -5])
+@pytest.mark.parametrize("outside", [18, 1 << 30, -5])
 def test_only_the_texts_of_rows_are_keys(tmp_path, outside):
-    """No row has the entries 1 and 2 of the dictionary. Arrow does not promise that these lie within the texts."""
-    texts = b"text 0005zzz      text 0977"
+    """No row has the entries 1 and 2 of the dictionary. The file has the text of the first one in a third page, if it is one: Arrow does
+    not promise that they lie within the texts."""
+    texts = b"text 0005text 0500text 0977"
     offsets = array.array("i", [0, 9, outside, 18, 27])
     entries = pa.StringArray.from_buffers(4, pa.py_buffer(offsets), pa.py_buffer(texts))
     codes = pa.array([3, 0, None, 0, 3, 0], pa.int32())
