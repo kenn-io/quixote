@@ -11,8 +11,8 @@
 #include "simd_filter.h"
 #include <algorithm>
 #include <cmath>
-#include <list>
 #include <ranges>
+#include <unordered_map>
 
 namespace quixote::detail {
 CellValue CellAt(const Type& type, const Vector& v, uint64_t row) {
@@ -692,7 +692,6 @@ struct StoredSide {
 class ConstantNestedCache {
  public:
   struct Entry {
-    const BoundExpr* key = nullptr;
     std::weak_ptr<const BoundExpr> owner;
     bool constant = false;
     bool failed = false;
@@ -701,20 +700,26 @@ class ConstantNestedCache {
 
   explicit ConstantNestedCache(std::pmr::memory_resource* resource) : entries_(resource) {}
 
+  uint64_t work() const noexcept { return work_; }
+  size_t size() const noexcept { return entries_.size(); }
+
   const Entry* Lookup(KernelScratch& scratch, const std::shared_ptr<const BoundExpr>& expr) {
     if (!expr || expr->op == Op::Column || !expr->type.is_nested() || scratch.parts || !scratch.query) return nullptr;
-    for (auto it = entries_.begin(); it != entries_.end(); ++it) {
-      if (it->key != expr.get()) continue;
-      if (!it->owner.expired()) return (it->constant && !it->failed) ? &*it : nullptr;
+    work_ += entries_.empty() ? 1 : 1 + entries_.bucket_size(entries_.bucket(expr.get()));
+    if (const auto it = entries_.find(expr.get()); it != entries_.end()) {
+      if (!it->second.owner.expired()) return (it->second.constant && !it->second.failed) ? &it->second : nullptr;
       entries_.erase(it);
-      break;
     }
-    if (entries_.size() >= 256) std::erase_if(entries_, [](const Entry& e) { return e.owner.expired(); });
+    if (entries_.size() >= next_purge_) {
+      work_ += entries_.size();
+      std::erase_if(entries_, [](const auto& kv) { return kv.second.owner.expired(); });
+      next_purge_ = std::max<size_t>(256, entries_.size() * 2);
+    }
 
-    Entry built{.key = expr.get(), .owner = expr, .constant = !ReadsColumns(*expr) && !IsWholeColumn(*expr)};
+    Entry built{.owner = expr, .constant = !ReadsColumns(*expr) && !IsWholeColumn(*expr)};
     if (!built.constant || expr->op == Op::TypedNull) {
-      entries_.push_back(std::move(built));
-      return entries_.back().constant ? &entries_.back() : nullptr;
+      auto [it, _] = entries_.insert_or_assign(expr.get(), std::move(built));
+      return it->second.constant ? &it->second : nullptr;
     }
 
     // Evaluate row 0 in isolation so KeptResults and parent slots are unaffected.
@@ -735,15 +740,23 @@ class ConstantNestedCache {
       const CellValue cell = CellAt(expr->type, v, 0);
       built.column = PackCells(scratch.query->budget(), expr->type, 1, [&](size_t) { return cell; }, scratch.query);
     }
-    entries_.push_back(std::move(built));
-    return entries_.back().failed ? nullptr : &entries_.back();
+    auto [it, _] = entries_.insert_or_assign(expr.get(), std::move(built));
+    return it->second.failed ? nullptr : &it->second;
   }
 
  private:
-  std::pmr::list<Entry> entries_;
+  std::pmr::unordered_map<const BoundExpr*, Entry> entries_;
+  size_t next_purge_ = 256;
+  uint64_t work_ = 0;
 };
 
 void DeleteConstantNestedCache::operator()(ConstantNestedCache* cache) const noexcept { delete cache; }
+uint64_t ConstantNestedCacheWork(const KernelScratch& scratch) noexcept {
+  return scratch.constant_nested ? scratch.constant_nested->work() : 0;
+}
+size_t ConstantNestedCacheSize(const KernelScratch& scratch) noexcept {
+  return scratch.constant_nested ? scratch.constant_nested->size() : 0;
+}
 
 namespace {
 const ConstantNestedCache::Entry* TryConstantNested(KernelScratch& scratch, const std::shared_ptr<const BoundExpr>& expr) {

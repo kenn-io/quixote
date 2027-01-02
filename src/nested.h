@@ -65,5 +65,7 @@ std::optional<Vector> TryEvaluateNestedIn(KernelScratch&, size_t slot, const Bou
                                           std::pmr::vector<std::optional<Vector>>& eval_cands);
 Vector EvaluateNestedSimpleCase(KernelScratch&, size_t slot, const BoundExpr&, std::span<const Column>,
                                 uint64_t begin, uint64_t count, Selection, bool narrow_decimals);
+uint64_t ConstantNestedCacheWork(const KernelScratch&) noexcept;
+size_t ConstantNestedCacheSize(const KernelScratch&) noexcept;
 uint64_t ColumnRangeBytes(const Type&, const Column&, uint64_t start, uint64_t count);
 }  // namespace quixote::detail

@@ -9,9 +9,14 @@
 
 #include "array_fixture.h"
 #include "check.h"
+#include "expression.h"
+#include "kernels.h"
+#include "kernels_visit.h"
+#include "nested.h"
 #include "quixote/error.h"
 #include "quixote/query.h"
 #include "quixote/sql.h"
+#include "runtime.h"
 #include "runtime_factory.h"
 
 using namespace quixote;
@@ -196,6 +201,116 @@ void MultiBatchDeepNestingAndBudget() {
   CHECK(stats.active_reserved_bytes == 0);
 }
 
+void LargeInListLinearCacheWork() {
+  using namespace quixote::detail;
+  const auto list_type = Type::List(Type::Int64);
+  const auto make_in = [&](size_t n) {
+    auto expr = std::make_shared<BoundExpr>();
+    expr->op = Op::InExprs;
+    expr->type = Type::Boolean;
+    expr->nullable = true;
+    auto col = std::make_shared<BoundExpr>();
+    col->op = Op::Column;
+    col->type = list_type;
+    col->column = 0;
+    expr->left = std::move(col);
+    expr->fields.reserve(n);
+    for (size_t i = 0; i < n; ++i) {
+      auto lit = std::make_shared<BoundExpr>();
+      lit->op = Op::Literal;
+      lit->type = Type::Int64;
+      lit->value = static_cast<int64_t>(i);
+      auto pack = std::make_shared<BoundExpr>();
+      pack->op = Op::ListPack;
+      pack->type = list_type;
+      pack->fields.push_back(std::move(lit));
+      expr->fields.push_back(std::move(pack));
+    }
+    return expr;
+  };
+
+  const auto runtime = MakeTestRuntime({1, 1, 64 << 20});
+  Session session(runtime, 32 << 20);
+
+  // Measure cache lookup + purge work for 1,000 vs 4,000 distinct constants without wall-clock timing.
+  auto measure_work = [&](size_t n) {
+    uint64_t work = 0;
+    auto run = RuntimeAccess::Start(session, [&](QueryState& query, std::size_t) {
+      BudgetResource resource(query.budget());
+      KernelScratch scratch(&resource);
+      scratch.query = &query;
+      auto in_hit = make_in(n);
+      auto make_col = [&](int64_t val) {
+        auto lit = std::make_shared<BoundExpr>();
+        lit->op = Op::Literal;
+        lit->type = Type::Int64;
+        lit->value = val;
+        auto pack = std::make_shared<BoundExpr>();
+        pack->op = Op::ListPack;
+        pack->type = list_type;
+        pack->fields.push_back(std::move(lit));
+        const Vector v = Evaluate(scratch, *pack, {}, 0, 1, std::nullopt);
+        const CellValue cell = CellAt(list_type, v, 0);
+        return PackCells(query.budget(), list_type, 1, [&](size_t) { return cell; }, &query);
+      };
+      const std::vector<Column> hit_batch{make_col(7)};
+      const std::vector<Column> miss_batch{make_col(99999)};
+      scratch.next = 0;
+      const Vector r_hit = Evaluate(scratch, *in_hit, hit_batch, 0, 1, std::nullopt);
+      CHECK(IsValid(r_hit, 0) && ReadLane(r_hit, 0) == 1);
+      work = ConstantNestedCacheWork(scratch);
+      // Second batch reuses cached entries without rebuilding or re-purging.
+      scratch.next = 0;
+      const Vector r_miss = Evaluate(scratch, *in_hit, miss_batch, 0, 1, std::nullopt);
+      CHECK(IsValid(r_miss, 0) && ReadLane(r_miss, 0) == 0);
+      const uint64_t second_work = ConstantNestedCacheWork(scratch) - work;
+      CHECK(second_work <= 3 * n);
+      return InvokeResult::Finished;
+    });
+    run->Wait();
+    return work;
+  };
+
+  const uint64_t work_1000 = measure_work(1000);
+  const uint64_t work_4000 = measure_work(4000);
+  // Linear work grows ~4x when N quadruples; quadratic scan/purge grows ~16x.
+  CHECK(work_1000 > 0);
+  CHECK(work_4000 < 6 * work_1000);
+  CHECK(work_4000 <= 6 * 4000);
+
+  // Verify expired entries are purged once the threshold is reached again.
+  auto purge_run = RuntimeAccess::Start(session, [&](QueryState& query, std::size_t) {
+    BudgetResource resource(query.budget());
+    KernelScratch scratch(&resource);
+    scratch.query = &query;
+    auto lit = std::make_shared<BoundExpr>();
+    lit->op = Op::Literal;
+    lit->type = Type::Int64;
+    lit->value = 7;
+    auto pack = std::make_shared<BoundExpr>();
+    pack->op = Op::ListPack;
+    pack->type = list_type;
+    pack->fields.push_back(std::move(lit));
+    const Vector v = Evaluate(scratch, *pack, {}, 0, 1, std::nullopt);
+    const CellValue cell = CellAt(list_type, v, 0);
+    const std::vector<Column> batch{PackCells(query.budget(), list_type, 1, [&](size_t) { return cell; }, &query)};
+    {
+      auto first = make_in(1000);
+      scratch.next = 0;
+      const Vector r = Evaluate(scratch, *first, batch, 0, 1, std::nullopt);
+      CHECK(IsValid(r, 0) && ReadLane(r, 0) == 1);
+    }
+    // All 1,000 entries from `first` are now expired; inserting 1,100 new ones crosses next_purge_ and reclaims them.
+    auto second = make_in(1100);
+    scratch.next = 0;
+    const Vector r = Evaluate(scratch, *second, batch, 0, 1, std::nullopt);
+    CHECK(IsValid(r, 0) && ReadLane(r, 0) == 1);
+    CHECK(ConstantNestedCacheSize(scratch) <= 1200);
+    return InvokeResult::Finished;
+  });
+  purge_run->Wait();
+}
+
 }  // namespace
 
 int main() {
@@ -205,6 +320,7 @@ int main() {
     ListsStructsMapsAndOrder(session);
     InAndSimpleCaseAndErrors(session);
     MultiBatchDeepNestingAndBudget();
+    LargeInListLinearCacheWork();
     std::cout << "nested_constant_test passed\n";
   } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';
