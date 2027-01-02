@@ -632,10 +632,13 @@ statement sees the same snapshot):
   `information_schema.views`, `information_schema.columns`, catalog-scoped
   `SHOW TABLES FROM <catalog>[.<schema>]` (or `IN`), and ADBC `GetObjects` all call the same
   methods. Unscoped `SHOW TABLES` and `Session::ListTables()` remain local.
-- **Filters and batches.** Explicit catalog filters in `WHERE` or `ON` (such as
-  `WHERE table_catalog = 'lake' AND table_schema = 'sales'`) route only to that catalog and
-  pass exact schema and table filters in `CatalogListFilter`. Pass results to `emit` in
-  batches and stop when `emit` returns `false`, which lets simple `LIMIT` queries end early.
+- **Filters and batches.** Direct `WHERE` conditions (`column = constant` or
+  `table_catalog IN (constants)` in the top-level `AND`, on a column belonging to one
+  non-nullable listing table outside `USING`/`NATURAL` joins) route only to those catalogs
+  and pass exact schema and table filters in `CatalogListFilter`. With any other condition
+  all opted-in catalogs are listed, and one that fails makes the query fail. Pass results to
+  `emit` in batches and stop when `emit` returns `false`, which lets simple `LIMIT` queries
+  end early.
 - **Metadata only.** Listing schemas and table names should not open data files or resolve row
   sources. Honor `context.cancel()` while waiting.
 

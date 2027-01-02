@@ -13,7 +13,6 @@
 #include "scan.h"
 #include "scan_predicate.h"
 #include "shared_subplan.h"
-#include "string_ops.h"
 #include "table_function.h"
 #include "utf8_check.h"
 #include "value.h"
@@ -810,6 +809,7 @@ const detail::StoredCatalogObject& AnswerOfHost(PlannerState& st, detail::HostTa
 
 // The catalog among those that the statement reads. Its BeginStatement() is called when it comes there.
 detail::CatalogRead& ReadOf(PlannerState& st, const std::shared_ptr<Catalog>& catalog, const std::string& shown, Position pos) {
+  detail::CheckStack();  // The host can run another statement to begin its catalog transaction.
   auto& catalogs = st.statement.reads->catalogs;
   if (const auto known = std::ranges::find(catalogs, catalog, &detail::CatalogRead::catalog); known != catalogs.end()) {
     // The host reads the catalog to begin with it.
@@ -934,6 +934,7 @@ void ForEachEffectiveHostCatalog(
 
 void WithHostListing(PlannerState& st, const std::shared_ptr<Catalog>& catalog, std::string_view display_name,
                      Position pos, const std::function<void(const BindContext&, CatalogTransaction*)>& fn) {
+  detail::CheckStack();  // The host can run another statement while listing metadata.
   const std::string shown(display_name);
   auto& read = ReadOf(st, catalog, shown, pos);
   if (read.listing) Fail(pos, "cyclic catalog listing: " + shown);
@@ -3690,13 +3691,7 @@ bool IsNullLiteralOrParam(const PlannerState& st, const ExprAst& expr) {
   return false;
 }
 
-std::string LowerUtf8Hint(std::string_view text) {
-  std::string out(detail::LetterCaseRoom(text.size()), '\0');
-  out.resize(detail::ChangeLetterCase(text, out.data(), true));
-  return out;
-}
-
-void IntersectCatalogHint(InformationSchemaHint& hint, std::vector<std::string> values, bool folded) {
+void IntersectCatalogHint(InformationSchemaHint& hint, std::vector<std::string> values) {
   if (hint.unsatisfiable) return;
   std::sort(values.begin(), values.end());
   values.erase(std::unique(values.begin(), values.end()), values.end());
@@ -3707,27 +3702,11 @@ void IntersectCatalogHint(InformationSchemaHint& hint, std::vector<std::string> 
   }
   if (!hint.catalogs) {
     hint.catalogs = std::move(values);
-    hint.fold_catalogs = folded;
     return;
   }
   std::vector<std::string> out;
-  if (!hint.fold_catalogs && !folded) {
-    for (const auto& existing : *hint.catalogs) {
-      if (std::ranges::binary_search(values, existing)) out.push_back(existing);
-    }
-  } else if (!hint.fold_catalogs && folded) {
-    for (const auto& existing : *hint.catalogs) {
-      if (std::ranges::binary_search(values, LowerUtf8Hint(existing))) out.push_back(existing);
-    }
-  } else if (hint.fold_catalogs && !folded) {
-    for (const auto& incoming : values) {
-      if (std::ranges::binary_search(*hint.catalogs, LowerUtf8Hint(incoming))) out.push_back(incoming);
-    }
-    hint.fold_catalogs = false;
-  } else {
-    for (const auto& existing : *hint.catalogs) {
-      if (std::ranges::binary_search(values, existing)) out.push_back(existing);
-    }
+  for (const auto& existing : *hint.catalogs) {
+    if (std::ranges::binary_search(values, existing)) out.push_back(existing);
   }
   if (out.empty()) hint.unsatisfiable = true;
   hint.catalogs = std::move(out);
@@ -3740,21 +3719,6 @@ void IntersectExactStringHint(InformationSchemaHint& hint, std::optional<std::st
     slot = value;
   } else if (*slot != value) {
     hint.unsatisfiable = true;
-  }
-}
-
-void MergeHintInto(InformationSchemaHint& dst, const InformationSchemaHint& src, InfoSchemaCol col) {
-  if (dst.unsatisfiable) return;
-  if (src.unsatisfiable) {
-    dst.unsatisfiable = true;
-    return;
-  }
-  if (col == InfoSchemaCol::Catalog && src.catalogs) {
-    IntersectCatalogHint(dst, *src.catalogs, src.fold_catalogs);
-  } else if (col == InfoSchemaCol::Schema && src.schema) {
-    IntersectExactStringHint(dst, dst.schema, *src.schema);
-  } else if (col == InfoSchemaCol::Table && src.table) {
-    IntersectExactStringHint(dst, dst.table, *src.table);
   }
 }
 
@@ -3794,35 +3758,20 @@ void InfoSchemaHintsScope::Init(const TableRefAst& from, const std::vector<const
     const TableRefAst* ref = nullptr;
     std::string folded_qual;
     bool is_info = false;
-    bool in_where_scope = false;
-    // Deepest join depth where this leaf lies in the right subtree of an ASOF join, or -1.
-    // Neither WHERE (depth -1) nor any enclosing join (depth < deepest_asof_right_depth)
-    // may prune candidates on the right side of an earlier ASOF nearest-match join.
-    int deepest_asof_right_depth = -1;
+    bool visible = false;
+    bool eligible = false;
     std::unordered_map<std::string, InfoSchemaCol> col_map;
   };
-  struct JoinClause {
-    const ExprAst* on_expr = nullptr;
-    const std::vector<std::string>* using_cols = nullptr;
-    bool natural = false;
-    const TableRefAst* left_root = nullptr;
-    const TableRefAst* right_root = nullptr;
-    JoinType join_type = JoinType::Inner;
-    bool asof = false;
-    int depth = 0;
-  };
   std::vector<Leaf> leaves;
-  std::vector<JoinClause> join_clauses;
   bool any_info = false;
   {
     struct Frame {
       const TableRefAst* node;
-      bool in_where_scope;
-      int deepest_asof_right_depth;
-      int depth;
+      bool visible;
+      bool eligible;
     };
     std::vector<Frame> stack;
-    stack.push_back({&from, true, -1, 0});
+    stack.push_back({&from, true, true});
     while (!stack.empty()) {
       const Frame frame = stack.back();
       stack.pop_back();
@@ -3833,47 +3782,31 @@ void InfoSchemaHintsScope::Init(const TableRefAst& from, const std::vector<const
             node->join_type == JoinType::LeftSemi || node->join_type == JoinType::LeftAnti;
         const bool right_semi_anti =
             node->join_type == JoinType::RightSemi || node->join_type == JoinType::RightAnti;
-        const bool left_scope = frame.in_where_scope && !right_semi_anti;
-        const bool right_scope = frame.in_where_scope && !left_semi_anti;
-        const int right_asof_depth = node->asof ? frame.depth : frame.deepest_asof_right_depth;
-        if (node->on || !node->using_cols.empty() || node->natural) {
-          join_clauses.push_back({
-              node->on ? &*node->on : nullptr,
-              node->using_cols.empty() ? nullptr : &node->using_cols,
-              node->natural,
-              node->left.get(),
-              node->right.get(),
-              node->join_type,
-              node->asof,
-              frame.depth,
-          });
-        }
-        if (node->right) stack.push_back({node->right.get(), right_scope, right_asof_depth, frame.depth + 1});
-        if (node->left) stack.push_back({node->left.get(), left_scope, frame.deepest_asof_right_depth, frame.depth + 1});
+        const bool merged_join = node->natural || !node->using_cols.empty();
+        const bool left_vis = frame.visible && !right_semi_anti;
+        const bool right_vis = frame.visible && !left_semi_anti;
+        const bool left_elig = left_vis && frame.eligible && !merged_join &&
+                               node->join_type != JoinType::Right && node->join_type != JoinType::Full;
+        const bool right_elig = right_vis && frame.eligible && !merged_join && !node->asof &&
+                                node->join_type != JoinType::Left && node->join_type != JoinType::Full;
+        if (node->right) stack.push_back({node->right.get(), right_vis, right_elig});
+        if (node->left) stack.push_back({node->left.get(), left_vis, left_elig});
         continue;
       }
       Leaf leaf;
       leaf.ref = node;
       leaf.folded_qual = detail::FoldAscii(node->alias.empty() ? node->name : node->alias);
-      leaf.in_where_scope = frame.in_where_scope;
-      leaf.deepest_asof_right_depth = frame.deepest_asof_right_depth;
+      leaf.visible = frame.visible;
+      leaf.eligible = frame.eligible && node->column_aliases.empty();
       if (IsEnumerableInfoSchemaRef(st, *node)) {
         leaf.is_info = true;
         any_info = true;
-        const auto folded = detail::FoldAscii(node->name);
-        const auto col_name = [&](size_t idx, std::string_view def) {
-          if (idx < node->column_aliases.size() && !node->column_aliases[idx].empty()) {
-            return detail::FoldAscii(node->column_aliases[idx]);
-          }
-          return std::string(def);
-        };
-        if (folded == "schemata") {
-          leaf.col_map[col_name(0, "catalog_name")] = InfoSchemaCol::Catalog;
-          leaf.col_map[col_name(1, "schema_name")] = InfoSchemaCol::Schema;
+        if (detail::FoldAscii(node->name) == "schemata") {
+          leaf.col_map = {{"catalog_name", InfoSchemaCol::Catalog}, {"schema_name", InfoSchemaCol::Schema}};
         } else {
-          leaf.col_map[col_name(0, "table_catalog")] = InfoSchemaCol::Catalog;
-          leaf.col_map[col_name(1, "table_schema")] = InfoSchemaCol::Schema;
-          leaf.col_map[col_name(2, "table_name")] = InfoSchemaCol::Table;
+          leaf.col_map = {{"table_catalog", InfoSchemaCol::Catalog},
+                          {"table_schema", InfoSchemaCol::Schema},
+                          {"table_name", InfoSchemaCol::Table}};
         }
       }
       leaves.push_back(std::move(leaf));
@@ -3881,380 +3814,83 @@ void InfoSchemaHintsScope::Init(const TableRefAst& from, const std::vector<const
   }
   if (!any_info) return;
 
-  // Collect leaves whose columns are visible from `root` (skipping non-returned semi/anti sides).
-  auto collect_visible_subtree = [](const TableRefAst* root) {
-    std::unordered_set<const TableRefAst*> set;
-    std::vector<const TableRefAst*> stk;
-    if (root) stk.push_back(root);
-    while (!stk.empty()) {
-      const TableRefAst* cur = stk.back();
-      stk.pop_back();
-      if (cur->kind == TableRefKind::Join) {
-        const bool left_semi_anti =
-            cur->join_type == JoinType::LeftSemi || cur->join_type == JoinType::LeftAnti;
-        const bool right_semi_anti =
-            cur->join_type == JoinType::RightSemi || cur->join_type == JoinType::RightAnti;
-        if (cur->left && !right_semi_anti) stk.push_back(cur->left.get());
-        if (cur->right && !left_semi_anti) stk.push_back(cur->right.get());
-      } else {
-        set.insert(cur);
-      }
-    }
-    return set;
-  };
-
-  // Precompute USING / NATURAL implied column merges bottom-up so unqualified references to
-  // merged join columns resolve cleanly without breaking genuine ambiguity errors.
-  struct ImpliedEq {
-    size_t left_leaf = 0;
-    size_t right_leaf = 0;
-    InfoSchemaCol col = InfoSchemaCol::Catalog;
-    size_t join_idx = 0;
-  };
-  std::vector<ImpliedEq> implied_eqs;
-  // For each folded column name, maps leaf index -> representative leaf index, kHidden if shadowed
-  // by an outer LEFT/RIGHT USING/NATURAL, or kBlocked if merged by FULL USING/NATURAL.
-  static constexpr size_t kBlocked = SIZE_MAX;
-  static constexpr size_t kHidden = SIZE_MAX - 1;
-  std::unordered_map<std::string, std::vector<size_t>> merged_rep;
-  auto rep_for = [&](const std::string& fc, size_t leaf_idx) -> size_t {
-    auto it = merged_rep.find(fc);
-    if (it == merged_rep.end()) return leaf_idx;
-    size_t cur = it->second[leaf_idx];
-    while (cur < leaves.size() && cur != it->second[cur]) cur = it->second[cur];
-    return cur;
-  };
-  auto ensure_rep_table = [&](const std::string& fc) -> std::vector<size_t>& {
-    auto [it, inserted] = merged_rep.try_emplace(fc);
-    if (inserted) {
-      it->second.resize(leaves.size());
-      for (size_t i = 0; i < leaves.size(); ++i) it->second[i] = i;
-    }
-    return it->second;
-  };
-  for (size_t j = join_clauses.size(); j-- > 0;) {
-    const auto& jc = join_clauses[j];
-    if (!jc.using_cols && !jc.natural) continue;
-    const auto left_set = collect_visible_subtree(jc.left_root);
-    const auto right_set = collect_visible_subtree(jc.right_root);
-    std::vector<std::string> col_names;
-    if (jc.using_cols) {
-      for (const auto& c : *jc.using_cols) col_names.push_back(detail::FoldAscii(c));
-    } else {
-      std::unordered_set<std::string> left_cols;
-      for (size_t i = 0; i < leaves.size(); ++i) {
-        if (leaves[i].is_info && left_set.contains(leaves[i].ref)) {
-          for (const auto& [name, _] : leaves[i].col_map) left_cols.insert(name);
-        }
-      }
-      for (size_t i = 0; i < leaves.size(); ++i) {
-        if (leaves[i].is_info && right_set.contains(leaves[i].ref)) {
-          for (const auto& [name, _] : leaves[i].col_map) {
-            if (left_cols.erase(name) > 0) col_names.push_back(name);
-          }
-        }
-      }
-    }
-    for (const auto& fc : col_names) {
-      auto unique_rep = [&](const std::unordered_set<const TableRefAst*>& side) -> std::optional<size_t> {
-        std::optional<size_t> found;
-        for (size_t i = 0; i < leaves.size(); ++i) {
-          if (!leaves[i].is_info || !side.contains(leaves[i].ref) || !leaves[i].col_map.contains(fc)) continue;
-          const size_t r = rep_for(fc, i);
-          if (r == kHidden) continue;
-          if (r == kBlocked) return std::nullopt;
-          if (!found) found = r;
-          else if (*found != r) return std::nullopt;
-        }
-        return found;
-      };
-      const auto l_rep = unique_rep(left_set);
-      const auto r_rep = unique_rep(right_set);
-      auto& table = ensure_rep_table(fc);
-      if (jc.join_type == JoinType::Full) {
-        for (size_t i = 0; i < leaves.size(); ++i) {
-          if (left_set.contains(leaves[i].ref) || right_set.contains(leaves[i].ref)) table[i] = kBlocked;
-        }
-      } else if (l_rep && r_rep && leaves[*l_rep].col_map.at(fc) == leaves[*r_rep].col_map.at(fc)) {
-        implied_eqs.push_back({*l_rep, *r_rep, leaves[*l_rep].col_map.at(fc), j});
-        if (jc.join_type == JoinType::Inner || jc.join_type == JoinType::Cross) {
-          table[*r_rep] = *l_rep;
-        } else if (jc.join_type == JoinType::Left || jc.join_type == JoinType::LeftSemi ||
-                   jc.join_type == JoinType::LeftAnti) {
-          for (size_t i = 0; i < leaves.size(); ++i) {
-            if (right_set.contains(leaves[i].ref)) table[i] = kHidden;
-          }
-        } else if (jc.join_type == JoinType::Right || jc.join_type == JoinType::RightSemi ||
-                   jc.join_type == JoinType::RightAnti) {
-          for (size_t i = 0; i < leaves.size(); ++i) {
-            if (left_set.contains(leaves[i].ref)) table[i] = kHidden;
-          }
-        }
-      }
-    }
-  }
-
   struct MatchedCol {
     size_t leaf_idx = 0;
     InfoSchemaCol col = InfoSchemaCol::Catalog;
-    bool lowered = false;
   };
-  auto match_col = [&](const ExprAst& expr, const std::unordered_set<const TableRefAst*>* left_set,
-                       const std::unordered_set<const TableRefAst*>* right_set,
-                       bool is_where) -> std::optional<MatchedCol> {
-    const ExprAst* col_expr = &expr;
-    bool lowered = false;
-    if (expr.kind == ExprKind::Call && expr.args.size() == 1 &&
-        detail::FoldAscii(expr.text) == "lower" && !expr.window && !expr.filter) {
-      col_expr = &expr.args[0];
-      lowered = true;
-    }
-    if (col_expr->kind != ExprKind::Column) return std::nullopt;
-    auto in_scope = [&](size_t i) -> bool {
-      if (is_where) return leaves[i].in_where_scope;
-      return (left_set && left_set->contains(leaves[i].ref)) ||
-             (right_set && right_set->contains(leaves[i].ref));
-    };
-    const auto fc = detail::FoldAscii(col_expr->text);
+  auto match_col = [&](const ExprAst& expr) -> std::optional<MatchedCol> {
+    if (expr.kind != ExprKind::Column) return std::nullopt;
+    const auto fc = detail::FoldAscii(expr.text);
     size_t found = leaves.size();
-    if (!col_expr->qualifier.empty()) {
-      const auto fq = detail::FoldAscii(col_expr->qualifier);
+    if (expr.qualifier.empty()) {
+      if (leaves.size() != 1 || !leaves[0].visible || !leaves[0].is_info || !leaves[0].eligible) {
+        return std::nullopt;
+      }
+      found = 0;
+    } else {
+      const auto fq = detail::FoldAscii(expr.qualifier);
       size_t hits = 0;
       for (size_t i = 0; i < leaves.size(); ++i) {
-        if (in_scope(i) && leaves[i].folded_qual == fq) {
+        if (leaves[i].visible && leaves[i].folded_qual == fq) {
           found = i;
           ++hits;
         }
       }
-      if (hits != 1 || !leaves[found].is_info) return std::nullopt;
-    } else {
-      std::optional<size_t> unique_rep;
-      for (size_t i = 0; i < leaves.size(); ++i) {
-        if (!in_scope(i) || !leaves[i].is_info || !leaves[i].col_map.contains(fc)) continue;
-        const size_t r = is_where ? rep_for(fc, i) : i;
-        if (r == kHidden) continue;
-        if (r == kBlocked) return std::nullopt;
-        if (!unique_rep) unique_rep = r;
-        else if (*unique_rep != r) return std::nullopt;
-      }
-      if (!unique_rep) return std::nullopt;
-      found = *unique_rep;
+      if (hits != 1 || !leaves[found].is_info || !leaves[found].eligible) return std::nullopt;
     }
     const auto it = leaves[found].col_map.find(fc);
     if (it == leaves[found].col_map.end()) return std::nullopt;
-    if (lowered && it->second != InfoSchemaCol::Catalog) return std::nullopt;
-    return MatchedCol{found, it->second, lowered};
+    return MatchedCol{found, it->second};
   };
 
   std::vector<InformationSchemaHint> hints(leaves.size());
-  std::vector<bool> where_null_rejected(leaves.size(), false);
-  struct EqEdge {
-    size_t from_leaf;
-    size_t to_leaf;
-    InfoSchemaCol col;
-  };
-  std::vector<EqEdge> eq_edges;
-
-  auto can_push_at_depth = [&](size_t leaf_idx, int clause_depth) -> bool {
-    return clause_depth >= leaves[leaf_idx].deepest_asof_right_depth;
-  };
-
-  auto add_cross_join_edge = [&](size_t left_leaf, size_t right_leaf, InfoSchemaCol col,
-                                 const std::unordered_set<const TableRefAst*>& left_set,
-                                 const std::unordered_set<const TableRefAst*>& right_set,
-                                 JoinType on_join_type, bool on_asof, int clause_depth) {
-    auto any_where_rejected = [&](const std::unordered_set<const TableRefAst*>& set) {
-      for (size_t i = 0; i < leaves.size(); ++i) {
-        if (where_null_rejected[i] && set.contains(leaves[i].ref)) return true;
-      }
-      return false;
-    };
-    const bool left_rejected = any_where_rejected(left_set);
-    const bool right_rejected = any_where_rejected(right_set);
-    bool prop_l_to_r = false;
-    bool prop_r_to_l = false;
-    switch (on_join_type) {
-      case JoinType::Inner:
-      case JoinType::Cross:
-        prop_l_to_r = true;
-        prop_r_to_l = !on_asof;
-        break;
-      case JoinType::Left:
-        prop_l_to_r = true;
-        prop_r_to_l = !on_asof && right_rejected;
-        break;
-      case JoinType::Right:
-        prop_r_to_l = true;
-        prop_l_to_r = left_rejected;
-        break;
-      case JoinType::Full:
-        prop_l_to_r = left_rejected;
-        prop_r_to_l = right_rejected;
-        break;
-      case JoinType::LeftSemi:
-        prop_l_to_r = true;
-        prop_r_to_l = !on_asof;
-        break;
-      case JoinType::LeftAnti:
-        prop_l_to_r = true;
-        break;
-      case JoinType::RightSemi:
-        prop_r_to_l = true;
-        prop_l_to_r = true;
-        break;
-      case JoinType::RightAnti:
-        prop_r_to_l = true;
-        break;
-    }
-    if (prop_l_to_r && can_push_at_depth(right_leaf, clause_depth)) {
-      eq_edges.push_back({left_leaf, right_leaf, col});
-    }
-    if (prop_r_to_l && can_push_at_depth(left_leaf, clause_depth)) {
-      eq_edges.push_back({right_leaf, left_leaf, col});
-    }
-  };
-
-  // Returns true only when `conj` is completely satisfied by exact pushed catalog/schema/table
-  // predicates (used to decide whether LIMIT early-stop `max_rows` is sound).
-  auto process_conjunct = [&](const ExprAst& conj, bool is_where,
-                              const std::unordered_set<const TableRefAst*>* left_set,
-                              const std::unordered_set<const TableRefAst*>* right_set,
-                              JoinType on_join_type, bool on_asof, int clause_depth) -> bool {
-    auto allow_const = [&](size_t leaf_idx) -> bool {
-      if (!can_push_at_depth(leaf_idx, clause_depth)) return false;
-      if (is_where) return leaves[leaf_idx].in_where_scope;
-      const bool in_left = left_set && left_set->contains(leaves[leaf_idx].ref);
-      const bool in_right = right_set && right_set->contains(leaves[leaf_idx].ref);
-      switch (on_join_type) {
-        case JoinType::Inner:
-        case JoinType::Cross:
-        case JoinType::LeftSemi:
-        case JoinType::RightSemi:
-          return in_left || in_right;
-        case JoinType::Left:
-        case JoinType::LeftAnti:
-          return in_right;
-        case JoinType::Right:
-        case JoinType::RightAnti:
-          return in_left;
-        case JoinType::Full:
-          return false;
-      }
-      return false;
-    };
+  bool all_where_exact = true;
+  for (const ExprAst* c : where_conjuncts) {
+    const ExprAst& conj = *c;
+    bool exact = false;
     if (conj.kind == ExprKind::Binary && conj.text == "=" && conj.args.size() == 2) {
-      const auto lhs = match_col(conj.args[0], left_set, right_set, is_where);
-      const auto rhs = match_col(conj.args[1], left_set, right_set, is_where);
+      const auto lhs = match_col(conj.args[0]);
+      const auto rhs = match_col(conj.args[1]);
       const auto lhs_text = ExtractConstText(st, conj.args[0]);
       const auto rhs_text = ExtractConstText(st, conj.args[1]);
       const bool lhs_null = IsNullLiteralOrParam(st, conj.args[0]);
       const bool rhs_null = IsNullLiteralOrParam(st, conj.args[1]);
-      auto apply_const = [&](const MatchedCol& mc, const std::string& val) -> bool {
-        if (is_where && leaves[mc.leaf_idx].in_where_scope && can_push_at_depth(mc.leaf_idx, -1)) {
-          where_null_rejected[mc.leaf_idx] = true;
-        }
-        if (!allow_const(mc.leaf_idx)) return false;
+      auto apply_const = [&](const MatchedCol& mc, const std::string& val) {
         auto& h = hints[mc.leaf_idx];
-        if (mc.col == InfoSchemaCol::Catalog) {
-          IntersectCatalogHint(h, {val}, mc.lowered);
-          return !mc.lowered;
-        }
-        if (mc.col == InfoSchemaCol::Schema) {
-          IntersectExactStringHint(h, h.schema, val);
-          return true;
-        }
-        IntersectExactStringHint(h, h.table, val);
-        return true;
+        if (mc.col == InfoSchemaCol::Catalog) IntersectCatalogHint(h, {val});
+        else if (mc.col == InfoSchemaCol::Schema) IntersectExactStringHint(h, h.schema, val);
+        else IntersectExactStringHint(h, h.table, val);
       };
-      auto apply_null = [&](const MatchedCol& mc) -> bool {
-        if (is_where && leaves[mc.leaf_idx].in_where_scope && can_push_at_depth(mc.leaf_idx, -1)) {
-          where_null_rejected[mc.leaf_idx] = true;
+      if (lhs && rhs_text) {
+        apply_const(*lhs, *rhs_text);
+        exact = true;
+      } else if (rhs && lhs_text) {
+        apply_const(*rhs, *lhs_text);
+        exact = true;
+      } else if ((lhs && rhs_null) || (rhs && lhs_null)) {
+        hints[(lhs ? *lhs : *rhs).leaf_idx].unsatisfiable = true;
+        exact = true;
+      }
+    } else if (conj.kind == ExprKind::InList && !conj.flag && !conj.args.empty()) {
+      if (const auto lhs = match_col(conj.args[0]); lhs && lhs->col == InfoSchemaCol::Catalog) {
+        std::vector<std::string> vals;
+        bool all_const = true;
+        for (size_t i = 1; i < conj.args.size(); ++i) {
+          if (IsNullLiteralOrParam(st, conj.args[i])) continue;
+          auto t = ExtractConstText(st, conj.args[i]);
+          if (!t) {
+            all_const = false;
+            break;
+          }
+          vals.push_back(std::move(*t));
         }
-        if (!allow_const(mc.leaf_idx)) return false;
-        hints[mc.leaf_idx].unsatisfiable = true;
-        return true;
-      };
-      if (lhs && rhs_text) return apply_const(*lhs, *rhs_text);
-      if (rhs && lhs_text) return apply_const(*rhs, *lhs_text);
-      if (lhs && rhs_null) return apply_null(*lhs);
-      if (rhs && lhs_null) return apply_null(*rhs);
-      if (lhs && rhs && !lhs->lowered && !rhs->lowered && lhs->col == rhs->col && lhs->leaf_idx != rhs->leaf_idx) {
-        if (is_where) {
-          const bool l_ok = leaves[lhs->leaf_idx].in_where_scope && can_push_at_depth(lhs->leaf_idx, -1);
-          const bool r_ok = leaves[rhs->leaf_idx].in_where_scope && can_push_at_depth(rhs->leaf_idx, -1);
-          if (l_ok && r_ok) {
-            where_null_rejected[lhs->leaf_idx] = true;
-            where_null_rejected[rhs->leaf_idx] = true;
-          }
-          if (r_ok) eq_edges.push_back({lhs->leaf_idx, rhs->leaf_idx, lhs->col});
-          if (l_ok) eq_edges.push_back({rhs->leaf_idx, lhs->leaf_idx, lhs->col});
-        } else if (left_set && right_set) {
-          const bool l_in_left = left_set->contains(leaves[lhs->leaf_idx].ref);
-          const bool r_in_right = right_set->contains(leaves[rhs->leaf_idx].ref);
-          const bool r_in_left = left_set->contains(leaves[rhs->leaf_idx].ref);
-          const bool l_in_right = right_set->contains(leaves[lhs->leaf_idx].ref);
-          const bool cross = (l_in_left && r_in_right) || (r_in_left && l_in_right);
-          if (!cross) {
-            if (allow_const(rhs->leaf_idx)) eq_edges.push_back({lhs->leaf_idx, rhs->leaf_idx, lhs->col});
-            if (allow_const(lhs->leaf_idx)) eq_edges.push_back({rhs->leaf_idx, lhs->leaf_idx, lhs->col});
-            return false;
-          }
-          const size_t left_leaf = l_in_left ? lhs->leaf_idx : rhs->leaf_idx;
-          const size_t right_leaf = l_in_left ? rhs->leaf_idx : lhs->leaf_idx;
-          add_cross_join_edge(left_leaf, right_leaf, lhs->col, *left_set, *right_set, on_join_type, on_asof,
-                              clause_depth);
+        if (all_const) {
+          IntersectCatalogHint(hints[lhs->leaf_idx], std::move(vals));
+          exact = true;
         }
       }
-      return false;
     }
-    if (conj.kind == ExprKind::InList && !conj.flag && !conj.args.empty()) {
-      const auto lhs = match_col(conj.args[0], left_set, right_set, is_where);
-      if (!lhs || lhs->col != InfoSchemaCol::Catalog) return false;
-      if (is_where && leaves[lhs->leaf_idx].in_where_scope && can_push_at_depth(lhs->leaf_idx, -1)) {
-        where_null_rejected[lhs->leaf_idx] = true;
-      }
-      if (!allow_const(lhs->leaf_idx)) return false;
-      std::vector<std::string> vals;
-      for (size_t i = 1; i < conj.args.size(); ++i) {
-        if (IsNullLiteralOrParam(st, conj.args[i])) continue;
-        auto t = ExtractConstText(st, conj.args[i]);
-        if (!t) return false;
-        vals.push_back(std::move(*t));
-      }
-      IntersectCatalogHint(hints[lhs->leaf_idx], std::move(vals), lhs->lowered);
-      return !lhs->lowered;
-    }
-    return false;
-  };
-
-  bool all_where_exact = true;
-  for (const ExprAst* c : where_conjuncts) {
-    if (!process_conjunct(*c, /*is_where=*/true, nullptr, nullptr, JoinType::Inner, false, -1)) {
-      all_where_exact = false;
-    }
-  }
-  for (const auto& jc : join_clauses) {
-    if (!jc.on_expr) continue;
-    const auto left_set = collect_visible_subtree(jc.left_root);
-    const auto right_set = collect_visible_subtree(jc.right_root);
-    std::vector<const ExprAst*> ocs;
-    SplitConjuncts(*jc.on_expr, ocs);
-    for (const ExprAst* c : ocs) {
-      (void)process_conjunct(*c, /*is_where=*/false, &left_set, &right_set, jc.join_type, jc.asof, jc.depth);
-    }
-  }
-  for (const auto& ie : implied_eqs) {
-    const auto& jc = join_clauses[ie.join_idx];
-    const auto left_set = collect_visible_subtree(jc.left_root);
-    const auto right_set = collect_visible_subtree(jc.right_root);
-    add_cross_join_edge(ie.left_leaf, ie.right_leaf, ie.col, left_set, right_set, jc.join_type, jc.asof, jc.depth);
-  }
-
-  // Propagate equalities across joined information_schema.* leaves.
-  for (size_t iter = 0; iter < leaves.size() && !eq_edges.empty(); ++iter) {
-    for (const auto& edge : eq_edges) {
-      MergeHintInto(hints[edge.to_leaf], hints[edge.from_leaf], edge.col);
-    }
+    if (!exact) all_where_exact = false;
   }
 
   // Compute exact early-stop row cap for simple single-table LIMIT/OFFSET scans.
@@ -4262,13 +3898,13 @@ void InfoSchemaHintsScope::Init(const TableRefAst& from, const std::vector<const
       all_where_exact && order_by->empty() && !sel->distinct && sel->distinct_on.empty() &&
       sel->group_by.empty() && !sel->group_by_all && sel->grouping_sets.empty() &&
       !sel->having && !sel->qualify && sel->windows.empty() &&
-      *limit <= std::numeric_limits<uint64_t>::max() - offset) {
+      (*limit == 0 || *limit <= std::numeric_limits<uint64_t>::max() - offset)) {
     const bool simple_items = std::ranges::all_of(sel->items, [](const SelectItemAst& item) {
       return !ContainsAggregate(item.expr) && !ContainsWindow(item.expr) && !ContainsUnnest(item.expr) &&
              !AnyPart(item.expr, [](const ExprAst& part) { return part.subquery != nullptr; });
     });
     if (simple_items) {
-      hints[0].max_rows = offset + *limit;
+      hints[0].max_rows = *limit == 0 ? 0 : offset + *limit;
     }
   }
 

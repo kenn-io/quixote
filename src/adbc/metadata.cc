@@ -9,6 +9,7 @@
 #include "active_statement.h"
 #include "nanoarrow/nanoarrow.h"
 #include "sql/catalog.h"
+#include "stack_guard.h"
 #include "utf8_check.h"
 
 #ifndef QUIXOTE_ADBC_VERSION
@@ -450,6 +451,7 @@ void GetObjects(const Session& session, const ObjectFilter& filter, ArrowArraySt
 
       auto acquire_read = [&](const std::shared_ptr<Catalog>& catalog,
                               const std::string& shown) -> detail::CatalogRead& {
+        detail::CheckStack();  // The host can run another statement or GetObjects call.
         auto& list = reads->catalogs;
         if (const auto known = std::ranges::find(list, catalog, &detail::CatalogRead::catalog);
             known != list.end()) {
@@ -546,6 +548,7 @@ void GetObjects(const Session& session, const ObjectFilter& filter, ArrowArraySt
         CatalogTransaction* const tx = read.transaction.get();
 
         auto run_listing = [&](const auto& fn) {
+          detail::CheckStack();  // The host can run another statement or GetObjects call while listing.
           struct ListingGuard {
             bool& flag;
             explicit ListingGuard(bool& f) : flag(f) { flag = true; }

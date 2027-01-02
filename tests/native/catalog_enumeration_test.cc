@@ -24,6 +24,7 @@
 #include "quixote/query.h"
 #include "quixote/sql.h"
 #include "runtime_factory.h"
+#include "small_stack.h"
 #include "sql/ast.h"
 
 #ifdef QUIXOTE_TEST_ADBC
@@ -416,29 +417,26 @@ void FilterRoutingAndOfflineIsolation() {
     (void)lake->TakeCalls();
   }
 
-  // 5b. IN-list and lower() routing skip failing catalog.
+  // 5b. Direct IN-list routing skips failing catalog.
   {
     auto tbl = session.Execute(
         "SELECT table_name FROM information_schema.tables "
         "WHERE table_catalog IN ('lake') AND table_schema = 'sales' ORDER BY table_name").table.value();
     CHECK(Strings(tbl, 0) == (std::vector<std::string>{"orders", "summary"}));
-    auto tbl2 = session.Execute(
-        "SELECT table_name FROM information_schema.tables "
-        "WHERE lower(table_catalog) = 'lake' AND table_schema = 'sales' ORDER BY table_name").table.value();
-    CHECK(Strings(tbl2, 0) == (std::vector<std::string>{"orders", "summary"}));
     CHECK(failing->calls == 0);
     CHECK(offline->calls == 0);
     (void)lake->TakeCalls();
   }
 
-  // 5c. LEFT JOIN propagates table_catalog = 'lake' to the right side via ON without calling failing.
+  // 5c. Explicit WHERE filters on both aliases of an INNER JOIN skip failing catalog.
   {
     auto tbl = session.Execute(
         "SELECT t.table_name, c.column_name "
         "FROM information_schema.tables t "
-        "LEFT JOIN information_schema.columns c "
+        "JOIN information_schema.columns c "
         "  ON t.table_catalog = c.table_catalog AND t.table_schema = c.table_schema AND t.table_name = c.table_name "
         "WHERE t.table_catalog = 'lake' AND t.table_schema = 'sales' AND t.table_name = 'orders' "
+        "  AND c.table_catalog = 'lake' AND c.table_schema = 'sales' AND c.table_name = 'orders' "
         "ORDER BY c.ordinal_position").table.value();
     CHECK(Strings(tbl, 0) == (std::vector<std::string>{"orders", "orders"}));
     CHECK(Strings(tbl, 1) == (std::vector<std::string>{"id", "total"}));
@@ -512,7 +510,7 @@ void StatementSnapshotConsistency() {
   session.RegisterCatalog("failing", failing);
 
   // Join information_schema.tables and information_schema.columns on lake.
-  // Transitive equality must route BOTH tables and columns only to lake (failing untouched),
+  // Explicit WHERE filters on both aliases route only to lake (failing untouched),
   // BeginStatement must be called ONCE, and both sides must describe version 1 (old_col, not new_col)!
   auto tbl = session.Execute(
       "SELECT t.table_name, c.column_name "
@@ -521,7 +519,8 @@ void StatementSnapshotConsistency() {
       "  ON t.table_catalog = c.table_catalog "
       " AND t.table_schema = c.table_schema "
       " AND t.table_name = c.table_name "
-      "WHERE t.table_catalog = 'lake' AND t.table_schema = 'sales'").table.value();
+      "WHERE t.table_catalog = 'lake' AND t.table_schema = 'sales' "
+      "  AND c.table_catalog = 'lake' AND c.table_schema = 'sales'").table.value();
   CHECK(Strings(tbl, 0) == (std::vector<std::string>{"orders"}));
   CHECK(Strings(tbl, 1) == (std::vector<std::string>{"old_col"}));
   CHECK(failing->calls == 0);
@@ -570,13 +569,20 @@ void BatchedEarlyStop() {
   CHECK(Values(cnt, 0) == (std::vector<Cell>{int64_t{20}}));
   CHECK(lake->emitted_batches == 10);
 
-  // LIMIT 0 returns 0 rows without calling BeginStatement or ListTables.
+  // LIMIT 0 (with or without OFFSET) returns 0 rows without calling BeginStatement or ListTables.
   lake->begin_calls = 0;
   lake->emitted_batches = 0;
   auto zero = session.Execute(
       "SELECT table_name FROM information_schema.tables "
       "WHERE table_catalog = 'lake' LIMIT 0").table.value();
   CHECK(zero.num_rows() == 0);
+  CHECK(lake->begin_calls == 0);
+  CHECK(lake->emitted_batches == 0);
+
+  auto zero_off = session.Execute(
+      "SELECT table_name FROM information_schema.tables "
+      "WHERE table_catalog = 'lake' LIMIT 0 OFFSET 5").table.value();
+  CHECK(zero_off.num_rows() == 0);
   CHECK(lake->begin_calls == 0);
   CHECK(lake->emitted_batches == 0);
 }
@@ -746,8 +752,127 @@ void UnicodeCaseAndJoinRoutingEdgeCases() {
   session.RegisterCatalog("Ä", ecole);
   session.RegisterCatalog("failing", failing);
 
-  // 1. Unicode lower(table_catalog) equality and IN routing find 'École' and 'Ä' without calling failing.
+  // 1. Direct WHERE equality and IN routing find 'École' and 'Ä' without calling failing.
   {
+    auto t1 = session.Execute(
+        "SELECT table_name FROM information_schema.tables "
+        "WHERE table_catalog = 'École' ORDER BY table_name").table.value();
+    CHECK(Strings(t1, 0) == (std::vector<std::string>{"A", "B"}));
+    auto t2 = session.Execute(
+        "SELECT table_name FROM information_schema.tables "
+        "WHERE table_catalog IN ('École', 'Ä') ORDER BY table_catalog, table_name").table.value();
+    CHECK(Strings(t2, 0) == (std::vector<std::string>{"A", "B", "A", "B"}));
+    auto sch = session.Execute(
+        "SELECT schema_name FROM information_schema.schemata "
+        "WHERE catalog_name = 'École' ORDER BY schema_name").table.value();
+    CHECK(Strings(sch, 0) == (std::vector<std::string>{"Sales", "sales"}));
+    CHECK(failing->calls == 0);
+  }
+
+  // 2. Non-direct conditions (such as lower(), ON-only, or USING) list all opted-in catalogs,
+  // so a failing catalog surfaces its error as documented.
+  {
+    (void)ExpectError([&] {
+      (void)session.Execute(
+          "SELECT table_name FROM information_schema.tables WHERE lower(table_catalog) = 'école'");
+    }, ErrorCode::Internal);
+    CHECK(failing->calls > 0);
+    failing->calls = 0;
+
+    (void)ExpectError([&] {
+      (void)session.Execute(
+          "SELECT t.table_name FROM information_schema.tables t "
+          "JOIN information_schema.columns c "
+          "  ON t.table_catalog = c.table_catalog AND t.table_name = c.table_name "
+          "WHERE t.table_catalog = 'École'");
+    }, ErrorCode::Internal);
+    CHECK(failing->calls > 0);
+    failing->calls = 0;
+  }
+
+  // 3. Direct qualified WHERE on eligible join aliases, EXISTS, and NULL equalities skip failing.
+  {
+    auto both = session.Execute(
+        "SELECT t.table_name, c.column_name FROM information_schema.tables t "
+        "JOIN information_schema.columns c "
+        "  ON t.table_catalog = c.table_catalog AND t.table_name = c.table_name "
+        "WHERE t.table_catalog = 'École' AND c.table_catalog = 'École' "
+        "ORDER BY t.table_name, c.column_name").table.value();
+    CHECK(Strings(both, 0) == (std::vector<std::string>{"A", "B", "B"}));
+    CHECK(Strings(both, 1) == (std::vector<std::string>{"c1", "c1", "c2"}));
+
+    auto ex1 = session.Execute(
+        "SELECT 1 AS hit WHERE EXISTS ("
+        "  SELECT 1 FROM information_schema.tables WHERE table_catalog = 'École' AND table_name = 'A'"
+        ")").table.value();
+    CHECK(ex1.num_rows() == 1);
+    auto ex2 = session.Execute(
+        "SELECT v.name FROM (VALUES ('A'), ('Z')) AS v(name) WHERE EXISTS ("
+        "  SELECT 1 FROM information_schema.tables t "
+        "  WHERE t.table_catalog = 'École' AND t.table_name = v.name"
+        ")").table.value();
+    CHECK(Strings(ex2, 0) == (std::vector<std::string>{"A"}));
+
+    auto n1 = session.Execute(
+        "SELECT table_name FROM information_schema.tables WHERE table_catalog = NULL").table.value();
+    CHECK(n1.num_rows() == 0);
+    auto n2 = session.Execute(
+        "SELECT table_name FROM information_schema.tables WHERE table_catalog = $1",
+        {Value::Null(Type::Utf8)}).table.value();
+    CHECK(n2.num_rows() == 0);
+    auto n3 = session.Execute(
+        "SELECT l.table_name FROM information_schema.tables l "
+        "LEFT JOIN (VALUES ('x')) AS r(v) ON false "
+        "WHERE l.table_catalog = 'École' ORDER BY l.table_name").table.value();
+    CHECK(Strings(n3, 0) == (std::vector<std::string>{"A", "B"}));
+
+    session.Execute("CREATE TABLE tag_map(name VARCHAR, tag VARCHAR)");
+    session.Execute("INSERT INTO tag_map VALUES ('A', 'alpha'), ('B', 'beta')");
+    auto joined = session.Execute(
+        "SELECT t.table_name, tag_map.tag FROM information_schema.tables t "
+        "JOIN tag_map ON t.table_name = tag_map.name "
+        "WHERE t.table_catalog = 'École' ORDER BY t.table_name").table.value();
+    CHECK(Strings(joined, 0) == (std::vector<std::string>{"A", "B"}));
+    CHECK(Strings(joined, 1) == (std::vector<std::string>{"alpha", "beta"}));
+
+    auto semi = session.Execute(
+        "SELECT t.table_name FROM information_schema.tables t "
+        "LEFT SEMI JOIN tag_map ON t.table_name = tag_map.name "
+        "WHERE t.table_catalog = 'École' ORDER BY t.table_name").table.value();
+    CHECK(Strings(semi, 0) == (std::vector<std::string>{"A", "B"}));
+
+    auto anti = session.Execute(
+        "SELECT t.table_name FROM information_schema.tables t "
+        "LEFT ANTI JOIN (VALUES ('B')) AS skip(name) ON t.table_name = skip.name "
+        "WHERE t.table_catalog = 'École'").table.value();
+    CHECK(Strings(anti, 0) == (std::vector<std::string>{"A"}));
+
+    CHECK(failing->calls == 0);
+
+    session.Execute("CREATE TEMP TABLE ins_target AS SELECT * FROM information_schema.tables WHERE table_catalog = NULL");
+    const int ecole_before = ecole->begin_calls.load();
+    auto ins_ast = sql::ParseStatement(
+        "INSERT INTO ins_target SELECT * FROM information_schema.tables WHERE table_catalog = $1");
+    auto inferred = sql::PlanForTypes(session, ins_ast, {}, {});
+    CHECK(inferred.size() == 1 && inferred[0].has_value() && *inferred[0] == Type::Utf8);
+    sql::ValidateStatement(session, ins_ast);
+    CHECK(ecole->begin_calls == ecole_before);
+    CHECK(failing->calls == 0);
+  }
+
+  // 4. Without failing registered, ambiguity errors, Unicode lower(), ASOF, nested USING,
+  // and NATURAL joins return exact results.
+  session.UnregisterCatalog("failing");
+  {
+    session.Execute("CREATE TABLE dup_cat(table_catalog VARCHAR)");
+    session.Execute("INSERT INTO dup_cat VALUES ('École')");
+    const auto ambig = ExpectError([&] {
+      (void)session.Execute(
+          "SELECT table_name FROM information_schema.tables "
+          "JOIN dup_cat ON true WHERE table_catalog = 'École'");
+    }, ErrorCode::Invalid);
+    CHECK(ambig.find("ambiguous") != std::string::npos);
+
     auto t1 = session.Execute(
         "SELECT table_name FROM information_schema.tables "
         "WHERE lower(table_catalog) = 'école' ORDER BY table_name").table.value();
@@ -764,173 +889,108 @@ void UnicodeCaseAndJoinRoutingEdgeCases() {
         "SELECT table_name FROM information_schema.tables "
         "WHERE lower(table_catalog) = 'ÉCOLE'").table.value();
     CHECK(t3.num_rows() == 0);
-    CHECK(failing->calls == 0);
-  }
 
-  // 2. Unfiltered schemata preserves external schemas differing only in case ('Sales' and 'sales').
-  {
-    auto sch = session.Execute(
-        "SELECT schema_name FROM information_schema.schemata "
-        "WHERE catalog_name = 'École' ORDER BY schema_name").table.value();
-    CHECK(Strings(sch, 0) == (std::vector<std::string>{"Sales", "sales"}));
-    CHECK(failing->calls == 0);
-  }
-
-  // 3. ASOF JOIN must not push WHERE or later JOIN ON filters on the right-hand table before selection.
-  {
-    // A has ordinal 1, B has ordinals 1 and 2. For left ordinal 2, B (ordinal 2) is nearest and
-    // must be rejected by WHERE c.table_name = 'A', yielding 0 rows (not falling back to A).
-    auto res = session.Execute(
+    // ASOF JOIN right side must never be pruned by WHERE or a later JOIN ON.
+    auto asof1 = session.Execute(
         "SELECT c.table_name, c.ordinal_position "
         "FROM (VALUES ('École', 2)) AS l(cat, ord) "
         "ASOF JOIN information_schema.columns c "
-        "  ON l.cat = c.table_catalog AND c.table_catalog = 'École' AND l.ord >= c.ordinal_position "
+        "  ON l.cat = c.table_catalog AND l.ord >= c.ordinal_position "
         "WHERE c.table_name = 'A'").table.value();
-    CHECK(res.num_rows() == 0);
-    // A later JOIN ON filter after an ASOF JOIN must also not prune B before nearest-match selection.
-    auto res_later = session.Execute(
+    CHECK(asof1.num_rows() == 0);
+
+    auto asof2 = session.Execute(
         "SELECT c.table_name, c.ordinal_position "
         "FROM ((VALUES ('École', 2)) AS l(cat, ord) "
         "  ASOF JOIN information_schema.columns c "
-        "    ON l.cat = c.table_catalog AND c.table_catalog = 'École' AND l.ord >= c.ordinal_position) "
+        "    ON l.cat = c.table_catalog AND l.ord >= c.ordinal_position) "
         "JOIN (VALUES ('A')) AS d(name) ON c.table_name = d.name AND c.table_name = 'A'").table.value();
-    CHECK(res_later.num_rows() == 0);
-    // Propagating l.table_catalog = 'École' across ON skips failing while still not pushing WHERE c.table_name = 'A'.
-    auto res2 = session.Execute(
-        "SELECT c.table_name, c.ordinal_position "
-        "FROM information_schema.columns l "
-        "ASOF JOIN information_schema.columns c "
-        "  ON l.table_catalog = c.table_catalog AND l.ordinal_position + 1 >= c.ordinal_position "
-        "WHERE l.table_catalog = 'École' AND l.table_name = 'A' AND c.table_name = 'A'").table.value();
-    CHECK(res2.num_rows() == 0);
-    CHECK(failing->calls == 0);
-  }
+    CHECK(asof2.num_rows() == 0);
 
-  // 3b. USING and NATURAL joins propagate filters (qualified and unqualified) and preserve ambiguity.
-  {
+    // Nested LEFT JOIN USING mixing a local relation and information_schema preserves local rows.
+    auto nested_using = session.Execute(
+        "SELECT table_catalog, t.table_name, c.column_name "
+        "FROM ((VALUES ('local_only', 's', 't')) AS v(table_catalog, table_schema, table_name) "
+        "  LEFT JOIN information_schema.tables t USING (table_catalog)) "
+        "LEFT JOIN information_schema.columns c USING (table_catalog) "
+        "WHERE table_catalog = 'local_only'").table.value();
+    CHECK(nested_using.num_rows() == 1);
+    CHECK(Strings(nested_using, 0) == (std::vector<std::string>{"local_only"}));
+
     auto u1 = session.Execute(
         "SELECT table_name, column_name FROM information_schema.tables "
         "JOIN information_schema.columns USING (table_catalog, table_schema, table_name) "
         "WHERE table_catalog = 'École' ORDER BY table_name, column_name").table.value();
     CHECK(Strings(u1, 0) == (std::vector<std::string>{"A", "B", "B"}));
     auto u2 = session.Execute(
-        "SELECT t.table_name, c.column_name FROM information_schema.tables t "
-        "LEFT JOIN information_schema.columns c USING (table_catalog, table_schema, table_name) "
-        "WHERE table_catalog = 'École' ORDER BY t.table_name, c.column_name").table.value();
-    CHECK(Strings(u2, 0) == (std::vector<std::string>{"A", "B", "B"}));
-    auto u3 = session.Execute(
         "SELECT table_name, column_name FROM information_schema.tables "
         "NATURAL JOIN information_schema.columns "
         "WHERE table_catalog = 'École' ORDER BY table_name, column_name").table.value();
-    CHECK(Strings(u3, 0) == (std::vector<std::string>{"A", "B", "B"}));
-    CHECK(failing->calls == 0);
+    CHECK(Strings(u2, 0) == (std::vector<std::string>{"A", "B", "B"}));
   }
+}
 
-  // 3c. EXISTS and correlated subqueries preserve catalog filters without calling failing.
-  {
-    auto ex1 = session.Execute(
-        "SELECT 1 AS hit WHERE EXISTS ("
-        "  SELECT 1 FROM information_schema.tables WHERE table_catalog = 'École' AND table_name = 'A'"
-        ")").table.value();
-    CHECK(ex1.num_rows() == 1);
-    auto ex2 = session.Execute(
-        "SELECT v.name FROM (VALUES ('A'), ('Z')) AS v(name) WHERE EXISTS ("
-        "  SELECT 1 FROM information_schema.tables t "
-        "  WHERE t.table_catalog = 'École' AND t.table_name = v.name"
-        ")").table.value();
-    CHECK(Strings(ex2, 0) == (std::vector<std::string>{"A"}));
-    CHECK(failing->calls == 0);
+void NestedListingStackLimit() {
+  auto rt = MakeTestRuntime({2, 2, 64 << 20});
+  Session session(rt, 16 << 20);
+
+  struct ChainCatalog : Catalog {
+    std::string next_name;
+    bool SupportsListing() const noexcept override { return true; }
+    std::optional<Query> ResolveTable(const BindContext&, const TableName&) override { return std::nullopt; }
+    void ListTables(const BindContext& ctx, const CatalogListFilter&,
+                    const std::function<bool(std::span<const CatalogTableInfo>)>&) override {
+      (void)ctx.session().Sql("SHOW TABLES FROM " + next_name).Collect();
+    }
+  };
+  constexpr int kChain = 1000;
+  for (int i = 0; i < kChain; ++i) {
+    auto cat = std::make_shared<ChainCatalog>();
+    cat->next_name = "chain_" + std::to_string((i + 1) % kChain);
+    session.RegisterCatalog("chain_" + std::to_string(i), std::move(cat));
   }
-
-  // 3d. table_catalog = NULL (literal or bound NULL parameter) skips all external catalogs while
-  // preserving outer-join preserved rows, and INSERT ... SELECT * inference skips external catalogs.
-  {
-    auto n1 = session.Execute(
-        "SELECT table_name FROM information_schema.tables WHERE table_catalog = NULL").table.value();
-    CHECK(n1.num_rows() == 0);
-    auto n2 = session.Execute(
-        "SELECT table_name FROM information_schema.tables WHERE table_catalog = $1",
-        {Value::Null(Type::Utf8)}).table.value();
-    CHECK(n2.num_rows() == 0);
-    auto n3 = session.Execute(
-        "SELECT l.table_name FROM information_schema.tables l "
-        "LEFT JOIN information_schema.columns r ON r.table_catalog = NULL "
-        "WHERE l.table_catalog = 'École' ORDER BY l.table_name").table.value();
-    CHECK(Strings(n3, 0) == (std::vector<std::string>{"A", "B"}));
-    CHECK(failing->calls == 0);
-
-    session.Execute("CREATE TEMP TABLE ins_target AS SELECT * FROM information_schema.tables WHERE table_catalog = NULL");
-    const int ecole_before = ecole->begin_calls.load();
-    auto ins_ast = sql::ParseStatement(
-        "INSERT INTO ins_target SELECT * FROM information_schema.tables WHERE table_catalog = $1");
-    auto inferred = sql::PlanForTypes(session, ins_ast, {}, {});
-    CHECK(inferred.size() == 1 && inferred[0].has_value() && *inferred[0] == Type::Utf8);
-    sql::ValidateStatement(session, ins_ast);
-    CHECK(ecole->begin_calls == ecole_before);
-    CHECK(failing->calls == 0);
-  }
-
-  // 4. Unqualified WHERE table_catalog in a multi-table join skips failing and preserves ambiguity errors.
-  {
-    session.Execute("CREATE TABLE tag_map(name VARCHAR, tag VARCHAR)");
-    session.Execute("INSERT INTO tag_map VALUES ('A', 'alpha'), ('B', 'beta')");
-    auto res = session.Execute(
-        "SELECT table_name, tag FROM information_schema.tables "
-        "JOIN tag_map ON table_name = name "
-        "WHERE table_catalog = 'École' ORDER BY table_name").table.value();
-    CHECK(Strings(res, 0) == (std::vector<std::string>{"A", "B"}));
-    CHECK(Strings(res, 1) == (std::vector<std::string>{"alpha", "beta"}));
-    CHECK(failing->calls == 0);
-
-    session.Execute("CREATE TABLE dup_cat(table_catalog VARCHAR)");
-    session.Execute("INSERT INTO dup_cat VALUES ('École')");
-    const auto ambig = ExpectError([&] {
-      (void)session.Execute(
-          "SELECT table_name FROM information_schema.tables "
-          "JOIN dup_cat ON true WHERE table_catalog = 'École'");
+  OnSmallStack([&] {
+    const auto msg = ExpectError([&] {
+      (void)session.Execute("SHOW TABLES FROM chain_0");
     }, ErrorCode::Invalid);
-    CHECK(ambig.find("ambiguous") != std::string::npos);
+    CHECK(msg.find("stack") != std::string::npos);
+  });
+
+#ifdef QUIXOTE_TEST_ADBC
+  struct AdbcChainCatalog : Catalog {
+    Session* session = nullptr;
+    std::string next_name;
+    bool SupportsListing() const noexcept override { return true; }
+    std::optional<Query> ResolveTable(const BindContext&, const TableName&) override { return std::nullopt; }
+    void ListSchemas(const BindContext&, const CatalogListFilter&,
+                     const std::function<bool(std::span<const CatalogSchemaInfo>)>&) override {
+      adbc::ObjectFilter f;
+      f.depth = ADBC_OBJECT_DEPTH_DB_SCHEMAS;
+      f.catalog = next_name;
+      ArrowArrayStream stream{};
+      adbc::GetObjects(*session, f, &stream);
+      if (stream.release) stream.release(&stream);
+    }
+  };
+  Session adbc_session(rt, 16 << 20);
+  for (int i = 0; i < kChain; ++i) {
+    auto cat = std::make_shared<AdbcChainCatalog>();
+    cat->session = &adbc_session;
+    cat->next_name = "adbc_chain_" + std::to_string((i + 1) % kChain);
+    adbc_session.RegisterCatalog("adbc_chain_" + std::to_string(i), std::move(cat));
   }
-
-  // 5. Semi/anti joins and null-rejecting WHERE on nullable outer-join inputs skip failing.
-  {
-    auto semi = session.Execute(
-        "SELECT t.table_name FROM information_schema.tables t "
-        "LEFT SEMI JOIN information_schema.columns c "
-        "  ON t.table_catalog = c.table_catalog AND t.table_name = c.table_name "
-        "WHERE t.table_catalog = 'École' ORDER BY t.table_name").table.value();
-    CHECK(Strings(semi, 0) == (std::vector<std::string>{"A", "B"}));
-
-    auto anti = session.Execute(
-        "SELECT t.table_name FROM information_schema.tables t "
-        "LEFT ANTI JOIN information_schema.columns c "
-        "  ON t.table_catalog = c.table_catalog AND t.table_name = c.table_name AND c.ordinal_position = 2 "
-        "WHERE t.table_catalog = 'École' ORDER BY t.table_name").table.value();
-    CHECK(Strings(anti, 0) == (std::vector<std::string>{"A"}));
-
-    auto rsemi = session.Execute(
-        "SELECT c.table_name FROM information_schema.tables t "
-        "RIGHT SEMI JOIN information_schema.columns c "
-        "  ON t.table_catalog = c.table_catalog AND t.table_name = c.table_name "
-        "WHERE c.table_catalog = 'École' AND c.ordinal_position = 2").table.value();
-    CHECK(Strings(rsemi, 0) == (std::vector<std::string>{"B"}));
-
-    auto ljoin_null_rej = session.Execute(
-        "SELECT t.table_name, c.column_name FROM information_schema.tables t "
-        "LEFT JOIN information_schema.columns c "
-        "  ON t.table_catalog = c.table_catalog AND t.table_name = c.table_name "
-        "WHERE c.table_catalog = 'École' AND c.ordinal_position = 2").table.value();
-    CHECK(Strings(ljoin_null_rej, 0) == (std::vector<std::string>{"B"}));
-    CHECK(Strings(ljoin_null_rej, 1) == (std::vector<std::string>{"c2"}));
-
-    auto fjoin_null_rej = session.Execute(
-        "SELECT t.table_name FROM information_schema.tables t "
-        "FULL JOIN information_schema.columns c "
-        "  ON t.table_catalog = c.table_catalog AND t.table_name = c.table_name "
-        "WHERE t.table_catalog = 'École' AND c.ordinal_position = 2").table.value();
-    CHECK(Strings(fjoin_null_rej, 0) == (std::vector<std::string>{"B"}));
-    CHECK(failing->calls == 0);
-  }
+  OnSmallStack([&] {
+    const auto msg = ExpectError([&] {
+      adbc::ObjectFilter f;
+      f.depth = ADBC_OBJECT_DEPTH_DB_SCHEMAS;
+      f.catalog = "adbc_chain_0";
+      ArrowArrayStream stream{};
+      adbc::GetObjects(adbc_session, f, &stream);
+      if (stream.release) stream.release(&stream);
+    }, ErrorCode::Invalid);
+    CHECK(msg.find("stack") != std::string::npos);
+  });
+#endif
 }
 
 void NestedRetainedCatalogReplacement() {
@@ -1369,6 +1429,10 @@ void RandomizedInfoSchemaJoinDifferential() {
   session.RegisterCatalog("Alpha", alpha);
   session.RegisterCatalog("Älpha", umlaut);
   session.Execute("CREATE TABLE local_t AS SELECT 1 AS a, 2 AS b");
+  session.Execute("CREATE TABLE local_meta(table_catalog VARCHAR, table_schema VARCHAR, table_name VARCHAR)");
+  session.Execute(
+      "INSERT INTO local_meta VALUES "
+      "('Alpha', 'Sales', 'Orders'), ('Älpha', 'Ärchiv', 'Orders'), ('local_only', 'Sales', 'Common')");
 
   // Materialize exact reference snapshots via CREATE TABLE ... AS in a separate session so
   // the copy tables themselves do not appear inside session's live information_schema.
@@ -1379,6 +1443,10 @@ void RandomizedInfoSchemaJoinDifferential() {
   ref_session.Execute("CREATE TABLE copy_schemata AS SELECT * FROM src_schemata");
   ref_session.Execute("CREATE TABLE copy_tables AS SELECT * FROM src_tables");
   ref_session.Execute("CREATE TABLE copy_columns AS SELECT * FROM src_columns");
+  ref_session.Execute("CREATE TABLE local_meta(table_catalog VARCHAR, table_schema VARCHAR, table_name VARCHAR)");
+  ref_session.Execute(
+      "INSERT INTO local_meta VALUES "
+      "('Alpha', 'Sales', 'Orders'), ('Älpha', 'Ärchiv', 'Orders'), ('local_only', 'Sales', 'Common')");
 
   int target_queries = 200;
   if (const char* env = std::getenv("QUIXOTE_INFO_SCHEMA_FUZZ_COUNT")) {
@@ -1397,12 +1465,13 @@ void RandomizedInfoSchemaJoinDifferential() {
     const char* tbl_col;  // nullptr for schemata
     bool has_ord;         // true for columns
   };
-  const RelSpec kRels[3] = {
+  const RelSpec kRels[4] = {
       {"information_schema.schemata", "copy_schemata", "catalog_name", "schema_name", nullptr, false},
       {"information_schema.tables", "copy_tables", "table_catalog", "table_schema", "table_name", false},
       {"information_schema.columns", "copy_columns", "table_catalog", "table_schema", "table_name", true},
+      {"local_meta", "local_meta", "table_catalog", "table_schema", "table_name", false},
   };
-  const std::vector<std::string> kCatVals = {"Alpha", "Älpha", "alpha", "älpha", "ÄLPHA", "quixote", "missing"};
+  const std::vector<std::string> kCatVals = {"Alpha", "Älpha", "alpha", "älpha", "ÄLPHA", "quixote", "local_only", "missing"};
   const std::vector<std::string> kSchVals = {"Sales", "sales", "Ärchiv", "main", "missing"};
   const std::vector<std::string> kTblVals = {"Orders", "Common", "Übersicht", "local_t", "missing"};
   const char* kJoinOps[] = {
@@ -1418,6 +1487,7 @@ void RandomizedInfoSchemaJoinDifferential() {
   int asof_ok = 0;
   int using_ok = 0;
   int natural_ok = 0;
+  int local_mix_ok = 0;
   int limit_ok = 0;
   int filtered_calls = 0;
   int skipped_catalog_queries = 0;
@@ -1426,7 +1496,10 @@ void RandomizedInfoSchemaJoinDifferential() {
   while (executed < target_queries && attempts < target_queries * 4) {
     ++attempts;
     const int num_rels = 2 + pick(2);  // 2 or 3 relations
-    int rel_idx[3] = {pick(3), pick(3), pick(3)};
+    int rel_idx[3] = {pick(4), pick(4), pick(4)};
+    if (rel_idx[0] == 3 && rel_idx[1] == 3 && (num_rels == 2 || rel_idx[2] == 3)) {
+      rel_idx[pick(num_rels)] = pick(3);
+    }
     const std::string alias[3] = {"t0", "t1", "t2"};
     const bool use_asof[2] = {pick(5) == 0, num_rels == 3 && pick(5) == 0};
     const bool use_using[2] = {!use_asof[0] && pick(6) == 0, num_rels == 3 && !use_asof[1] && pick(6) == 0};
@@ -1444,14 +1517,14 @@ void RandomizedInfoSchemaJoinDifferential() {
       if (right_deep) rel_idx[1] = 2;
       else rel_idx[0] = 2;
     }
-    // For USING / NATURAL, ensure both sides share table_catalog (tables/columns).
+    // For USING / NATURAL, ensure both sides share table_catalog (tables/columns/local_meta).
     if (use_using[0] || use_natural[0]) {
-      if (rel_idx[0] == 0) rel_idx[0] = 1 + pick(2);
-      if (rel_idx[1] == 0) rel_idx[1] = 1 + pick(2);
+      if (rel_idx[0] == 0) rel_idx[0] = 1 + pick(3);
+      if (rel_idx[1] == 0) rel_idx[1] = 1 + pick(3);
     }
     if (num_rels == 3 && (use_using[1] || use_natural[1])) {
-      if (rel_idx[2] == 0) rel_idx[2] = 1 + pick(2);
-      if (rel_idx[right_deep ? 1 : 0] == 0) rel_idx[right_deep ? 1 : 0] = 1 + pick(2);
+      if (rel_idx[2] == 0) rel_idx[2] = 1 + pick(3);
+      if (rel_idx[right_deep ? 1 : 0] == 0) rel_idx[right_deep ? 1 : 0] = 1 + pick(3);
     }
 
     int jtype[2] = {pick(8), pick(8)};
@@ -1625,6 +1698,7 @@ void RandomizedInfoSchemaJoinDifferential() {
     const std::string info_from = build_from(true);
     std::string copy_from = info_from;
     for (const auto& r : kRels) {
+      if (std::string_view(r.info_name) == r.copy_name) continue;
       for (size_t pos = 0; (pos = copy_from.find(r.info_name, pos)) != std::string::npos;) {
         copy_from.replace(pos, std::string(r.info_name).size(), r.copy_name);
         pos += std::string(r.copy_name).size();
@@ -1700,6 +1774,7 @@ void RandomizedInfoSchemaJoinDifferential() {
     if (use_asof[0] || (num_rels == 3 && use_asof[1])) ++asof_ok;
     if (use_using[0] || (num_rels == 3 && use_using[1])) ++using_ok;
     if (use_natural[0] || (num_rels == 3 && use_natural[1])) ++natural_ok;
+    if (rel_idx[0] == 3 || rel_idx[1] == 3 || (num_rels == 3 && rel_idx[2] == 3)) ++local_mix_ok;
     if (has_limit) ++limit_ok;
 
     auto info_rows = SerializeRows(*info_tbl);
@@ -1735,6 +1810,7 @@ void RandomizedInfoSchemaJoinDifferential() {
   CHECK(asof_ok > 0);
   CHECK(using_ok > 0);
   CHECK(natural_ok > 0);
+  CHECK(local_mix_ok > 0);
   CHECK(limit_ok > 0);
   CHECK(filtered_calls > 0);
   CHECK(skipped_catalog_queries > 0);
@@ -1742,7 +1818,8 @@ void RandomizedInfoSchemaJoinDifferential() {
     std::cout << "fuzz: executed=" << executed << " attempts=" << attempts
               << " non_empty=" << non_empty << " asof=" << asof_ok
               << " using=" << using_ok << " natural=" << natural_ok
-              << " limit=" << limit_ok << " filtered_calls=" << filtered_calls
+              << " local_mix=" << local_mix_ok << " limit=" << limit_ok
+              << " filtered_calls=" << filtered_calls
               << " skipped_catalog_queries=" << skipped_catalog_queries << "\n";
   }
 }
@@ -1757,6 +1834,7 @@ int main() {
   CancelPendingListing();
   RejectInvalidUtf8AndCycles();
   UnicodeCaseAndJoinRoutingEdgeCases();
+  NestedListingStackLimit();
   NestedRetainedCatalogReplacement();
   UntouchedOfflineReplacementNeverContactsOffline();
   RandomizedInfoSchemaJoinDifferential();

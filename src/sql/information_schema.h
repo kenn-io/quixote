@@ -39,17 +39,15 @@ using ListedViewResolver = std::function<Schema(
     detail::CatalogSnapshot listed_snapshot,
     const detail::StoredCatalogObject& obj, bool is_temp)>;
 
-// Filters and early-stop bounds extracted from WHERE / ON / LIMIT for one
+// Filters and early-stop bounds extracted from direct WHERE / LIMIT clauses for one
 // information_schema.* reference so external catalogs are queried selectively.
 struct InformationSchemaHint {
-  // If set, only catalogs matching one of these names can contribute rows.
-  // Exact match unless `fold_catalogs` is true (Unicode lower(catalog) match).
+  // If set, only catalogs matching one of these exact names can contribute rows.
   std::optional<std::vector<std::string>> catalogs;
-  bool fold_catalogs = false;
-  // Exact-match schema and table filters extracted from WHERE / ON.
+  // Exact-match schema and table filters extracted from WHERE.
   std::optional<std::string> schema;
   std::optional<std::string> table;
-  // True when contradictory exact filters guarantee zero rows.
+  // True when contradictory exact filters or a NULL equality guarantee zero rows.
   bool unsatisfiable = false;
   // Maximum matching rows required for a simple LIMIT/OFFSET scan without unpushed filters.
   std::optional<uint64_t> max_rows;

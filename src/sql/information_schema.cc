@@ -19,7 +19,6 @@
 #include "quixote/error.h"
 #include "scan.h"
 #include "sql/catalog.h"
-#include "string_ops.h"
 #include "utf8_check.h"
 
 namespace quixote::sql {
@@ -42,18 +41,8 @@ void CheckHostUtf8(std::string_view text, std::string_view what) {
   }
 }
 
-std::string LowerUtf8(std::string_view text) {
-  std::string out(detail::LetterCaseRoom(text.size()), '\0');
-  out.resize(detail::ChangeLetterCase(text, out.data(), true));
-  return out;
-}
-
 bool MatchesCatalogHint(const InformationSchemaHint& hint, std::string_view catalog) {
   if (!hint.catalogs) return true;
-  if (hint.fold_catalogs) {
-    const auto lowered = LowerUtf8(catalog);
-    return std::ranges::find(*hint.catalogs, lowered) != hint.catalogs->end();
-  }
   return std::ranges::find(*hint.catalogs, catalog) != hint.catalogs->end();
 }
 
