@@ -184,6 +184,29 @@ void AQueryOverAFileTakesWhatItIsWorth() {
   detail::RowsPerContext() = in_tests;
 }
 
+// The threads of a join need room for their rows. With a small limit there are only as many as have that.
+void AJoinTakesThreadsThatHaveRoom() {
+  Files files;
+  const Cores cores(40);
+  auto runtime = MakeTestRuntime({48, 1, 1 << 30});
+  const uint64_t in_tests = detail::RowsPerContext().exchange(detail::kRowsPerContext);
+  Session session(runtime);
+  const auto path = (files.path / "t.parquet").string();
+  WriteParquet(session.Sql("SELECT range AS id, range % 1000 AS k FROM range(200000)"), path, {.row_group_rows = 2000, .page_rows = 1000});
+  session.RegisterQuery("t", ScanParquet(session, path));
+  const auto threads = [&](const std::string& sql, uint64_t mebibytes, std::optional<std::size_t> wanted = {}) {
+    return session.Sql(sql).Collect({.memory_limit = mebibytes << 20, .max_contexts = wanted, .profile = true}).profile()->query_threads;
+  };
+  const std::string join = "SELECT count(*) FROM t JOIN range(1000) AS r(i) ON t.k = r.i";
+  CHECK(threads(join, 1) == 1 && threads(join, 4) == 2 && threads(join, 16) == 8 && threads(join, 256) == 40);
+  // Wherever it is in the query. And if it has no key.
+  CHECK(threads("SELECT max(n) FROM (SELECT k, count(*) AS n FROM (SELECT * FROM t WHERE k < 5 UNION ALL SELECT t.* FROM t JOIN range(9) AS r(i) ON t.id = r.i) AS u GROUP BY k) AS v", 16) == 8);
+  CHECK(threads("SELECT count(*) FROM t JOIN range(3) AS r(i) ON t.k < r.i", 16) == 8);
+  // Without one they stay. And what the caller asks for counts.
+  CHECK(threads("SELECT k, count(*) FROM t GROUP BY k", 16) == detail::kFewestThreads && threads(join, 16, 12) == 12);
+  detail::RowsPerContext() = in_tests;
+}
+
 void OnlyKnownWorkIsEstimated() {
   Files files;
   Session session(MakeTestRuntime({2, 1, 1 << 30}));
@@ -378,6 +401,7 @@ int main() {
   RUN(ThreadsGrowWithTheRootOfTheWork());
   RUN(CountsTheCoresOfTheProcess());
   RUN(AQueryOverAFileTakesWhatItIsWorth());
+  RUN(AJoinTakesThreadsThatHaveRoom());
   RUN(SomeOfTheThreadsFinishAQuery());
   RUN(OnlyKnownWorkIsEstimated());
   RUN(LooksAtFewRowGroups());

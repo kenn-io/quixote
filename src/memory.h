@@ -86,6 +86,8 @@ struct MemoryLedger {
   // Open results that nobody reads and that have given back what they did not use: how many, and what they still have. See
   // QueryBudget::GiveBack. Changes under the mutex.
   uint64_t idle_results = 0, idle_bytes = 0;
+  // What open results have lent to others in this way and do not have again. They will want all of it. Changes under the mutex.
+  uint64_t lent_bytes = 0;
 
  private:
   mutable std::mutex budgets_mutex_;
@@ -165,6 +167,10 @@ struct BudgetState {
   // How far. A query of which nobody has set the limit begins with a quarter of the runtime's memory, and can get more once it
   // would have to go to disk or to fail. See AskForMore.
   const uint64_t most;
+  // A stream can stay open for ever and keep what it uses. So it only gets more if its rows do not stand in the way of others: besides the
+  // quarter for the next query, there has to be a sixteenth for what callers hold, and all that idle streams have lent. Set before the
+  // query runs.
+  bool may_stay_open = false;
   // Raises the limit by a step if nobody else needs the memory, and says whether it is higher than `seen` now. The steps are
   // small, because other processes can ask the system at the same moment: what they take shows only when they use it. Three of
   // them that use nothing yet would still get their quarter.
@@ -276,6 +282,8 @@ class QueryBudget {
   bool TakeBack(bool what_is_there) noexcept;
   const std::shared_ptr<BudgetState>& state() const noexcept { return state_; }
  private:
+  // With the mutex of the ledger and Exact. Returns how much less the query has now.
+  uint64_t RestrictLocked(uint64_t additional_bytes) noexcept;
   std::shared_ptr<BudgetState> state_;
 };
 

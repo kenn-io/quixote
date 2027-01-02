@@ -1472,7 +1472,9 @@ CteScope OuterScope::PlanCtes(const QueryAst& sub) {
 
 Relation OuterScope::PlanFrom(const QueryAst& sub) {
   st_.outer_scopes.back().reader = "in FROM";
-  Relation from = PlanFromClause(st_, std::get<SelectAst>(sub.body).from.get());
+  const auto& sel = std::get<SelectAst>(sub.body);
+  const InfoSchemaHintsScope info_hints(st_, sel, {}, std::nullopt, 0);
+  Relation from = PlanFromClause(st_, sel.from.get());
   st_.outer_scopes.back().reader = "";
   return from;
 }

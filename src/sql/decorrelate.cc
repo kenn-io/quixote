@@ -66,14 +66,21 @@ bool IsWindowOnlyName(std::string_view fn) {
          fn == "first_value" || fn == "last_value" || fn == "nth_value";
 }
 
+// How much a type says: a list of lists more than a list, and one of texts more than one of Int32, which stands for knowing nothing.
+static size_t Says(const Type& type) {
+  detail::CheckStack();
+  size_t much = type == Type::Int32 ? 1 : 2;
+  if (type.is_nested()) for (const auto& field : type.fields()) much += Says(field.type);
+  return much;
+}
+
 void RecordParamIndex(PlannerState& st, size_t idx, Type target, bool is_default) {
   if (!st.inferred_params || idx >= st.inferred_params->size()) return;
   if (is_default) {
     if (st.inferred_param_defaults.size() < st.inferred_params->size())
       st.inferred_param_defaults.resize(st.inferred_params->size());
     auto& slot = st.inferred_param_defaults[idx];
-    // Int32 stands for knowing nothing, as in CASE or coalesce, so any other default says more.
-    if (!slot || *slot == Type::Int32) slot = target;
+    if (!slot || Says(target) > Says(*slot)) slot = target;
   } else {
     auto& cands = (*st.inferred_params)[idx];
     if (std::find(cands.begin(), cands.end(), target) == cands.end()) {
@@ -1720,14 +1727,16 @@ Shaped CommonShape(const std::vector<Shaped>& values, Position pos) {
   auto none = std::make_shared<Untyped>();
   Type stand_in = Type::Int32;  // of a parameter, the one that the planner tries just now
   for (const auto& value : values) {
-    if (!HasNoType(value.untyped)) {
-      typed.push_back(&value);
-      continue;
-    }
-    if (!value.untyped->params.empty()) stand_in = value.type;
-    for (const size_t param : value.untyped->params) AppendUniqueParam(none->params, param);
+    if (value.untyped) for (const size_t param : value.untyped->params) AppendUniqueParam(none->params, param);
+    if (!HasNoType(value.untyped)) typed.push_back(&value);
+    else if (!value.untyped->params.empty()) stand_in = value.type;
   }
   if (typed.empty()) return {stand_in, std::move(none)};
+  // A parameter beside [[]] is a list, and of what is open yet.
+  const auto with_params = [&](std::shared_ptr<const Untyped> parts) -> std::shared_ptr<const Untyped> {
+    if (!parts || none->params.empty()) return parts;
+    return std::make_shared<Untyped>(Untyped{none->params, parts->parts});
+  };
   // One type stays as it is, also in what may not be null.
   const auto& first = *typed.front();
   if (std::ranges::all_of(typed, [&](const Shaped* v) { return !v->untyped && v->type == first.type; })) return {first.type, nullptr};
@@ -1737,7 +1746,7 @@ Shaped CommonShape(const std::vector<Shaped>& values, Position pos) {
     for (const auto* v : typed) items.push_back({v->type.value_field().type, PartOf(v->untyped, "")});
     const auto item = CommonShape(items, pos);
     const bool large = std::ranges::any_of(typed, [](const Shaped* v) { return v->type.offset_width() == 8; });
-    return {large ? Type::LargeList(item.type) : Type::List(item.type), UntypedPart("", item.untyped)};
+    return {large ? Type::LargeList(item.type) : Type::List(item.type), with_params(UntypedPart("", item.untyped))};
   }
   if (all([](const Type& t) { return t.id() == TypeId::kStruct; })) {
     // All fields of all values, by name. A value has NULL where it has no such field.
@@ -1758,7 +1767,7 @@ Shaped CommonShape(const std::vector<Shaped>& values, Position pos) {
       common.push_back({name, field.type});
       if (field.untyped) parts->parts.emplace_back(name, field.untyped);
     }
-    return {Type::Struct(std::move(common)), parts->parts.empty() ? nullptr : parts};
+    return {Type::Struct(std::move(common)), parts->parts.empty() ? nullptr : with_params(std::move(parts))};
   }
   if (all([](const Type& t) { return t.id() == TypeId::kMap; })) {
     std::vector<Shaped> keys, items;
@@ -1767,7 +1776,7 @@ Shaped CommonShape(const std::vector<Shaped>& values, Position pos) {
       items.push_back({v->type.item_field().type, PartOf(v->untyped, "value")});
     }
     const auto key = CommonShape(keys, pos), item = CommonShape(items, pos);
-    return {Type::Map(key.type, item.type), UntypedMap(key.untyped, item.untyped)};
+    return {Type::Map(key.type, item.type), with_params(UntypedMap(key.untyped, item.untyped))};
   }
   // Beside a DOUBLE, decimals are doubles from the start. On their own they may need too many digits.
   const bool floats = std::ranges::any_of(typed, [](const Shaped* v) { return v->type.is_floating(); });
@@ -1777,25 +1786,25 @@ Shaped CommonShape(const std::vector<Shaped>& values, Position pos) {
   return {common, nullptr};
 }
 
-// The parameters among the parts without a type get the types that these have in `type`.
-void RecordUntypedParams(PlannerState& st, const std::shared_ptr<const Untyped>& untyped, const Type& type) {
+}  // namespace
+
+void RecordUntypedParams(PlannerState& st, const std::shared_ptr<const Untyped>& untyped, const Type& type, const std::shared_ptr<const Untyped>& open) {
   detail::CheckStack();
-  if (HasNoType(untyped)) {
-    // INTEGER can also mean that nothing has decided yet.
-    for (const size_t param : untyped->params) RecordParamIndex(st, param, type, type == Type::Int32);
-    return;
-  }
+  if (!untyped || HasNoType(open)) return;
+  // INTEGER can also mean that nothing has decided yet, and so it is if a part of the type is open.
+  for (const size_t param : untyped->params) RecordParamIndex(st, param, type, type == Type::Int32 || open);
   if (type.is_list()) {
-    if (const auto item = PartOf(untyped, "")) RecordUntypedParams(st, item, type.value_field().type);
+    if (const auto item = PartOf(untyped, "")) RecordUntypedParams(st, item, type.value_field().type, PartOf(open, ""));
   } else if (type.id() == TypeId::kStruct) {
     for (const auto& field : type.fields())
-      if (const auto part = PartOf(untyped, field.name)) RecordUntypedParams(st, part, field.type);
+      if (const auto part = PartOf(untyped, field.name)) RecordUntypedParams(st, part, field.type, PartOf(open, field.name));
   } else if (type.id() == TypeId::kMap) {
-    if (const auto key = PartOf(untyped, "key")) RecordUntypedParams(st, key, type.key_field().type);
-    if (const auto item = PartOf(untyped, "value")) RecordUntypedParams(st, item, type.item_field().type);
+    if (const auto key = PartOf(untyped, "key")) RecordUntypedParams(st, key, type.key_field().type, PartOf(open, "key"));
+    if (const auto item = PartOf(untyped, "value")) RecordUntypedParams(st, item, type.item_field().type, PartOf(open, "value"));
   }
 }
 
+namespace {
 // The type `from` in which only the parts without a type have become those of `to`.
 Type ResolveUntyped(const Type& from, const std::shared_ptr<const Untyped>& untyped, const Type& to) {
   detail::CheckStack();
@@ -2132,10 +2141,12 @@ Expr BareNullOf(const ColumnRef& c) {
 }
 
 // CAST, which can also do what SQL does not do on its own.
-BoundVal CastTo(PlannerState& st, BoundVal val, Type target, Position pos, bool try_cast) {
-  RecordParamType(st, val, target);
+BoundVal CastTo(PlannerState& st, BoundVal val, Type target, Position pos, bool try_cast, const std::shared_ptr<const Untyped>& open) {
+  if (open) RecordParamDefault(st, val, target);
+  else RecordParamType(st, val, target);
   if (val.untyped_parts && !val.is_untyped_null && target.is_nested()) {
-    RecordUntypedParams(st, val.untyped_parts, target);
+    // What is known of a value already stays, also if the cast makes something else of it.
+    RecordUntypedParams(st, val.untyped_parts, ResolveUntyped(val.type, val.untyped_parts, target), open);
     const detail::PlaceScope here(PlaceOf(pos));
     return {CastUntyped(val.expr, val.type, val.untyped_parts, target, try_cast), target, false, nullptr, {}, val.has_param};
   }
@@ -2157,14 +2168,14 @@ BoundVal CastTo(PlannerState& st, BoundVal val, Type target, Position pos, bool 
            val.has_param});
 }
 
-BoundVal CoerceTo(PlannerState& st, BoundVal val, Type target, Position pos) {
+BoundVal CoerceTo(PlannerState& st, BoundVal val, Type target, Position pos, const std::shared_ptr<const Untyped>& open) {
   // upper(b) must not change the letters in the \xAA of a BLOB. Only a quoted literal turns into one. And nobody who gives a list to
   // a function of texts means the brackets and commas that a CAST writes.
   const bool literal = val.literal_ast && val.literal_ast->kind == ExprKind::String;
   if (!val.is_untyped_null && ((val.type.is_binary() && target.is_text()) || detail::CastWritesNested(val.type, target) || (val.type.is_text() && target.is_binary() && !literal)))
     Fail(pos, "incompatible SQL types: " + val.type.ToString() + " and " + target.ToString() + "; use CAST", ErrorCode::Type);
   const auto* quoted = IsQuotedStringLiteral(val) && (target.integer_bits() || target.is_floating()) ? val.literal_ast : nullptr;
-  auto converted = CastTo(st, std::move(val), target, pos, false);
+  auto converted = CastTo(st, std::move(val), target, pos, false, open);
   // As for a date, a quoted text that is no number is an error even if no row is read.
   try {
     if (quoted) converted.expr = *FoldConstant(st.session, std::move(converted.expr), target);
@@ -2261,9 +2272,15 @@ static std::pair<BoundVal, BoundVal> UnifyValues(PlannerState& st, BoundVal a, B
     return {{RewriteUntypedNullExpr(std::move(a.expr), t), t, false, a.literal_ast, {}, a.has_param},
             {RewriteUntypedNullExpr(std::move(b.expr), t), t, false, b.literal_ast, {}, b.has_param}};
   }
-  if (a.is_untyped_null) return {CoerceTo(st, std::move(a), b.type, pos), std::move(b)};
-  if (b.is_untyped_null) return {std::move(a), CoerceTo(st, std::move(b), a.type, pos)};
-  if (a.type == b.type) return {std::move(a), std::move(b)};
+  const bool quoted_one = IsQuotedStringLiteral(a) || IsQuotedStringLiteral(b);
+  const auto open = st.inferred_params && !quoted_one ? CommonUntyped(a, b, pos) : nullptr;
+  if (a.is_untyped_null) return {CoerceTo(st, std::move(a), b.type, pos, open), std::move(b)};
+  if (b.is_untyped_null) return {std::move(a), CoerceTo(st, std::move(b), a.type, pos, open)};
+  if (a.type == b.type) {
+    // That of a parameter can be a guess, which the other value proves right.
+    for (const auto* value : {&a, &b}) RecordUntypedParams(st, value->untyped_parts, a.type, open);
+    return {std::move(a), std::move(b)};
+  }
   if (IsQuotedStringLiteral(a) != IsQuotedStringLiteral(b)) {
     auto& quoted = IsQuotedStringLiteral(a) ? a : b;
     const auto type = WithQuotedLiteral((IsQuotedStringLiteral(a) ? b : a).type, quoted, pos);
@@ -2278,7 +2295,7 @@ static std::pair<BoundVal, BoundVal> UnifyValues(PlannerState& st, BoundVal a, B
   }
   const std::array<std::pair<const BoundVal*, Position>, 2> both{{{&a, pos}, {&b, pos}}};
   const Type common = a.type.is_nested() && b.type.is_nested() ? *CommonResultType(both) : CommonSqlType(a.type, b.type, pos);
-  return {CoerceTo(st, std::move(a), common, pos), CoerceTo(st, std::move(b), common, pos)};
+  return {CoerceTo(st, std::move(a), common, pos, open), CoerceTo(st, std::move(b), common, pos, open)};
 }
 
 // A list can hold structs with other fields than the first, and they get NULL there. But two structs that
@@ -2575,7 +2592,7 @@ static BoundVal ListOf(PlannerState& st, std::vector<BoundVal> values, std::span
   for (size_t i = 0; i < values.size(); ++i) {
     has_param |= values[i].has_param;
     if (!common) RecordParamDefault(st, values[i], Type::Int32);
-    items.push_back(common ? CoerceTo(st, std::move(values[i]), item, at[i]).expr
+    items.push_back(common ? CoerceTo(st, std::move(values[i]), item, at[i], item_parts).expr
                            : RewriteUntypedNullExpr(std::move(values[i].expr), item));
   }
   if (!common) item_parts = std::move(untyped);
@@ -2610,7 +2627,7 @@ static BoundVal JoinLists(PlannerState& st, std::vector<BoundVal> lists, std::sp
   bool has_param = false;
   for (size_t i = 0; i < lists.size(); ++i) {
     has_param |= lists[i].has_param;
-    auto list = CoerceTo(st, std::move(lists[i]), *type, at[i]).expr;
+    auto list = CoerceTo(st, std::move(lists[i]), *type, at[i], untyped).expr;
     joined = joined ? detail::ExprAccess::ListConcat(std::move(*joined), std::move(list), skips_nulls) : std::move(list);
   }
   if (lists.size() == 1) joined = detail::ExprAccess::ListConcat(std::move(*joined), LitNull(*type), skips_nulls);
@@ -4477,14 +4494,14 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         when_then.reserve(when_vals.size() * 2);
         for (size_t i = 0; i < when_vals.size(); ++i) {
           if (!has_type) RecordParamDefault(st, then_vals[i], Type::Int32);
-          auto tv = has_type ? CoerceTo(st, std::move(then_vals[i]), target, then_pos[i])
+          auto tv = has_type ? CoerceTo(st, std::move(then_vals[i]), target, then_pos[i], untyped_parts)
                              : BoundVal{RewriteUntypedNullExpr(std::move(then_vals[i].expr), target), target, false,
                                         then_vals[i].literal_ast};
           when_then.push_back(std::move(when_vals[i].expr));
           when_then.push_back(std::move(tv.expr));
         }
         if (!has_type) RecordParamDefault(st, else_val, Type::Int32);
-        Expr else_expr = (has_type ? CoerceTo(st, std::move(else_val), target, ast.pos)
+        Expr else_expr = (has_type ? CoerceTo(st, std::move(else_val), target, ast.pos, untyped_parts)
                                    : BoundVal{RewriteUntypedNullExpr(std::move(else_val.expr), target), target, false,
                                               else_val.literal_ast})
                              .expr;
@@ -4525,13 +4542,13 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
       const Type target = result_type.value_or(
           expected_type.value_or(!untyped_params.empty() ? PlaceholderType(st) : Type::Int32));
       if (!has_type) RecordParamDefault(st, else_val, Type::Int32);
-      Expr cur = (has_type ? CoerceTo(st, std::move(else_val), target, ast.pos)
+      Expr cur = (has_type ? CoerceTo(st, std::move(else_val), target, ast.pos, untyped_parts)
                            : BoundVal{RewriteUntypedNullExpr(std::move(else_val.expr), target), target, false,
                                       else_val.literal_ast})
                      .expr;
       for (size_t i = arms.size(); i > 0; --i) {
         if (!has_type) RecordParamDefault(st, arms[i - 1].then_val, Type::Int32);
-        auto tv = has_type ? CoerceTo(st, std::move(arms[i - 1].then_val), target, arms[i - 1].pos)
+        auto tv = has_type ? CoerceTo(st, std::move(arms[i - 1].then_val), target, arms[i - 1].pos, untyped_parts)
                            : BoundVal{RewriteUntypedNullExpr(std::move(arms[i - 1].then_val.expr), target), target,
                                       false, arms[i - 1].then_val.literal_ast};
         cur = IfElse(std::move(arms[i - 1].cond), std::move(tv.expr), std::move(cur));
@@ -4632,7 +4649,7 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         exprs.reserve(vals.size());
         for (auto& bv : vals) {
           if (!has_type) RecordParamDefault(st, bv, Type::Int32);
-          auto cv = has_type ? CoerceTo(st, std::move(bv), target, ast.pos)
+          auto cv = has_type ? CoerceTo(st, std::move(bv), target, ast.pos, untyped_parts)
                              : BoundVal{RewriteUntypedNullExpr(std::move(bv.expr), target), target, false,
                                         bv.literal_ast};
           exprs.push_back(std::move(cv.expr));
@@ -5422,7 +5439,9 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         if (ast.args.size() != 1) Fail(ast.pos, "MAP_ENTRIES requires 1 argument");
         auto m = BindExpr(st, ast.args[0], cols, group_env, windows);
         if (m.type.id() != TypeId::kMap) Fail(ast.args[0].pos, "MAP_ENTRIES requires a map", ErrorCode::Type);
-        return {detail::ExprAccess::MapEntries(m.expr), detail::MapEntriesType(m.type), false, nullptr, {}, m.has_param, UntypedPart("", m.untyped_parts)};
+        // An entry has the open parts of the map, but a parameter that is the whole map is not an entry.
+        return {detail::ExprAccess::MapEntries(m.expr), detail::MapEntriesType(m.type), false, nullptr, {}, m.has_param,
+                UntypedPart("", UntypedMap(PartOf(m.untyped_parts, "key"), PartOf(m.untyped_parts, "value")))};
       }();
       if (fn == "map_from_entries") return [&]() QUIXOTE_OWN_FRAME -> BoundVal {
         if (ast.args.size() != 1) Fail(ast.pos, "MAP_FROM_ENTRIES requires 1 argument");
@@ -5866,7 +5885,9 @@ class JoinableSubquery {
       return;
     }
     unnested_ = UnnestSubquery(st, rel, query(), reads);
-    from_ = PlanFromClause(st, std::get<SelectAst>(unnested_->query.body).from.get());
+    const auto& unnested_sel = std::get<SelectAst>(unnested_->query.body);
+    const InfoSchemaHintsScope info_hints(st, unnested_sel, {}, std::nullopt, 0);
+    from_ = PlanFromClause(st, unnested_sel.from.get());
     columns_ = from_->columns;
   }
   const QueryAst& query() const { return unnested_ ? unnested_->query : with_parts_ ? *with_parts_ : sub_; }

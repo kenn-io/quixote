@@ -18,7 +18,9 @@
 #include "active_statement.h"
 #include "plan_work.h"
 #include "sql/ast.h"
+#include "sql/cardinality.h"
 #include "sql/catalog.h"
+#include "sql/information_schema.h"
 #include "sql/host_write.h"
 #include "sql/types.h"
 #include "stack_guard.h"
@@ -172,7 +174,7 @@ struct KeyJoin {
 // Which parts of a list, struct or map have no type of their own yet: the elements of [] and [NULL], or the
 // field of {'a': NULL}. Their type says INTEGER until another value or a CAST decides.
 struct Untyped {
-  std::vector<size_t> params;  // of a part without a type: the parameters that would take it
+  std::vector<size_t> params;  // the parameters that would take the type of this part, if it has none or if parts of it have none
   // Of a value that has such parts: those, by the name of the field, or "" for the elements of a list, or "key" and
   // "value" for those of a map.
   std::vector<std::pair<std::string, std::shared_ptr<const Untyped>>> parts;
@@ -287,6 +289,7 @@ struct StatementFileCache {
 // so does a statement whose parameters get their types. It ends with the last planning. The statement itself
 // lives until it has run, and the snapshot would keep dropped tables in memory for that long.
 struct StatementState {
+  FileLooks file_looks;  // All passes of the planner share what one has seen.
   // `ast` is null if nobody wrote the statement. `time_us` is its time, or now.
   StatementState(const detail::ActiveStatement& active, const StatementAst* ast, std::optional<int64_t> time_us = {});
   // For a text in another language that is planned as a whole.
@@ -416,6 +419,8 @@ struct PlannerState {
   // Optional parameter type inference sink (non-null only during InferParameterTypes).
   // Records every distinct candidate constraint type seen for each parameter in encounter order.
   std::vector<std::vector<Type>>* inferred_params = nullptr;
+  // True across every pass of RunInferencePass, including bound-placeholder retries.
+  bool inferring_types = false;
   // Already-bound parameters supplied during partial inference (e.g. non-null columns
   // alongside Arrow NULL columns in ADBC, so bound read_parquet(?) paths can resolve schemas).
   const std::vector<std::optional<BoundParam>>* known_params = nullptr;
@@ -423,6 +428,8 @@ struct PlannerState {
   // PlanForTypes probes a second placeholder type to distinguish real Int32 constraints
   // from placeholder artifacts across arbitrary expressions and composite types.
   Type placeholder_type = Type::Int32;
+  // Per-SELECT filter and LIMIT hints for information_schema.* references in FROM.
+  std::unordered_map<const TableRefAst*, InformationSchemaHint> info_schema_hints;
   // INSERT destination column types (Tier 2, applied after Tier 1 constraints and before
   // Tier 3 generic defaults).
   std::vector<std::optional<Type>> inferred_insert_types;
@@ -845,6 +852,24 @@ auto PlanWithSubqueries(PlannerState& st, const SelectAst& part, const Plan& pla
   }
 }
 
+// Scoped planner hints for information_schema.* catalog/schema/table pushdown.
+class InfoSchemaHintsScope {
+ public:
+  InfoSchemaHintsScope(PlannerState& st, const SelectAst& sel, const std::vector<OrderAst>& order_by,
+                       std::optional<uint64_t> limit, uint64_t offset);
+  InfoSchemaHintsScope(PlannerState& st, const TableRefAst& from, const std::vector<ExprAst>& preds);
+  ~InfoSchemaHintsScope();
+  InfoSchemaHintsScope(const InfoSchemaHintsScope&) = delete;
+  InfoSchemaHintsScope& operator=(const InfoSchemaHintsScope&) = delete;
+
+ private:
+  void Init(const TableRefAst& from, const std::vector<const ExprAst*>& where_conjuncts,
+            const SelectAst* sel, const std::vector<OrderAst>* order_by,
+            std::optional<uint64_t> limit, uint64_t offset);
+  PlannerState& st_;
+  std::vector<std::pair<const TableRefAst*, std::optional<InformationSchemaHint>>> saved_;
+};
+
 // While a subquery is planned: the columns of the query around it, for the error above.
 class OuterScope {
  public:
@@ -1126,7 +1151,7 @@ std::optional<BoundVal> BindSeriesList(PlannerState& st, const std::string& name
                                        GroupEnv* group_env, std::vector<WindowBinding>* windows);
 
 // Helper to coerce BoundVal to target type (handling untyped NULL and string/date literals).
-BoundVal CoerceTo(PlannerState& st, BoundVal val, Type target, Position pos);
+BoundVal CoerceTo(PlannerState& st, BoundVal val, Type target, Position pos, const std::shared_ptr<const Untyped>& open = nullptr);
 BoundVal ElementOf(const BoundVal& list, Expr value);
 // The value itself instead of an expression of constants. One that fails stays, to fail when its row is read.
 BoundVal FoldConstantVal(PlannerState& st, BoundVal val);
@@ -1143,7 +1168,10 @@ std::pair<BoundVal, BoundVal> UnifyPair(PlannerState& st, BoundVal a, BoundVal b
 // `untyped` receives the parts of the result that still have no type.
 std::optional<Type> CommonResultType(std::span<const std::pair<const BoundVal*, Position>> vals,
                                      std::shared_ptr<const Untyped>* untyped = nullptr);
-BoundVal CastTo(PlannerState& st, BoundVal val, Type target, Position pos, bool try_cast);
+// `open`: the parts of `target` that nothing has decided yet. They say nothing about a parameter.
+BoundVal CastTo(PlannerState& st, BoundVal val, Type target, Position pos, bool try_cast, const std::shared_ptr<const Untyped>& open = nullptr);
+// The parameters among the parts without a type get the types that these have in `type`. Not those in parts that are still `open`.
+void RecordUntypedParams(PlannerState& st, const std::shared_ptr<const Untyped>& untyped, const Type& type, const std::shared_ptr<const Untyped>& open = nullptr);
 
 // Helper to determine the Quixote output type of a bound expression on a given column scope.
 // Those of `cols` that `expr` reads, to bind it alone. A wide table has thousands, and a query can have an expression for each. Few are all there.

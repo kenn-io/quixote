@@ -75,6 +75,9 @@ struct NestedColumns {
   mutable std::unique_ptr<DictionaryIdentity> dictionary_identity;
 };
 
+// Whether every entry of a dictionary lies within its texts. In one of the application, nobody has looked at the entries that no row has,
+// and they can be anything.
+bool EntriesAreValid(const NestedColumns& dict) noexcept;
 // Counts empty entries in a dictionary (0, 1, or 2 for >=2) and returns the single empty code when count == 1.
 std::pair<uint32_t, uint32_t> DictionaryEmptyInfo(const NestedColumns& dict);
 

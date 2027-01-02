@@ -720,6 +720,14 @@ one more column. That is decided when the rows of a statement are all there.
 Until then the numbers are memory that the query gives up before anything fails
 (`BudgetState::AddSpare`). A sort writes texts only, because its rows mix dictionaries.
 
+A sort in memory compares such texts as numbers (`TextRanks`). It puts the entries of all
+dictionaries in one order first and gives each its rank among the different texts there.
+So ranks of two dictionaries can be compared, and the order of the rows is that of the
+texts. It does so if all rows of a key come with a dictionary, if there are 16 rows or
+more for each entry, and if there is memory for it. Ranks never leave the sort: runs on
+disk have texts. No row may have asked for an entry before, and one of the application can
+lead out of its texts. So `EntriesAreValid` looks at all entries of a dictionary first.
+
 A scan can compute a function of a text once for each entry of its dictionary
 (`ReadEntryValues`). A query that groups by `upper(t)` then asks the scan for one more
 column. It has the numbers of `t` and a dictionary of its own, or plain values for a
@@ -849,11 +857,13 @@ times R/4. So a second and a third query begin as if the first had not grown.
 The three quarters are for other processes, which do not know of each other: what one was
 promised shows only when it uses it. By default four queries together have 80 % of the
 machine, in one process or in four. So a query gets more only if it can be alone on the
-machine, and less than a half if other programs use much memory. Memory is never taken back,
+machine, and less than a half if other programs use much memory. What a query uses is never taken back,
 because a stage that has decided to stay in memory cannot always go to disk later. That is
-why a query must come to its end by itself to get more. A stream can stay open for ever, and code of the
-application can start another query and wait for it. Whatever is chosen when the pipeline is
-prepared goes by the first budget.
+why a query that runs code of the application gets no more: the code can start another query and wait for it.
+A stream can stay open for ever, but an idle one returns what it does not use. It can still use all of
+it, so it gets up to 7/16, and each step must leave R/4 for the next query, R/16 for what callers hold,
+and all that idle streams have lent. So however streams grow, a further query finds its R/4, and an idle stream gets
+back what it was promised. Whatever is chosen when the pipeline is prepared goes by the first budget.
 
 Track compressed input, decoded pages, scratch, blocking-operator state, queued
 output and prepared writer pages separately. Spilling comes later.

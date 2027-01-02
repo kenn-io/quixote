@@ -6,7 +6,9 @@
 #   scripts/release/github_release.sh VERSION COMMIT ENGINE publish    the same checks, then the release is on GitHub FOR EVERYBODY
 #
 # ENGINE is the commit whose engine has been measured and qualified. Between it and COMMIT, only documents, examples, tests and the
-# version may differ. The script never makes a tag. It needs gh, and writes to build/release-check, or to $QUIXOTE_RELEASE_WORK/release-check.
+# version may differ. A release that only repairs the last one comes from a branch of its tag: QUIXOTE_RELEASE_BRANCH=release/0.10.1 asks
+# that branch in place of main. The script never makes a tag. It needs gh, and writes to build/release-check, or to
+# $QUIXOTE_RELEASE_WORK/release-check.
 set -uo pipefail
 
 usage="usage: github_release.sh VERSION COMMIT ENGINE [tagged|publish]"
@@ -26,11 +28,12 @@ say() {
   if "$@"; then echo "ok: $what"; else echo "NO: $what"; bad=1; fi
 }
 
-git fetch -q origin main || { echo "NO: git fetch"; exit 1; }
+branch=${QUIXOTE_RELEASE_BRANCH:-main}
+git fetch -q origin "+refs/heads/$branch:refs/remotes/origin/$branch" || { echo "NO: git fetch"; exit 1; }
 for name in "$commit" "$engine"; do
   [ "$(git rev-parse --verify --quiet "$name^{commit}")" = "$name" ] || { echo "NO: this is not a commit with all its 40 digits: $name"; exit 1; }
 done
-say "it is on main" git merge-base --is-ancestor "$commit" origin/main
+say "it is on $branch" git merge-base --is-ancestor "$commit" "origin/$branch"
 say "it calls itself $version" grep -qxF "version = \"$version\"" <(git show "$commit:pyproject.toml")
 # Everything but these files can change what is in a package: the sources, the build scripts, the workflows that build and publish
 # the packages, and the versions of the libraries.
@@ -45,8 +48,8 @@ say "pyproject.toml and uv.lock differ only in the version${changed:+, but: $cha
 # A tag with a text of its own points to an object, and only the line with ^{} names the commit.
 tag=$(git ls-remote --tags origin "refs/tags/v$version" "refs/tags/v$version^{}" | sort -k 2 | tail -n 1 | cut -f 1)
 if [ "$mode" = check ]; then
-  later=$(git diff --name-only "$commit" origin/main | matters)
-  say "main has changed nothing in the packages since then${later:+, except: $later}" [ -z "$later" ]
+  later=$(git diff --name-only "$commit" "origin/$branch" | matters)
+  say "$branch has changed nothing in the packages since then${later:+, except: $later}" [ -z "$later" ]
   say "there is no tag v$version yet" [ -z "$tag" ]
   # Without a reviewer, the tag alone brings the packages to PyPI, before anybody has tried them.
   rules=$(gh api "repos/$repository/environments/pypi" --jq '[.protection_rules[].type] | join(" ")')

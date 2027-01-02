@@ -202,13 +202,21 @@ void KeysThatLieTogetherAreMany() {
   PartitionedGroupingActivationGroups() = PartitionHooks().chunk_rows = 0;
 }
 
-// At first all contexts meet the same seven keys, and then each row has one of its own. So the sets were a mistake, and give their pairs back
-// into groups while there are not many yet. Keys of both kinds have rows before and after that, some of them without a number.
+// At first all contexts meet the same seven keys, and then each row has one of its own. Keys of both kinds have rows before and after that,
+// some of them without a number.
+const Table& FewAndThenMany() {
+  static const Table rows = [] {
+    Session maker(MakeTestRuntime({2, 1, uint64_t{1} << 30}), 512 << 20);
+    return InBatchesOf(kBatchRows, maker.Sql("SELECT CASE WHEN r % 1000 < 3 THEN NULL WHEN r < 6000 OR r % 5 = 0 THEN 'key ' || r % 7 ELSE 'key ' || r % 47000 END AS text, r % 3 = 0 AS flag, "
+                                                        "CASE WHEN r % 13 > 0 THEN r * 7919 % 20011 END AS v FROM (SELECT range AS r FROM range(120000)) AS q").Collect());
+  }();
+  return rows;
+}
+
+// So the sets were a mistake, and give their pairs back into groups while there are not many yet.
 void TheSetsGiveTheirPairsBack() {
   const Small small;
-  Session maker(MakeTestRuntime({2, 1, uint64_t{1} << 30}), 512 << 20);
-  const auto rows = InBatchesOf(kBatchRows, maker.Sql("SELECT CASE WHEN r % 1000 < 3 THEN NULL WHEN r < 6000 OR r % 5 = 0 THEN 'key ' || r % 7 ELSE 'key ' || r % 47000 END AS text, r % 3 = 0 AS flag, "
-                                                      "CASE WHEN r % 13 > 0 THEN r * 7919 % 20011 END AS v FROM (SELECT range AS r FROM range(120000)) AS q").Collect());
+  const auto& rows = FewAndThenMany();
   size_t went_back = 0, runs = 0;
   const auto returned = [](const Table& result) { return std::ranges::any_of(result.profile()->spans, [](const TraceSpan& span) { return span.name == "GroupBy.ReturnPairs"; }); };
   for (const std::string sql : {"SELECT text, count(DISTINCT v) AS n FROM rows GROUP BY text", "SELECT text, flag, count(DISTINCT v) AS n FROM rows GROUP BY text, flag",
@@ -342,13 +350,15 @@ void AnEndInTheMiddle() {
 
 void RealThreads() {
   const Small small;
-  for (const auto& sql : kQueries) {
+  for (const auto* rows : {&Rows(), &FewAndThenMany()}) {
     Session one(MakeTestRuntime({1, 1, uint64_t{1} << 30}), 512 << 20), many(MakeTestRuntime({6, 1, uint64_t{1} << 30}), 512 << 20);
-    for (auto* session : {&one, &many}) session->RegisterTable("rows", Rows());
-    const auto ordered = "SELECT * FROM (" + sql + ") AS q ORDER BY ALL";
-    if (sql.find("LIMIT") != std::string::npos) continue;  // Several groups tie.
-    const auto expected = Lines(one.Sql(ordered).Collect());
-    for (int i = 0; i < 10; ++i) CHECK(Lines(many.Sql(ordered).Collect()) == expected);
+    for (auto* session : {&one, &many}) session->RegisterTable("rows", *rows);
+    std::vector<std::string> queries{"SELECT text, count(DISTINCT v) AS n FROM rows GROUP BY text", "SELECT text, flag, count(DISTINCT v) AS n FROM rows GROUP BY text, flag"};
+    if (rows == &Rows()) queries = {kQueries[0], kQueries[2]};
+    for (const auto& sql : queries) {
+      const auto expected = Lines(one.Sql(sql).Collect());
+      for (int i = 0; i < 15; ++i) CHECK(Lines(many.Sql(sql).Collect()) == expected);
+    }
   }
 }
 }  // namespace

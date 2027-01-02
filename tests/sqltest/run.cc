@@ -73,6 +73,7 @@ std::pair<std::shared_ptr<quixote::Runtime>, ChosenOrder*> MakeRuntime(const Set
   quixote::detail::sort_step_rows.free = 1 << 10;  // A sort can stay in memory with little of it, and has to go to disk late.
   quixote::detail::HeapsBytes() = 1;
   quixote::detail::DistinctState::SmallSetRows() = 3;
+  quixote::detail::DistinctState::OwnTextBytes() = 1 << 10;
   quixote::sql::RowsWorthALook() = 1;
   quixote::detail::ElementsAtOnce() = 3;
   if (!settings.order) return {MakeTestRuntime(options), nullptr};

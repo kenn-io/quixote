@@ -14,6 +14,7 @@ class Decoder {
   void Begin(std::span<const std::byte> input, std::span<std::byte> output);
   // Writes about `quantum` bytes and takes them from it. It can write up to 259 more, two literals and the rest of a copy.
   bool Advance(size_t& quantum);
+  size_t produced() const { return produced_; }
 
  private:
   // What a code stands for. `kind` is a literal, the end of a block, a table for the rest of a longer code with this

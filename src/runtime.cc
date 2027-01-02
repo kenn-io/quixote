@@ -632,6 +632,7 @@ struct RuntimeState : MemoryObserver {
           WaitsLocked(*query, look.Time());
           continue;
         }
+        query->budget_->state()->may_stay_open = query->has_reader_;
         if (query->profiler) query->profiler->Admit(query->budget_);
         query->context_resource_ = std::make_shared<BudgetResource>(query->budget_);
         query->contexts_.emplace(query->context_resource_.get());
@@ -2253,6 +2254,17 @@ std::optional<Query> Catalog::ResolveTable(const BindContext&, const TableName&)
 
 std::shared_ptr<CatalogTransaction> Catalog::BeginStatement(const BindContext&) { return {}; }
 
+bool Catalog::SupportsListing() const noexcept { return false; }
+
+void Catalog::ListSchemas(const BindContext&, const CatalogListFilter&,
+                          const std::function<bool(std::span<const CatalogSchemaInfo>)>&) {}
+
+void Catalog::ListTables(const BindContext&, const CatalogListFilter&,
+                         const std::function<bool(std::span<const CatalogTableInfo>)>&) {}
+
+void Catalog::ListColumns(const BindContext&, const CatalogListFilter&,
+                          const std::function<bool(std::span<const CatalogTableColumns>)>&) {}
+
 TableVersion::TableVersion(Value value) : value_(std::move(value)) {
   const auto id = value_.type().id();
   if (value_.is_null() || (id != TypeId::Int64 && id != TypeId::Utf8 && id != TypeId::Timestamp))
@@ -2276,6 +2288,15 @@ std::optional<Query> CatalogTransaction::ResolveTableAt(const BindContext&, cons
   throw EngineError(ErrorCode::NotImplemented, "the catalog of table " + std::string(name.schema) + "." + std::string(name.table) +
                                                    " has no versions of its tables");
 }
+
+void CatalogTransaction::ListSchemas(const BindContext&, const CatalogListFilter&,
+                                     const std::function<bool(std::span<const CatalogSchemaInfo>)>&) {}
+
+void CatalogTransaction::ListTables(const BindContext&, const CatalogListFilter&,
+                                    const std::function<bool(std::span<const CatalogTableInfo>)>&) {}
+
+void CatalogTransaction::ListColumns(const BindContext&, const CatalogListFilter&,
+                                     const std::function<bool(std::span<const CatalogTableColumns>)>&) {}
 
 void Session::RegisterCatalog(std::string name,
                               std::function<std::optional<Query>(const BindContext& context, const TableName& name)> resolve) {

@@ -26,6 +26,7 @@ class Decoder {
   // Reads at most `quantum` bytes and writes at most `quantum` bytes. The
   // decoder may first fill its window, which RFC 7932 limits to 16 MiB.
   bool Advance(size_t& quantum);
+  size_t left() const { return output_.size(); }  // Bytes of the output that are still to come.
 
  private:
   static void* Allocate(void* opaque, size_t size) noexcept;
