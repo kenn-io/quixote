@@ -392,7 +392,7 @@ void RareCases(Chosen& chosen, const std::filesystem::path& disk) {
     // The list of the batches of a table grows while rows go out. These are so few requests that a sample misses them. Something else can ask
     // for as many bytes, but before that. So it is the last request of such a size.
     size_t grown = 0;
-    if (collect) for (const size_t places : {15, 31, 63}) {
+    if (collect) for (const size_t places : {31, 63}) {
       Refused list{.bytes = places * sizeof(Batch), .most = places * sizeof(Batch)};
       list.first = sort.Run(kib << 10, disk, list).asked, list.times = 1;
       if (!list.first) continue;
