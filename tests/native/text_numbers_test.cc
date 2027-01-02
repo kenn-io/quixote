@@ -123,6 +123,27 @@ void SameRows(size_t threads) {
   }
 }
 
+// Later batches have texts that the first one does not have. A dictionary that a query got before does not do for their numbers, because the next
+// step may have made room for as many entries as it had.
+void EachNumberHasItsEntry() {
+  const auto runtime = MakeTestRuntime({1, 1, uint64_t{1} << 30});
+  const Session session(runtime, uint64_t{1} << 28);
+  const auto table = Rows(session, 100000);
+  const auto budget = std::make_shared<detail::QueryBudget>(LedgerOf(session), 1 << 28);
+  CHECK(!detail::ColumnNumbers::Of(table, kLate, budget, 1, true));
+  for (const bool there : {false, true}) {
+    const auto numbers = detail::ColumnNumbers::Of(table, kLate, budget, 1, true);
+    CHECK(numbers && numbers->AreThere() == there);
+    for (const auto& batch : table.batches()) {
+      const auto column = numbers->Read(batch, 0);
+      CHECK(column && detail::Dictionary(*column));
+      const detail::StringColumnView texts(detail::Columns(batch)[kLate]), entries(*detail::Dictionary(*column));
+      const auto* const number = reinterpret_cast<const uint32_t*>(column->values.data()) + column->offset;
+      for (uint64_t row = 0; row < batch.num_rows(); ++row) CHECK(number[row] < column->children->length && *entries.Get(number[row]) == *texts.Get(row));
+    }
+  }
+}
+
 // Which columns get numbers, in how many bytes, and that they stay the same.
 void MadeOnce() {
   const auto runtime = MakeTestRuntime({2, 1, uint64_t{1} << 30});
@@ -436,6 +457,7 @@ int main() {
   try {
     RUN(SameRows(1));
     RUN(SameRows(4));
+    RUN(EachNumberHasItsEntry());
     RUN(MadeOnce());
     RUN(GoneWithTheBatch());
     RUN(TogetherFromTheStart());
