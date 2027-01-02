@@ -135,28 +135,38 @@ void ManyKeysAfterAll() {
   }
 }
 
-// Whether few keys are in these pairs. They can be few and very unequal. It goes by the number of rows, too, and never by more keys than a
-// context finds fast.
+// What a context finds in the keys of 8,192 pairs, and what two of them say together. Keys can be few and very unequal. It goes by the
+// number of rows, too, and never by more keys than a context finds fast.
 void WhenItIsUsed() {
+  constexpr int64_t kPairs = 8'192;
   const Schema schema{{{"k", Type::Int64, false, {}}, {"u", Type::Int64, false, {}}}, {}};
   const auto plan = BindGroupBy(BindInput(schema), {Col("k"), Col("u")}, {});
-  const auto few = [&](const auto& key, uint64_t rows, int64_t pairs = 8'192) {
-    std::pmr::monotonic_buffer_resource memory;
+  std::pmr::monotonic_buffer_resource memory;
+  // The pairs of the rows from `first` on. A key comes from the place of the row and a random number.
+  const auto sample = [&](const auto& key, int64_t first) {
     GroupContext context;
     context.Init(&memory, plan);
     constexpr std::array<uint8_t, 2> valid{1, 1};
-    for (int64_t row = 0; row < pairs; ++row) {
-      const std::array pair{int64_t(key(int64_t((uint64_t(row) * 0x9E3779B97F4A7C15) >> 24))), row * 1'000'003};
+    for (int64_t row = first; row < first + kPairs; ++row) {
+      const std::array pair{int64_t(key(row, int64_t((uint64_t(row) * 0x9E3779B97F4A7C15) >> 24))), row * 1'000'003};
       context.state->FindOrInsert(pair, valid, HashGroupKey(HashGroupKey(0, pair[0], true), pair[1], true));
     }
-    return PairCounts::FewKeys(*context.state, 1, rows, &memory);
+    return PairCounts::Sample(*context.state, 1, &memory);
   };
-  const auto one_of = [](int64_t keys) { return [keys](int64_t random) { return random % keys; }; };
-  CHECK(few(one_of(100), 10'000'000) && few(one_of(8'000), 10'000'000) && !few(one_of(40'000), 10'000'000) && !few(one_of(10'000'000), 1'000'000'000));
+  const auto few = [&](const auto& key, uint64_t rows) {
+    const auto a = sample(key, 0), b = sample(key, 50'000);
+    return PairCounts::CanBeFew(a, kPairs, rows) && PairCounts::CanBeFew(b, kPairs, rows) && PairCounts::SameKeys(a, b);
+  };
+  const auto one_of = [](int64_t keys) { return [keys](int64_t, int64_t random) { return random % keys; }; };
+  CHECK(few(one_of(1), 10'000'000) && few(one_of(100), 10'000'000) && few(one_of(8'000), 10'000'000) && !few(one_of(40'000), 10'000'000) && !few(one_of(10'000'000), 1'000'000'000));
   CHECK(few(one_of(5'000), 400'000) && !few(one_of(5'000), 200'000));
   CHECK(few(one_of(300), 0) && !few(one_of(5'000), 0));  // Nobody knows how many rows come.
-  CHECK(few([](int64_t random) { return random % 10 ? 0 : random / 10 % 200; }, 1'000'000));
-  CHECK(!few([](int64_t random) { return random % 10 ? 0 : random; }, 1'000'000'000));  // Every tenth has a key of its own.
+  const auto unequal = [](int64_t, int64_t random) { return random % 10 ? random % 10 : 100 + random / 10 % (1 + random / 100'000 % 400); };
+  CHECK(few(unequal, 1'000'000));
+  CHECK(!few([](int64_t, int64_t random) { return random % 10 ? 0 : random; }, 1'000'000'000));  // Every tenth has a key of its own.
+  // Rows with the same key lie together, as many as each of the users of a shop has. A context sees few of these.
+  for (const int64_t together : {10, 100, 1'000}) CHECK(!few([=](int64_t row, int64_t) { return row / together; }, 1'000'000'000));
+  CHECK(!few([](int64_t row, int64_t random) { return random % 5 ? row / 100 : -1; }, 1'000'000'000));
 }
 
 const std::vector<std::string> kQueries{"SELECT text, count(DISTINCT v_large) AS n FROM rows GROUP BY text", "SELECT long_text, flag, count(DISTINCT v_small) AS n FROM rows WHERE r % 7 > 0 GROUP BY long_text, flag ORDER BY n DESC LIMIT 5",

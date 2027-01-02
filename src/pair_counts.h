@@ -25,9 +25,17 @@ class PairCounts {
  public:
   // `pairs` is the first of the two steps, and `count` counts its groups by all keys but the last one, which is x.
   static bool Takes(const BoundPlan& pairs, const BoundPlan& count);
-  // Whether that pays, going by these groups of the first step: if each of their keys has 64 of `rows` at least, and if a table of the
-  // keys fits into the cache of a context. `rows` is zero if nobody knows it.
-  static bool FewKeys(const GroupState& pairs, size_t keys, uint64_t rows, std::pmr::memory_resource* memory);
+  // That pays if each key has 64 of all rows at least, and if a table of the keys fits into the cache of a context. But rows with the same
+  // key often lie together, and then a context finds few keys where it is now and others later. So two of them have to find the same
+  // ones, at different places. This is what one has found: the hashes of the keys of its pairs, in order and each once.
+  struct KeySample {
+    std::pmr::vector<uint64_t> hashes;
+    double keys = 0;  // How many there are, by how many of them it has met once and twice.
+  };
+  static KeySample Sample(const GroupState& pairs, size_t keys, std::pmr::memory_resource* memory);
+  // `rows` is zero if nobody knows it. Then it goes by these pairs.
+  static bool CanBeFew(const KeySample& sample, size_t pairs, uint64_t rows);
+  static bool SameKeys(const KeySample& a, const KeySample& b);
 
   PairCounts(std::pmr::memory_resource* resource, std::shared_ptr<QueryBudget> budget, const BoundPlan& pairs, const BoundPlan& count,
              size_t contexts, size_t partitions, size_t block_rows);

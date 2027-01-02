@@ -5057,16 +5057,29 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     return InvokeResult::Ready;
   }
 
-  // Whether the pairs of this context have so few keys that PairCounts is the faster way. Once it has so many of them, and not with every
-  // batch. Call it without the lock.
+  // Whether the pairs of this context have so few keys that PairCounts is the faster way, and another context has found the same keys. It
+  // looks once it has so many pairs, and not with every batch. Call it without the lock.
   bool HasFewKeys(size_t index) {
     if (pair_counts_active_.load(std::memory_order_relaxed) || radix_active_.load(std::memory_order_relaxed)) return false;
     auto& group = groups_[index];
     if (!group.state || group.state->size() <= std::max(group.pairs_seen, DistinctState::SmallSetRows().load(std::memory_order_relaxed))) return false;
     // A bit for each pair is faster.
     if (group.state->DistinctWords()) return false;
-    group.pairs_seen = 4 * group.state->size();
-    return PairCounts::FewKeys(*group.state, prefix_->keys.size(), input_rows_known_ ? input_rows_ : 0, resource_.get());
+    const auto pairs = group.state->size();
+    group.pairs_seen = 2 * pairs;
+    auto sample = PairCounts::Sample(*group.state, prefix_->keys.size(), resource_.get());
+    if (!PairCounts::CanBeFew(sample, pairs, input_rows_known_ ? input_rows_ : 0)) return false;
+    std::shared_ptr<const PairCounts::KeySample> other;
+    {
+      std::lock_guard lock(key_sample_mutex_);
+      other = key_sample_context_ == index ? nullptr : key_sample_;
+      if (!other) {
+        key_sample_ = std::allocate_shared<const PairCounts::KeySample>(ResourceAllocator<PairCounts::KeySample>(resource_), std::move(sample));
+        key_sample_context_ = index;
+        return false;
+      }
+    }
+    return PairCounts::SameKeys(sample, *other);
   }
   // Returns whether others that waited for a place among those that group can go on now. Here nobody needs a table of pairs.
   bool StartPairCounts() {
@@ -6850,6 +6863,10 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
   // Takes the place of the groups if they have few keys, see HasFewKeys.
   std::shared_ptr<PairCounts> pair_counts_;
   std::atomic<bool> pair_counts_active_{false};
+  // What the first context has found, and which one that was.
+  std::mutex key_sample_mutex_;
+  std::shared_ptr<const PairCounts::KeySample> key_sample_;
+  size_t key_sample_context_ = SIZE_MAX;
   bool counts_pairs_ = false;
   const SumFilter* SumPredicate() const { return std::get_if<SumFilter>(&pruning_); }
   const GroupTopK* GroupLimit() const { return std::get_if<GroupTopK>(&pruning_); }

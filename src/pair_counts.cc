@@ -31,21 +31,39 @@ bool PairCounts::Takes(const BoundPlan& pairs, const BoundPlan& count) {
   return !InternedGroupKey(type) && type != Type::Boolean && !(type.integer_bits() && type.integer_bits() <= 16);
 }
 
-bool PairCounts::FewKeys(const GroupState& pairs, size_t keys, uint64_t rows, std::pmr::memory_resource* memory) {
-  constexpr size_t kSample = 8192;
-  std::pmr::vector<uint64_t> sample(memory);
-  for (size_t id = 0, step = std::max<size_t>(1, pairs.size() / kSample); id < pairs.size(); id += step) sample.push_back(pairs.RadixKeyHash(id, keys));
-  std::ranges::sort(sample);
-  uint64_t all = 0, once = 0, twice = 0;
-  for (size_t first = 0, next = 0; first < sample.size(); first = next) {
-    while (next < sample.size() && sample[next] == sample[first]) ++next;
-    ++all;
+PairCounts::KeySample PairCounts::Sample(const GroupState& pairs, size_t keys, std::pmr::memory_resource* memory) {
+  constexpr size_t kPairs = 8192;
+  KeySample sample{std::pmr::vector<uint64_t>(memory)};
+  auto& hashes = sample.hashes;
+  for (size_t id = 0, step = std::max<size_t>(1, pairs.size() / kPairs); id < pairs.size(); id += step) hashes.push_back(pairs.RadixKeyHash(id, keys));
+  std::ranges::sort(hashes);
+  double once = 0, twice = 0;
+  size_t kept = 0;
+  for (size_t first = 0, next = 0; first < hashes.size(); first = next) {
+    while (next < hashes.size() && hashes[next] == hashes[first]) ++next;
     once += next - first == 1;
     twice += next - first == 2;
+    hashes[kept++] = hashes[first];
   }
-  // Chao's estimate of how many there are, from those that were met once and twice.
-  const auto most = all + once * once / (2 * std::max<uint64_t>(1, twice));
-  return most <= kMostKeys && most * kRowsEach <= std::max<uint64_t>(rows, 8 * pairs.size());
+  hashes.resize(kept);
+  sample.keys = static_cast<double>(kept) + once * once / (2 * std::max(1.0, twice));  // Chao's estimate.
+  return sample;
+}
+
+bool PairCounts::CanBeFew(const KeySample& sample, size_t pairs, uint64_t rows) {
+  return sample.keys <= kMostKeys && sample.keys * kRowsEach <= static_cast<double>(std::max<uint64_t>(rows, 8 * pairs));
+}
+
+bool PairCounts::SameKeys(const KeySample& a, const KeySample& b) {
+  size_t both = 0;
+  for (size_t i = 0, j = 0; i < a.hashes.size() && j < b.hashes.size();) {
+    const auto x = a.hashes[i], y = b.hashes[j];
+    both += x == y;
+    i += x <= y;
+    j += y <= x;
+  }
+  // If both have met the same keys at random, each has missed some, but together they have no more than each of them foretells.
+  return static_cast<double>(a.hashes.size() + b.hashes.size() - both) <= std::max(a.keys, b.keys) * 9 / 8;
 }
 
 PairCounts::PairCounts(std::pmr::memory_resource* resource, std::shared_ptr<QueryBudget> budget, const BoundPlan& pairs, const BoundPlan& count,
