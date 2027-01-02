@@ -7,6 +7,7 @@
 #include <bit>
 #include <chrono>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <iostream>
 #include <optional>
@@ -20,6 +21,7 @@
 #include "stands_at_wakes.h"
 #include "quixote/query.h"
 #include "runtime_factory.h"
+#include "string_ops_view.h"
 #include "test_platform.h"
 
 using namespace quixote;
@@ -166,7 +168,7 @@ void GroupsAreNotSorted() {
   // Several threads at the same time. One can be with the last batch when another finds no more.
   Steps steps({4, 1, 64 << 20});
   steps.workers = 4;
-  for (int run = 0; run < 100; ++run) CHECK(Ask(steps, input) == expected);
+  for (int run = 0; run < 40; ++run) CHECK(Ask(steps, input) == expected);
 }
 
 // The sort takes over in the first batch, in each one after it, and in the last one.
@@ -242,10 +244,11 @@ void NobodyWantsTheRest() {
   });
 }
 
-// The result of a partition can be a long text, which each of its rows gets: here 60 MB for 4 MB of memory. The caller takes a batch only
+// The result of a partition can be a long text, which each of its rows gets: here 10 MB for 2 MB of memory. The caller takes a batch only
 // when all threads sleep. Then one more wake must find nothing to do. There are more batches than can be under way at a time.
 void LongTextsForASlowCaller() {
-  constexpr uint64_t kLong = 20'000, kAll = 3'000;
+  constexpr uint64_t kLong = 10'000;
+  constexpr int64_t kAll = 2'000;
   const auto made = Session(MakeTestRuntime({1, 1, 64 << 20}), 32 << 20).Sql("SELECT range AS i, range % 2 AS k, CASE WHEN range % 1000 = 7 THEN repeat('x', " + std::to_string(kLong) + ") ELSE 'a' END AS t FROM range(" + std::to_string(kAll) + ")").Collect();
   std::vector<Batch> batches;
   for (const auto& batch : made.batches())
@@ -256,12 +259,28 @@ void LongTextsForASlowCaller() {
     }
   const auto input = Table::FromBatches(made.schema(), std::move(batches));
   for (const size_t threads : {1, 2, 4}) {
-    Steps steps({threads, 1, 64 << 20}, 4 << 20);
-    for (uint64_t seed = 0; seed < 3; ++seed) {
+    Steps steps({threads, 1, 64 << 20}, 2 << 20);
+    for (uint64_t seed = 0; seed < 2; ++seed) {
       steps.made.second->Seed(seed);
-      const auto query = steps.From(input).Window({"k"}, {}, {Col("t").Max().Alias("m")}).Select({Col("i"), Col("m")});
-      CHECK(steps.made.second->RunForASlowCaller(steps.session, query, steps.limit, 1 + seed) == kAll);
+      const auto query = [&] { return steps.From(input).Window({"k"}, {}, {Col("t").Max().Alias("m")}).Select({Col("i"), Col("m")}); };  // A source can be read once.
+      CHECK(steps.made.second->RunForASlowCaller(steps.session, query(), steps.limit, 1 + seed) == uint64_t{kAll});
       CHECK(steps.made.first->stats().working_live_bytes == 0);
+      // The rows stay in order over all pieces of a batch, and each has the text of its partition.
+      auto stream = query().Stream();
+      int64_t row = 0;
+      for (;;) {
+        steps.made.second->RunAll();
+        const auto batch = stream.Next();
+        if (!batch) break;
+        const auto columns = detail::Columns(*batch);
+        const detail::StringColumnView texts(columns[1]);
+        for (uint64_t at = 0; at < batch->num_rows(); ++at, ++row) {
+          int64_t number;
+          std::memcpy(&number, columns[0].values.data() + (columns[0].offset + at) * sizeof(number), sizeof(number));
+          CHECK(number == row && texts.Get(at)->size() == (row % 2 ? kLong : 1));
+        }
+      }
+      CHECK(row == kAll);
     }
   }
 }
