@@ -94,6 +94,19 @@ def test_names_and_nulls(query):
         ("i", True), ("round(i, 0)", True), ("round(m, -1)", True), ("like(s, p)", True), ("like(s, p, '!')", True), ("is_null(i)", False), ("coalesce(i, n)", True), ("coalesce(i, 1)", False), ("try_cast(is_not_null(i))", True), ("and", True), ("not(is_null(b))", False), ("is_null((i - j))", False)]
 
 
+def test_like_with_an_escape_character_and_a_constant_pattern(query):
+    """It takes a faster way than a pattern that each row has, and gives the same rows and the same name."""
+    def rows(pattern):
+        return query.select(s.like(pattern, escape="!").alias("r")).collect().rows()
+
+    for pattern in ["h!%%", "h%", "%!_", "plain", "!!", "%" * 999 + "!_", "_%" * 499 + "!%", "%" * 1200 + "!_"]:
+        assert rows(pattern) == rows(qe.lit(pattern).concat("")), pattern[:20]
+    for pattern in ("a!", qe.lit("a!").concat("")):
+        with pytest.raises(ValueError, match="incomplete ESCAPE"):
+            rows(pattern)
+    assert query.select(s.like("a!%", escape="!"), s.like("a%", escape="!")).schema.names == ("like(s, a!%, '!')", "like(s, a%, '!')")
+
+
 REFUSED = [
     # Values that no expression takes.
     (lambda: bool(i != 0), TypeError, "truth value"), (lambda: bool(b & True), TypeError, "truth value"), (lambda: i.round(True), TypeError, ""), (lambda: i.round(1.5), TypeError, ""), (lambda: i.trunc("1"), TypeError, ""),
