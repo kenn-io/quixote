@@ -154,6 +154,7 @@ std::set<std::string> CollectSqlSourceCandidates(const std::filesystem::path& sq
     candidates.insert("to_" + tok);
     candidates.insert("list_" + tok);
     candidates.insert("array_" + tok);
+    if (tok.starts_with("list_")) candidates.insert("array_" + tok.substr(5));
   }
   return candidates;
 }
@@ -331,10 +332,91 @@ void TestSignatureAccuracy() {
   // list_zip: trailing boolean overload.
   CHECK(session.Sql("SELECT list_zip([1, 2], true)").Collect().num_rows() == 1);
   CHECK(session.Sql("SELECT list_zip([1, 2], [3], true)").Collect().num_rows() == 1);
+  CHECK(session.Sql("SELECT list_zip([1, 2], [3], [4, 5], true)").Collect().num_rows() == 1);
   const auto zip_sigs = find_all("list_zip", FunctionKind::Scalar);
   CHECK(std::ranges::any_of(zip_sigs, [](const FunctionInfo* f) {
     return !f->parameters.empty() && f->parameters.back().type == "boolean";
   }));
+
+  // sum(boolean) -> int64.
+  expect_type("SELECT sum(true)", Type::Int64);
+  const auto sum_sigs = find_all("sum", FunctionKind::Aggregate);
+  CHECK(std::ranges::any_of(sum_sigs, [](const FunctionInfo* f) {
+    return f->parameters.size() == 1 && f->parameters[0].type == "boolean" && f->return_type == "int64";
+  }));
+  CHECK(session.Sql("SELECT 1 FROM quixote_functions() WHERE function_name = 'sum' AND function_type = 'aggregate' "
+                    "AND parameter_types = ['boolean'] AND return_type = 'int64'")
+            .Collect().num_rows() == 1);
+
+  // Duration overloads: abs, mod, day, hour, minute, second, epoch, date_part, datepart, extract, quantile_cont, percentile_cont.
+  const auto dur_us = Type::Duration(TimeUnit::Micro);
+  expect_type("SELECT abs(INTERVAL '5 seconds')", dur_us);
+  expect_type("SELECT mod(INTERVAL '5 seconds', INTERVAL '2 seconds')", dur_us);
+  expect_type("SELECT day(INTERVAL '3 days')", Type::Int64);
+  expect_type("SELECT hour(INTERVAL '25 hours')", Type::Int64);
+  expect_type("SELECT minute(INTERVAL '90 minutes')", Type::Int64);
+  expect_type("SELECT second(INTERVAL '90 seconds')", Type::Int64);
+  expect_type("SELECT epoch(INTERVAL '90 seconds')", Type::Float64);
+  expect_type("SELECT date_part('hour', INTERVAL '25 hours')", Type::Int64);
+  expect_type("SELECT datepart('epoch', INTERVAL '90 seconds')", Type::Float64);
+  expect_type("SELECT extract(second FROM INTERVAL '90 seconds')", Type::Int64);
+  expect_type("SELECT quantile_cont(INTERVAL '10 seconds', 0.5)", dur_us);
+  expect_type("SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY INTERVAL '10 seconds')", dur_us);
+  auto has_sig = [&](std::string_view name, FunctionKind kind, std::initializer_list<std::string_view> ptypes,
+                     std::string_view ret) {
+    const auto matches = find_all(name, kind);
+    const bool in_cpp = std::ranges::any_of(matches, [&](const FunctionInfo* f) {
+      if (f->return_type != ret || f->parameters.size() != ptypes.size()) return false;
+      size_t i = 0;
+      for (std::string_view pt : ptypes) {
+        if (f->parameters[i++].type != pt) return false;
+      }
+      return true;
+    });
+    std::string ptypes_sql = "[";
+    size_t i = 0;
+    for (std::string_view pt : ptypes) {
+      if (i++ > 0) ptypes_sql += ", ";
+      ptypes_sql += "'" + std::string(pt) + "'";
+    }
+    ptypes_sql += "]";
+    const char* kind_sql = kind == FunctionKind::Aggregate ? "aggregate" : "scalar";
+    const bool in_sql =
+        session.Sql("SELECT 1 FROM quixote_functions() WHERE function_name = '" + std::string(name) +
+                    "' AND function_type = '" + kind_sql + "' AND parameter_types = " + ptypes_sql +
+                    " AND return_type = '" + std::string(ret) + "'")
+            .Collect().num_rows() == 1;
+    CHECK_MSG(in_cpp && in_sql, std::string(name) + " missing expected overload");
+  };
+  has_sig("abs", FunctionKind::Scalar, {"interval"}, "interval");
+  has_sig("mod", FunctionKind::Scalar, {"interval", "interval"}, "interval");
+  for (std::string_view part : {"day", "hour", "minute", "second"}) {
+    has_sig(part, FunctionKind::Scalar, {"interval"}, "int64");
+  }
+  has_sig("epoch", FunctionKind::Scalar, {"interval"}, "float64");
+  for (std::string_view dp : {"date_part", "datepart", "extract"}) {
+    has_sig(dp, FunctionKind::Scalar, {"text", "interval"}, "numeric");
+  }
+  has_sig("quantile_cont", FunctionKind::Aggregate, {"interval", "numeric"}, "interval");
+  has_sig("percentile_cont", FunctionKind::Aggregate, {"numeric"}, "interval");
+
+  // date_add(date, integer) -> date alongside date_add(temporal, interval) -> temporal.
+  expect_type("SELECT date_add(DATE '2026-01-01', 3)", Type::Date32);
+  expect_type("SELECT date_add(DATE '2026-01-01', INTERVAL '1 day')", Type::Date32);
+  has_sig("date_add", FunctionKind::Scalar, {"temporal", "integer"}, "temporal");
+  has_sig("date_add", FunctionKind::Scalar, {"temporal", "interval"}, "temporal");
+
+  // struct_field / struct_extract on map with text keys.
+  expect_type("SELECT struct_extract(map(['a'], [1]), 'a')", Type::Int64);
+  expect_type("SELECT struct_field(map(['a'], [1]), 'a')", Type::Int64);
+  has_sig("struct_extract", FunctionKind::Scalar, {"map", "text"}, "any");
+  has_sig("struct_field", FunctionKind::Scalar, {"map", "text"}, "any");
+
+  // list_string_agg preserves binary as well as text.
+  expect_type("SELECT list_string_agg(['a', 'b'])", Type::Utf8);
+  expect_type("SELECT list_string_agg([CAST('a' AS BLOB), CAST('b' AS BLOB)])", Type::Binary());
+  has_sig("list_string_agg", FunctionKind::Scalar, {"list"}, "text");
+  has_sig("list_string_agg", FunctionKind::Scalar, {"list"}, "binary");
 
   // quantile, median, string_agg, strptime, percentile_*, position, extract.
   expect_type("SELECT quantile(CAST(42 AS SMALLINT), 0.5)", Type::Int16);
@@ -357,7 +439,7 @@ void TestSignatureAccuracy() {
   CHECK(find_all("position", FunctionKind::Scalar).size() == 1);
 
   expect_type("SELECT extract(year FROM current_date)", Type::Int64);
-  CHECK(find_all("extract", FunctionKind::Scalar).size() == 1);
+  CHECK(find_all("extract", FunctionKind::Scalar).size() == 2);
 
   expect_type("SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY 1)", Type::Float64);
   expect_type("SELECT percentile_disc(0.5) WITHIN GROUP (ORDER BY 'a')", Type::Utf8);
@@ -377,6 +459,25 @@ void TestMemoryAccountingAndUtf8Validation() {
       resource_limited = e.code() == ErrorCode::ResourceLimit;
     }
     CHECK(resource_limited);
+  }
+  {
+    // Many short/empty examples must stay bounded by the query memory limit without untracked temporary vectors.
+    auto tight_rt = MakeTestRuntime({1, 1, 64 * 1024});
+    Session tight(tight_rt, 64 * 1024);
+    ScalarFunction many_ex;
+    many_ex.arguments = {Type::Int64};
+    many_ex.result = Type::Int64;
+    many_ex.open = [](const CallRequest&) -> std::shared_ptr<FunctionEvaluator> { return {}; };
+    many_ex.metadata.examples.assign(50'000, "");
+    tight.RegisterFunction("many_short_examples", many_ex);
+    bool resource_limited = false;
+    try {
+      (void)tight.Sql("SELECT examples FROM quixote_functions() WHERE function_name = 'many_short_examples'").Collect();
+    } catch (const EngineError& e) {
+      resource_limited = e.code() == ErrorCode::ResourceLimit;
+    }
+    CHECK(resource_limited);
+    CHECK(tight_rt->stats().held_bytes == 0);
   }
   {
     auto rt = MakeTestRuntime({1, 1, 64 * 1024 * 1024});
@@ -523,6 +624,8 @@ void TestRegisteredFunctionsAndMetadata() {
       "varargs, return_type, description, "
       "array_to_string(examples, ' ; ') AS exs "
       "FROM quixote_functions() WHERE origin = 'registered' ORDER BY lower(function_name), function_type");
+  // Planning-time snapshot: registering a new function between Sql() and Collect() does not change the planned query.
+  session.RegisterFunction("acme_later", scalar);
   const auto tbl = q.Collect();
   const auto rows = Utf8Rows(tbl);
   const std::vector<std::string> expected = {
@@ -532,9 +635,6 @@ void TestRegisteredFunctionsAndMetadata() {
       "acme_sketch|aggregate|registered|arg1|float64|false|null|int64|Counts sketches|SELECT acme_sketch(v) FROM t ; SELECT acme_sketch(v) FILTER (WHERE v > 0) FROM t",
   };
   CHECK_MSG(rows == expected, rows.empty() ? "empty" : rows[0]);
-
-  // Planning-time snapshot: registering a new function after Sql() does not change the planned query.
-  session.RegisterFunction("acme_later", scalar);
   CHECK(q.Collect().num_rows() == 4);
   CHECK(session.Sql("SELECT * FROM quixote_functions() WHERE origin = 'registered'").Collect().num_rows() == 5);
 

@@ -40,6 +40,7 @@ S|if,iff|condition:B,then_value:a,else_value:a|a
 S|typeof|value:a|U
 S|grouping|*a|I
 S|abs,floor,ceil,ceiling|value:n|n
+S|abs|value:v|v
 S|round,trunc|value:n,digits:i?|n
 S|round_even,roundbankers|value:n,digits:i|n
 S|sign|value:n|8
@@ -48,6 +49,7 @@ S|log|value:n|F
 S|log|base:n,value:n|F
 S|power,pow|base:n,exponent:n|F
 S|mod|dividend:n,divisor:n|n
+S|mod|dividend:v,divisor:v|v
 S|atan2|y:n,x:n|F
 S|isnan,isinf,isfinite|value:n|B
 S|xor|a:i,b:i|i
@@ -58,11 +60,14 @@ S|current_date,today||D
 S|now||Z
 S|year,month,day,hour,minute,second,dow,dayofweek,weekday,isodow,doy,dayofyear,week,weekofyear,quarter|value:d|I
 S|millisecond,microsecond|value:d|I
-S|millisecond,microsecond|value:v|I
+S|day,hour,minute,second,millisecond,microsecond|value:v|I
 S|epoch|value:d|F
+S|epoch|value:v|F
 S|date_part,datepart,extract|unit:t,value:d|n
+S|date_part,datepart,extract|unit:t,value:v|n
 S|date_trunc|unit:t,value:d|d
 S|date_add|value:d,delta:v|d
+S|date_add|value:d,days:i|d
 S|date_add_days|value:d,days:i|d
 S|date_diff_days|end_date:d,start_date:d|I
 S|date_diff,datediff|unit:t,start:d,end:d|I
@@ -119,6 +124,7 @@ S|regexp_replace|value:t,pattern:t,replacement:t,all:B|t
 S|list_value,list_pack|*a|l
 S|struct_pack|field:a,*a|s
 S|struct_field,struct_extract|value:s,field:t|a
+S|struct_field,struct_extract|value:m,field:t|a
 S|unnest,unlist|value:l|a
 S|list_length,array_length,len|value:l|I
 S|list_length,array_length,len|value:t|I
@@ -149,6 +155,7 @@ S|list_aggregate,list_aggr,array_aggregate,array_aggr,aggregate|value:l,aggregat
 S|list_sum,list_avg,list_min,list_max,list_any_value,list_first,list_last|value:l|a
 S|list_bool_and,list_bool_or|value:l|B
 S|list_string_agg|value:l|t
+S|list_string_agg|value:l|b
 S|map||m
 S|map|keys:l,values:l|m
 S|map_keys,map_values,map_entries|value:m|l
@@ -161,6 +168,7 @@ S|range,generate_series|start:d,stop:d,step:v|l
 A|count|value:a|I
 A|sum|value:n|n
 A|sum|value:v|v
+A|sum|value:B|I
 A|avg|value:n|F
 A|avg|value:v|v
 A|min,max,any_value,first,last|value:a|a
@@ -175,8 +183,10 @@ A|regr_count|y:n,x:n|I
 A|quantile,quantile_disc|value:a,fraction:n|a
 A|quantile_cont|value:n,fraction:n|n
 A|quantile_cont|value:d,fraction:n|d
+A|quantile_cont|value:v,fraction:n|v
 A|percentile_cont|fraction:n|n
 A|percentile_cont|fraction:n|d
+A|percentile_cont|fraction:n|v
 A|percentile_disc|fraction:n|a
 A|string_agg,group_concat,listagg|value:t,separator:t?|t
 A|string_agg,group_concat,listagg|value:b,separator:t?|b
@@ -220,11 +230,12 @@ struct TextCell {
   }
 };
 
-detail::Column BuildUtf8Column(const std::shared_ptr<detail::QueryBudget>& budget, std::span<const TextCell> cells) {
-  const size_t count = cells.size();
+template <typename CellAt>
+detail::Column BuildUtf8Column(const std::shared_ptr<detail::QueryBudget>& budget, size_t count, CellAt&& cell_at) {
   size_t data_bytes = 0;
   bool any_null = false;
-  for (const auto& cell : cells) {
+  for (size_t i = 0; i < count; ++i) {
+    const TextCell cell = cell_at(i);
     if (cell.data) data_bytes += cell.size;
     else any_null = true;
   }
@@ -246,10 +257,11 @@ detail::Column BuildUtf8Column(const std::shared_ptr<detail::QueryBudget>& budge
   int32_t cur = 0;
   off[0] = 0;
   for (size_t i = 0; i < count; ++i) {
-    if (cells[i].data) {
+    const TextCell cell = cell_at(i);
+    if (cell.data) {
       if (bits) bits[i >> 3] |= static_cast<uint8_t>(1u << (i & 7));
-      if (cells[i].size) std::memcpy(val + cur, cells[i].data, cells[i].size);
-      cur += static_cast<int32_t>(cells[i].size);
+      if (cell.size) std::memcpy(val + cur, cell.data, cell.size);
+      cur += static_cast<int32_t>(cell.size);
     }
     off[i + 1] = cur;
   }
@@ -257,10 +269,8 @@ detail::Column BuildUtf8Column(const std::shared_ptr<detail::QueryBudget>& budge
   return detail::Column{std::move(values).Freeze(), std::move(validity), 0, 0, std::move(offsets).Freeze(), 4};
 }
 
-detail::Column BuildListColumn(const std::shared_ptr<detail::QueryBudget>& budget, const Type& list_type,
-                               std::span<const int32_t> ends, size_t total, detail::Column child) {
-  auto offsets = detail::MutableBuffer::Allocate(budget, ends.size() * sizeof(int32_t));
-  std::memcpy(offsets.data(), ends.data(), ends.size() * sizeof(int32_t));
+detail::Column MakeListColumn(const std::shared_ptr<detail::QueryBudget>& budget, const Type& list_type,
+                              detail::MutableBuffer offsets, size_t total, detail::Column child) {
   detail::Column out{{}, {}, 0, 0, std::move(offsets).Freeze(), 4};
   out.children = detail::NestedColumns::Make(budget, list_type, total, [&](size_t) { return std::move(child); });
   return out;
@@ -416,55 +426,81 @@ detail::Column BuildFunctionColumn(const std::shared_ptr<detail::QueryBudget>& b
   const size_t n = rows.size();
   constexpr size_t kMaxInt32 = static_cast<size_t>(std::numeric_limits<int32_t>::max());
   if (col == 3 || col == 4 || col == 9) {
-    std::vector<int32_t> ends(n + 1);
-    std::vector<TextCell> items;
     size_t total = 0;
-    for (size_t r : rows) total += col == 9 ? funcs[r].examples.size() : funcs[r].parameters.size();
+    size_t data_bytes = 0;
+    for (size_t r : rows) {
+      const auto& f = funcs[r];
+      if (col == 9) {
+        total += f.examples.size();
+        for (const auto& ex : f.examples) data_bytes += ex.size();
+      } else {
+        total += f.parameters.size();
+        for (const auto& p : f.parameters) data_bytes += (col == 3 ? p.name.size() : p.type.size());
+      }
+    }
     if (total > kMaxInt32)
       throw EngineError(ErrorCode::ResourceLimit, "quixote_functions() list column exceeds the 32-bit offset limit");
-    items.reserve(total);
+    if (data_bytes > kMaxInt32)
+      throw EngineError(ErrorCode::ResourceLimit, "quixote_functions() text column exceeds the 32-bit offset limit");
+    auto list_offsets = detail::MutableBuffer::Allocate(budget, (n + 1) * sizeof(int32_t));
+    auto str_offsets = detail::MutableBuffer::Allocate(budget, (total + 1) * sizeof(int32_t));
+    auto str_values = detail::MutableBuffer::Allocate(budget, std::max<size_t>(1, data_bytes));
+    auto* list_off = reinterpret_cast<int32_t*>(list_offsets.data());
+    auto* str_off = reinterpret_cast<int32_t*>(str_offsets.data());
+    auto* str_val = reinterpret_cast<char*>(str_values.data());
+    list_off[0] = 0;
+    str_off[0] = 0;
+    size_t item_idx = 0;
+    int32_t cur = 0;
+    auto write_text = [&](std::string_view s) {
+      if (!s.empty()) std::memcpy(str_val + cur, s.data(), s.size());
+      cur += static_cast<int32_t>(s.size());
+      str_off[++item_idx] = cur;
+    };
     for (size_t i = 0; i < n; ++i) {
       const auto& f = funcs[rows[i]];
       if (col == 9) {
-        for (const auto& ex : f.examples) items.push_back(TextCell::Of(ex));
+        for (const auto& ex : f.examples) write_text(ex);
       } else {
-        for (const auto& p : f.parameters) items.push_back(TextCell::Of(col == 3 ? p.name : p.type));
+        for (const auto& p : f.parameters) write_text(col == 3 ? std::string_view(p.name) : std::string_view(p.type));
       }
-      ends[i + 1] = static_cast<int32_t>(items.size());
+      list_off[i + 1] = static_cast<int32_t>(item_idx);
     }
-    return BuildListColumn(budget, schema.fields[col].type, ends, items.size(), BuildUtf8Column(budget, items));
+    detail::Column child{std::move(str_values).Freeze(), {}, 0, 0, std::move(str_offsets).Freeze(), 4};
+    return MakeListColumn(budget, schema.fields[col].type, std::move(list_offsets), total, std::move(child));
   }
   if (col == 5) {
-    std::vector<int32_t> ends(n + 1);
     size_t total = 0;
     for (size_t r : rows) total += funcs[r].parameters.size();
     if (total > kMaxInt32)
       throw EngineError(ErrorCode::ResourceLimit, "quixote_functions() list column exceeds the 32-bit offset limit");
+    auto list_offsets = detail::MutableBuffer::Allocate(budget, (n + 1) * sizeof(int32_t));
     const size_t bitmap = (total + 7) / 8;
     auto values = detail::MutableBuffer::Allocate(budget, std::max<size_t>(1, bitmap));
     if (bitmap) std::memset(values.data(), 0, bitmap);
+    auto* list_off = reinterpret_cast<int32_t*>(list_offsets.data());
     auto* bits = reinterpret_cast<uint8_t*>(values.data());
+    list_off[0] = 0;
     size_t bit_idx = 0;
     for (size_t i = 0; i < n; ++i) {
       for (const auto& p : funcs[rows[i]].parameters) {
         if (p.optional) bits[bit_idx >> 3] |= static_cast<uint8_t>(1u << (bit_idx & 7));
         ++bit_idx;
       }
-      ends[i + 1] = static_cast<int32_t>(bit_idx);
+      list_off[i + 1] = static_cast<int32_t>(bit_idx);
     }
-    return BuildListColumn(budget, schema.fields[col].type, ends, total, detail::Column{std::move(values).Freeze()});
+    return MakeListColumn(budget, schema.fields[col].type, std::move(list_offsets), total,
+                          detail::Column{std::move(values).Freeze()});
   }
-  std::vector<TextCell> cells(n);
-  for (size_t i = 0; i < n; ++i) {
+  return BuildUtf8Column(budget, n, [&](size_t i) -> TextCell {
     const auto& f = funcs[rows[i]];
-    if (col == 0) cells[i] = TextCell::Of(f.name);
-    else if (col == 1) cells[i] = TextCell::Of(kKindNames[static_cast<uint8_t>(f.kind)]);
-    else if (col == 2) cells[i] = TextCell::Of(f.origin == FunctionOrigin::Builtin ? "builtin" : "registered");
-    else if (col == 6) cells[i] = TextCell::Opt(f.varargs);
-    else if (col == 7) cells[i] = TextCell::Opt(f.return_type);
-    else cells[i] = TextCell::Opt(f.description);
-  }
-  return BuildUtf8Column(budget, cells);
+    if (col == 0) return TextCell::Of(f.name);
+    if (col == 1) return TextCell::Of(kKindNames[static_cast<uint8_t>(f.kind)]);
+    if (col == 2) return TextCell::Of(f.origin == FunctionOrigin::Builtin ? "builtin" : "registered");
+    if (col == 6) return TextCell::Opt(f.varargs);
+    if (col == 7) return TextCell::Opt(f.return_type);
+    return TextCell::Opt(f.description);
+  });
 }
 
 class FunctionsScanState final : public detail::ScanState {
