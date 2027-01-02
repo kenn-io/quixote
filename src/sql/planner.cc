@@ -4892,11 +4892,11 @@ class PlansForGuess {
 // The types for the columns of a recursive query that start as a NULL without a type, given the types that its
 // last part returns for the types it is given (`plan`). Nothing if there are none.
 //
-// That part is planned for a guess, then for the types that it returned, until these are the same. A column
-// whose type only repeats the guess, such as max(x) for x itself, is null in every row. A second guess finds
-// those, and they get the type of SELECT NULL. A condition can rule out a guess, as in x < DATE '2024-01-01'.
-// `follow` says which ones only repeat it. That alone does not make them null: coalesce(x, '7') takes the type of x, too.
-std::optional<std::vector<Type>> TypesOfNulls(PlannerState& st, size_t columns, std::vector<bool>& follow,
+// That part is planned for a guess, then for the types that it returned, until these are the same. The type of a
+// column can only repeat the guess, such as max(x) for x itself. A second guess finds those, and they get the type
+// of SELECT NULL. They need not be null: coalesce(x, '7') repeats it, too. A condition can rule out a guess, as in
+// x < DATE '2024-01-01'.
+std::optional<std::vector<Type>> TypesOfNulls(PlannerState& st, size_t columns,
                                               const std::function<std::vector<Type>(const std::vector<Type>&)>& plan) {
   std::vector<std::pair<Type, std::vector<Type>>> settled;  // with their guess
   // An error that does not come from the type of a guess, which every guess would have.
@@ -4936,13 +4936,9 @@ std::optional<std::vector<Type>> TypesOfNulls(PlannerState& st, size_t columns, 
     return std::nullopt;
   }
   auto& [guess, types] = settled[0];
-  follow.assign(columns, false);
   if (settled.size() == 2)
     for (size_t i = 0; i < columns; ++i)
-      if (types[i] == guess) {
-        types[i] = settled[1].second[i];
-        follow[i] = types[i] == settled[1].first;
-      }
+      if (types[i] == guess) types[i] = settled[1].second[i];
   return std::move(types);
 }
 
@@ -4995,7 +4991,7 @@ Relation PlanRecursiveCte(PlannerState& st, const CteAst& cte) {
     if (rows.columns[i].untyped_null) nulls.push_back(i);
   if (!nulls.empty() && !st.inferred_params) {
     for (const auto i : nulls) rows.columns[i].untyped_null = false;  // the rounds can put values there
-    std::vector<bool> whole, bare, follow;  // ColumnRef::whole and ::untyped_null for what `plan` has found, and see TypesOfNulls
+    std::vector<bool> whole, bare;  // ColumnRef::whole and ::untyped_null for what `plan` has found
     const auto plan = [&](const std::vector<Type>& given) {
       for (size_t i = 0; i < nulls.size(); ++i) rows.columns[nulls[i]].type = given[i];
       std::vector<Type> found;
@@ -5018,7 +5014,7 @@ Relation PlanRecursiveCte(PlannerState& st, const CteAst& cte) {
     const auto infer = [&] {
       for (const auto i : nulls) rows.columns[i].whole = true;
       for (;;) {
-        auto types = TypesOfNulls(st, nulls.size(), follow, plan);
+        auto types = TypesOfNulls(st, nulls.size(), plan);
         const auto depends = [](const Type& type) { return type.id() == TypeId::Decimal128 || type.is_nested(); };
         if (!types || std::ranges::none_of(*types, depends)) return types;
         (void)plan(*types);
@@ -5066,7 +5062,7 @@ Relation PlanRecursiveCte(PlannerState& st, const CteAst& cte) {
 
     // A column is null in all rows if the last part makes a bare NULL of it from rows in which it is one. Several columns can need
     // each other for that. So first all are taken for null, and then only those that stay.
-    for (size_t i = 0; i < nulls.size(); ++i) if (bare[i] || follow[i]) always_null.push_back(nulls[i]);
+    always_null = nulls;
     for (bool changed = true; changed && !always_null.empty();) {
       for (const auto i : always_null) rows.columns[i].untyped_null = true;
       try {

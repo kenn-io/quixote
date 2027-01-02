@@ -223,6 +223,29 @@ NULL     NULL     NULL
 7        7        NULL
 8        9        2024-01-01
 
+# Columns that take the NULL of each other, in both directions and in a circle.
+query
+WITH RECURSIVE r AS (SELECT 1 AS n, NULL AS a, NULL AS b, NULL AS c, NULL AS d UNION ALL SELECT n + 1, b, NULL, d, c FROM r WHERE n < 3)
+SELECT a, b, c, d FROM r UNION ALL SELECT DATE '2024-01-01', 'text', true, 0.5::DOUBLE ORDER BY a NULLS FIRST
+----
+a date32    b utf8  c boolean  d float64
+NULL        NULL    NULL       NULL
+NULL        NULL    NULL       NULL
+NULL        NULL    NULL       NULL
+2024-01-01  text    true       0.5
+
+# Only a DATE fits to y, so later types for it are errors. That says nothing about x.
+skipif duckdb
+query
+WITH RECURSIVE r AS (SELECT 1 AS n, NULL AS x, NULL AS y UNION ALL SELECT n + 1, x, coalesce(y, DATE '2024-01-01' + 1) FROM r WHERE n < 3)
+SELECT x, y FROM r UNION ALL SELECT 'text', NULL ORDER BY x NULLS FIRST, y NULLS FIRST
+----
+x utf8  y date32
+NULL    NULL
+NULL    2024-01-02
+NULL    2024-01-02
+text    NULL
+
 # One that a round gives a value has the type of that.
 statement error Type
 WITH RECURSIVE r AS (SELECT 1 AS n, NULL AS x UNION ALL SELECT n + 1, coalesce(x, n) FROM r WHERE n < 2) SELECT x FROM r UNION ALL SELECT DATE '2024-01-01'
