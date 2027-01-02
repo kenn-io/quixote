@@ -287,9 +287,10 @@ uint64_t DistinctParts::GrowthBytes(size_t context, size_t rows, uint64_t text_b
     const auto used = [&](size_t block) { return block - std::min(block, c.longest); };
     if (c.text) text_bytes -= std::min<uint64_t>(text_bytes, used(c.text->size - c.text->used));
     for (uint64_t number = c.text ? c.text->number + 1 : 0; text_bytes; ++number) {
-      const auto block = std::max(TextBlockBytes(number) - sizeof(TextBlock), c.longest);
-      bytes += sizeof(TextBlock) + block;
-      text_bytes -= std::min<uint64_t>(text_bytes, std::max(used(block), block / 2));
+      const auto block = std::max(TextBlockBytes(number) - sizeof(TextBlock), c.longest), room = std::max(used(block), block / 2);
+      const uint64_t blocks = TextBlockBytes(number) < kMostTextBytes ? 1 : (text_bytes + room - 1) / room;  // The others have the same size.
+      bytes += blocks * (sizeof(TextBlock) + block);
+      text_bytes -= std::min<uint64_t>(text_bytes, blocks * room);
     }
   }
   return bytes;

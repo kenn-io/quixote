@@ -344,6 +344,8 @@ class DistinctState {
     for (auto& op : operands_) if (op.parts) op.parts->AskForRoom(&*room_);
   }
   bool Asks() const { return asks_; }
+  // Whether rows have gone into the sets since the last write to disk. If not, another one gives nothing back. Only for what DistinctParts can take.
+  bool HasRows() const { return has_rows_.load(std::memory_order_relaxed); }
   // Whether the bytes of the columns tell how much the sets can take. Not if a text is computed, or has a key beside it.
   bool SaysTextGrowth() const {
     return std::ranges::all_of(operands_, [](const auto& op) { return op.layout.kind && (*op.layout.kind != DistinctParts::Kind::Text || op.layout.expr->op == Op::Column); });
@@ -616,6 +618,7 @@ class DistinctState {
   std::optional<GrowthRoom> room_;
   std::optional<GrowthRoom::Taken> batches_room_;
   bool asks_ = false;  // Changes only while no context runs.
+  std::atomic<bool> has_rows_{false};
   std::pmr::memory_resource* table_resource_;
   std::shared_ptr<QueryBudget> budget_;
   const BoundPlan& plan_;

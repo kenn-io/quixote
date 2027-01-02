@@ -1288,6 +1288,7 @@ void DistinctState::AddPlain(size_t worker, size_t d, bool parts, size_t taken, 
   auto& wo = w.ops[d];
   auto& op = operands_[d];
   const auto kind = *op.layout.kind;
+  if (!HasRows()) has_rows_.store(true, std::memory_order_relaxed);
   for (size_t i = 0; kind == DistinctParts::Kind::Text && i < taken; ++i)
     if (w.texts[i].size() > max_row_text_) throw EngineError(ErrorCode::ResourceLimit, "distinct row text exceeds 4 GiB");
   if (parts) {
@@ -2491,6 +2492,7 @@ DistinctTable* DistinctState::NextSpillTable(size_t d, size_t& drain_rows) {
 
 void DistinctState::ResetAfterSpill() {
   if (room_) KeepFree(room_->kept());
+  has_rows_.store(false, std::memory_order_relaxed);
   for (auto& op : operands_) {
     op.partitions.clear();
     op.partitioned.store(false, std::memory_order_relaxed);

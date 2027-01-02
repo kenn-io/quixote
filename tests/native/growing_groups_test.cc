@@ -600,6 +600,34 @@ void TextsThatFitStayInMemory() {
   CHECK(rows.WrittenBy(count, 32 << 20));
 }
 
+// A text that is longer than a slice of rows may be waits until the sets are on disk, if they have more than a quarter of the memory. But what stays
+// after that can be more as well: here are 40 counts of short texts, and for each of them both threads keep a table of 384 KiB. Then nothing waits.
+// If it did, the query would write nothing again and again.
+void ALongTextWaitsOnlyForSetsWithRows() {
+  Rows rows(2, false, 60'000);
+  std::string columns, counts;
+  for (int c = 0; c < 40; ++c) {
+    columns += ", 'w' || (v * v + " + std::to_string(c) + ") % 65521 * 31 % 2503 AS c" + std::to_string(c);
+    counts += "count(DISTINCT c" + std::to_string(c) + ") + ";
+  }
+  rows.stored = rows.session.Sql("SELECT v" + columns + ", CASE WHEN v > 59990 THEN repeat('y', 4000000) ELSE 'short' END AS z FROM stored ORDER BY v").Collect();
+  auto& writes = NumericPartitionHooks().set_writes;
+  writes = 0;
+  std::atomic<bool> done{false};
+  std::thread ends_it([&] {
+    while (!done && writes < 1000) std::this_thread::yield();
+    if (!done) rows.session.Cancel();
+  });
+  std::string error;
+  try {
+    (void)rows.WrittenBy("SELECT " + counts + "count(DISTINCT z), count(*), max(v) FROM t", 100 << 20);
+  } catch (const std::exception& e) { error = e.what(); }
+  done = true;
+  ends_it.join();
+  CHECK(writes > 1 && writes < 60);  // There are not many more slices.
+  if (!error.empty()) throw std::runtime_error(error);
+}
+
 void SetsReachTheDisk(size_t threads, bool source) {
   Rows rows(threads, source, 100'000);
   size_t in_memory = 0, on_disk = 0;
@@ -789,6 +817,7 @@ int main() {
     RUN(SetsThatFitStayInMemory());
     RUN(TextsOfTwoColumnsCountOnce());
     RUN(TextsThatFitStayInMemory());
+    RUN(ALongTextWaitsOnlyForSetsWithRows());
     RUN(SetsReachTheDisk(2, false));
     RUN(SetsReachTheDisk(4, true));
     RUN(SetsAreWrittenOnce());

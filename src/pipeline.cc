@@ -4831,9 +4831,11 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
   }
 
   // Whether sets of texts have to go to disk before the next rows come. There was a text longer than a slice of rows may be, so nobody
-  // knows how long the next ones are. Then the sets may have only the share that leaves three quarters of the memory to one text.
+  // knows how long the next ones are. Then the sets may have only the share that leaves three quarters of the memory to one text. What stays after a
+  // write can be more than that with many counts, such as their tables of short texts. So no text waits for a write that gives nothing back.
   bool LongTextWaits() const {
-    return distinct_ && has_variable_groups_ && distinct_->Asks() && spill_->oversized_keys.load(std::memory_order_relaxed) && DistinctMemoryPressure();
+    return distinct_ && has_variable_groups_ && distinct_->Asks() && spill_->oversized_keys.load(std::memory_order_relaxed) && distinct_->HasRows() &&
+        DistinctMemoryPressure();
   }
 
   // Whether the sets of distinct values, and the groups beside them, have to go to disk after this batch of a context.
@@ -6095,6 +6097,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
           ++spill.distinct_flush_op;
         }
         spill.distinct_flush_op = 0;
+        NumericPartitionHooks().set_writes.fetch_add(1, std::memory_order_relaxed);
         if (!eof_) distinct_->ResetAfterSpill();
         else distinct_.reset();
       }
