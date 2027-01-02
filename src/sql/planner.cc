@@ -2781,7 +2781,8 @@ void ApplyWindowStages(PlannerState& st, Relation& rel, const std::vector<Window
     if (ordered == stages.end()) continue;
     std::erase_if(totals, [&](const Function& function) {
       if (function.binding->spec->frame) return false;
-      const auto plan = detail::BindWindow(*detail::QueryAccess::Data(rel.query).plan, {}, {}, {function.binding->win_expr}).upstream;
+      // A wide table can have a function for each column. So each is bound with the columns that it reads, and not with all.
+      const auto plan = detail::BindWindow(detail::BindInput(ColumnsFor(rel.columns, function.binding->win_expr)), {}, {}, {function.binding->win_expr}).upstream;
       const auto& input = plan->upstream->schema;
       const auto& total = plan->window->functions[0];
       if (!detail::IgnoresOrder(input, total)) return false;
@@ -2843,7 +2844,7 @@ void ApplyWindowStages(PlannerState& st, Relation& rel, const std::vector<Window
         continue;
       }
       const auto& binding = *function.binding;
-      // A wide table can have a function for each column. So each is bound with the columns that it reads, and not with all.
+      // Here too, only the columns that it reads.
       auto few = ColumnsFor(rel.columns, binding.win_expr);
       for (const auto& key : order_keys)
         if (std::ranges::find(few.fields, key.name, &Field::name) == few.fields.end())

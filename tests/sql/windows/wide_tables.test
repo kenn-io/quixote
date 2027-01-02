@@ -24,3 +24,14 @@ c1 int64  a int64  b int64  c float64  d float64  n int64
 2         0        6        3.0        18.0       5
 3         0        6        3.0        18.0       5
 4         0        6        3.0        18.0       5
+
+# Functions without an order can go along with one that has an order, because it reads all rows anyway.
+query
+SELECT c1, rank() OVER (ORDER BY c19) AS n, min(c2) OVER () AS a, max(c20) OVER () AS b, sum(c6::DOUBLE) OVER () AS d, count(c3) OVER () AS e FROM wide ORDER BY c1
+----
+c1 int64  n int64  a int64  b int64  d float64  e int64
+0         1        0        6        18.0       5
+1         4        0        6        18.0       5
+2         3        0        6        18.0       5
+3         2        0        6        18.0       5
+4         5        0        6        18.0       5
