@@ -14,6 +14,7 @@
 #include "kernels.h"
 #include "profile.h"
 #include "string_ops_view.h"
+#include "utf8.h"
 #include "quixote/error.h"
 #include "window.h"
 
