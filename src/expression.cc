@@ -2901,6 +2901,9 @@ bool DecimalCanFail(const BoundExpr& e) {
 }
 }  // namespace
 
+// Whether an interval of constant length is added to a date or a time, such as in ts + INTERVAL 5 HOUR.
+static bool AddsFixedTime(const BoundExpr& e) { return (e.op == Op::DateAddInterval || e.op == Op::DateAddDays) && e.right->op == Op::Literal; }
+
 bool OperatorCanFail(const BoundExpr& e, Overflow overflow) {
   if (!IsComputed(e)) return false;
   if (e.type.id() == TypeId::Decimal128) {
@@ -2909,7 +2912,9 @@ bool OperatorCanFail(const BoundExpr& e, Overflow overflow) {
   }
   if (e.type.has_byte_offsets() || e.type.is_nested()) return true;
   switch (e.op) {
-    case Op::Add: case Op::Subtract: case Op::Multiply: case Op::Negate: return e.can_overflow && overflow == Overflow::Fails;
+    case Op::Add: case Op::Subtract: case Op::Multiply: case Op::Negate:
+      return e.can_overflow && (overflow == Overflow::Fails || overflow == Overflow::TimesMayHide);
+    case Op::DateAddInterval: case Op::DateAddDays: return !AddsFixedTime(e) || (overflow != Overflow::TimesMayHide && overflow != Overflow::AllMayHide);
     case Op::Divide:
     case Op::Less: case Op::LessEqual: case Op::Equal: case Op::NotEqual: case Op::IsDistinctFrom:
     case Op::And: case Op::Or: case Op::Not: case Op::IsNull: case Op::IsNotNull:
@@ -3110,6 +3115,61 @@ size_t ComputedUses(const ExprNode& node, const BoundPlan& input) {
   for (const auto& field : node.fields) uses += ComputedUses(*field.second, input);
   return uses;
 }
+// How often the first part of a node is planned. A BETWEEN of lists or structs compares it with both ends, and a symmetric one twice. Nobody
+// knows the types yet, but the result of another BETWEEN is none of these. Other parts are not nested so deep that it matters.
+int TimesRead(const ExprNode& node) {
+  if (!node.left) return 0;
+  return node.op != Op::Between || node.left->op == Op::Between ? 1 : node.value ? 4 : 2;
+}
+// Whether the expressions have at most `most` nodes as trees. Nearly every call of the API asks this about a few nodes, so it takes no memory.
+// It also says no if it would have to remember more nodes than have room here.
+bool FewNodes(std::initializer_list<std::span<const Expr>> lists, size_t most) {
+  std::array<const ExprNode*, 64> open;
+  size_t count = 0, nodes = 0;
+  for (const auto& expressions : lists) for (const auto& e : expressions) {
+    open[count++] = &ExprAccess::Get(e);
+    while (count) {
+      const auto& node = *open[--count];
+      if (++nodes > most || count + 6 > open.size()) return false;
+      for (int i = TimesRead(node); i > 0; --i) open[count++] = node.left.get();
+      if (node.right) open[count++] = node.right.get();
+      if (node.otherwise) open[count++] = node.otherwise.get();
+      if (node.fields.empty()) continue;
+      if (count + node.fields.size() > open.size()) return false;
+      for (const auto& field : node.fields) open[count++] = field.second.get();
+    }
+  }
+  return true;
+}
+}  // namespace
+
+void CheckRepeats(std::initializer_list<std::span<const Expr>> lists) {
+  if (current_plan_work) return;  // A statement has a budget for all of its planning.
+  const auto most = max_plan_work;
+  if (FewNodes(lists, most)) return;
+  constexpr auto kMost = uint64_t{1} << 60;
+  std::unordered_map<const ExprNode*, uint64_t> parts;
+  const auto count = [&](const auto& self, const ExprNode& node) -> uint64_t {
+    CheckStack();
+    if (const auto known = parts.find(&node); known != parts.end()) return known->second;
+    uint64_t nodes = 1;
+    if (const auto times = TimesRead(node)) nodes += times * self(self, *node.left);
+    for (const auto* part : {&node.right, &node.otherwise}) if (*part) nodes += self(self, **part);
+    nodes = std::min(nodes, kMost);
+    for (const auto& field : node.fields) nodes = std::min(nodes + self(self, *field.second), kMost);
+    return parts.emplace(&node, nodes).first->second;
+  };
+  uint64_t nodes = 0;
+  for (const auto& expressions : lists)
+    for (const auto& e : expressions) nodes = std::min(nodes + count(count, ExprAccess::Get(e)), kMost);
+  // An expression that is only long has as many parts of its own.
+  if (nodes > most && nodes / kPlanWorkPerExpression > parts.size())
+    throw EngineError(ErrorCode::ResourceLimit,
+                      "an expression repeats its parts too often. It uses the same part several times, and that part does so again. Compute the "
+                      "inner part as a column in a select of its own, and use that column instead");
+}
+
+namespace {
 // How many nodes a walk over an expression of the plan meets again, where it is the most.
 uint64_t MostRepeated(const BoundPlan& plan) {
   uint64_t most = 0;

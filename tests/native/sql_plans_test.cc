@@ -267,6 +267,8 @@ void EventsNearAFewTimes(const std::shared_ptr<Runtime>& runtime, const std::str
            {file, {5000}}, {"(SELECT f.* FROM " + file + " JOIN (SELECT * FROM few WHERE id < 15) g ON g.id = f.id) f", {15, 5000}},
            {"(SELECT * FROM " + file + " WHERE id IN (SELECT id FROM few WHERE id < 15)) f", {15, 5000}}})
     Check(session, {{"SELECT count(*) AS n FROM " + from + " JOIN many_file m " + both, {}, built, {}, {}, {{"259"}}}});
+  // A time to which an interval is added can leave its type, too, but no data has such a time. So the smaller side stays in memory.
+  Check(session, {{"SELECT count(*) AS n FROM (SELECT * FROM few_file WHERE id <> 7 AND ts < ts + INTERVAL 5 HOUR) f JOIN many_file m " + both, {}, {{19}}, {}, {}, {{"259"}}}});
   Check(session, {{"SELECT count(*) AS n FROM few_file f JOIN many_file m " + both + " AND f.n * 2 - f.n * 2 = m.id - m.id", {}, {{5000}}, {}, {}, {{"259"}}}});
   // A file with statistics and a series say what their numbers are. If none of them can overflow, the smaller side stays in memory. The series is as
   // long as the table `few`, but its times come as seconds.

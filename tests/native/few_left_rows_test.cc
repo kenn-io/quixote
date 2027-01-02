@@ -86,6 +86,7 @@ void TheRightSideGivesWhatCounts(Session& session) {
              missing = session.Sql("SELECT k, sym, if(k = 9, at, NULL) AS at FROM trades"), ends = session.Sql("SELECT *, at - INTERVAL 20 SECOND AS a, at + INTERVAL 5 SECOND AS b FROM trades");
   for (const bool file : {false, true}) {
     const auto quotes = session.Sql(std::string("SELECT k, sym, ts, bid FROM ") + (file ? "file" : "memory"));
+    const auto longer = session.Sql(std::string("SELECT *, ts + INTERVAL 1 HOUR AS until FROM ") + (file ? "file" : "memory") + " WHERE ts < ts + INTERVAL 5 HOUR");
     const auto window = [&](const Query& left, TimeRange range, const std::string& by = "k", const std::vector<Expr>& what = {}) {
       return left.WindowJoin(quotes, {by}, {by}, "at", "ts", what.empty() ? sums : what, std::move(range));
     };
@@ -100,12 +101,15 @@ void TheRightSideGivesWhatCounts(Session& session) {
            {"a window whose ends are columns", ends.WindowJoin(quotes, {"k"}, {"k"}, "", "ts", sums, {Col("a"), Col("b")}), 91, 27},
            {"the row that is valid at the start", window(trades, held({})), 96, 22, 378},
            {"that row if it is not too old", window(trades, held(Seconds(15))), 104, 27},
+           {"the row that is valid at a start without an end", window(trades, {.start = Seconds(1000), .valid_at_start = true}), file ? 935U : 1403U, 0, 62},
            {"a mean over time", window(trades, {Seconds(-30), Seconds(0)}, "k", mean), 96, 22, 378},
            {"the last quote", asof(trades, {}), 76, 22, 398},
            {"the last quote of ten seconds", asof(trades, {.within = Seconds(10)}), 80, 27},
            {"the next quote", asof(trades, {.forward = true}), 76, 6, 1524},
            {"the next quote of ten seconds", asof(trades, {.forward = true, .within = Seconds(10)}), 81, 28},
            {"the last quote of one text", asof(one, {.within = Seconds(10)}, "sym"), 37, 28},
+           // A time can lie so near its end that an interval does not fit any more. That keeps no condition from the scan.
+           {"a view that adds an interval", trades.WindowJoin(longer, {"k"}, {"k"}, "at", "ts", sums, {Seconds(-30), Seconds(0)}), 94, 27},
            {"no left rows", window(none, {Seconds(-30), Seconds(0)}), 0, 0},
            {"no times", window(missing, {Seconds(-30), Seconds(0)}), 0, 0}},
           file);
@@ -123,7 +127,7 @@ void TradesFarApart(Session& session) {
   const std::vector<Expr> sums{CountRows().Alias("n"), Col("bid").Sum().Alias("bids"), Col("bid").FirstValue().Alias("first")};
   const auto trades = session.Sql("SELECT * FROM apart"), ends = session.Sql("SELECT k, sym, at - INTERVAL 20 SECOND AS a, at + INTERVAL 5 SECOND AS b FROM apart"),
              gaps = session.Sql("SELECT k, NULLIF(sym, 's1') AS sym, if(at < TIMESTAMP '2026-01-05 10:20:00', NULL, at) AS at FROM apart");
-  // No condition reaches the scan of the last one, because its time can overflow.
+  // The last one computes its time, which could leave its type.
   for (const std::string source : {"memory", "file", "(SELECT k, sym, ts - INTERVAL 1 HOUR + INTERVAL 1 HOUR AS ts, bid FROM file)"}) {
     const auto quotes = session.Sql("SELECT k, sym, ts, bid FROM " + source);
     const auto check = [&](const std::string& name, const Query& query) {

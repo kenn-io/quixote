@@ -569,8 +569,10 @@ struct BoundExpr {
 // An integer that overflows in +, -, * or unary minus is an error, but only if the query needs the result. So whoever
 // computes such an operator later, for fewer rows or not at all, can ask whether anything else in it fails: Overflow::MayHide.
 // Whoever computes it earlier or for more rows must not: an error on a row that a WHERE or a CASE leaves out is wrong.
+// The same can hold for a time to which a constant interval is added, as it only leaves its type far outside of the times that data has. But
+// whoever gives a condition to an earlier step has to say so: TimesMayHide for these alone, and AllMayHide for both.
 // Accepted also leaves out decimals that become too large. It is for whoever takes that error for a much faster plan.
-enum class Overflow { Fails, MayHide, Accepted };
+enum class Overflow { Fails, TimesMayHide, MayHide, AllMayHide, Accepted };
 template <typename Visit>
 void VisitColumnRefs(const BoundExpr& expr, const Visit& visit) {
   CheckStack();
@@ -659,6 +661,12 @@ struct BoundPlan {
   // How many of the last columns no expression finds by their name.
   size_t hidden = 0;
 };
+// Fails if the expressions of a call have far more nodes as trees than parts of their own, as after `e = e + e` in a loop. Each step of
+// that is kept once, but binding goes to a part as often as it stands there, and so does nearly every walk over the plan. Call it before
+// any of them. A statement has PlanWork instead.
+void CheckRepeats(std::initializer_list<std::span<const Expr>> lists);
+inline void CheckRepeats(std::span<const Expr> expressions) { CheckRepeats({expressions}); }
+inline std::span<const Expr> ListOf(const std::optional<Expr>& expression) { return expression ? std::span(&*expression, 1) : std::span<const Expr>(); }
 BoundPlan BindInput(const Schema& schema);
 // Says that `fields` has no `name`. For the second copy of a key, which a join by a shared key does not give, it says what to write.
 [[noreturn]] void ThrowUnknown(std::string message, std::span<const Field> fields, const std::string& name);
