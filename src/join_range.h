@@ -5,6 +5,7 @@
 #include <atomic>
 #include <bit>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <memory_resource>
 #include <optional>
@@ -53,6 +54,8 @@ struct RangeSearchLimits {
   std::atomic<uint32_t> long_sort{1 << 16};
   // About so many build rows tell how many have the same key. Only if there are more than 256 times as many, it takes more of them.
   std::atomic<uint32_t> counted{1 << 14};
+  // Largest index block the search will allocate; defaults to what size_t can address.
+  std::atomic<uint64_t> max_index_bytes{std::numeric_limits<std::size_t>::max()};
 };
 RangeSearchLimits& RangeLimits();
 

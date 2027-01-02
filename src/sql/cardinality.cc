@@ -707,6 +707,9 @@ class ValueCount {
     else return {};
     return most * kRowsPerValue <= all ? std::optional(most) : std::nullopt;
   }
+  // How many of the rows that it has seen have the same value, on average. These are neighbours, so it is more than one for a key that only some
+  // rows share, if they stand together.
+  double Run() const { return static_cast<double>(rows_) / static_cast<double>(std::max<uint64_t>(1, different_)); }
 
  private:
   static constexpr double kRun = 8, kRowsPerValue = 4;
@@ -721,16 +724,17 @@ class ValueCount {
     auto slot = hash % kSlots;
     while (seen_[slot].pieces && seen_[slot].hash != hash) slot = (slot + 1) % kSlots;
     auto& value = seen_[slot];
+    different_ += !value.pieces;
     if (value.pieces && value.last_piece == piece) return;
     value = {hash, static_cast<uint32_t>(piece), value.pieces + 1};
   }
   std::pmr::vector<Value> seen_;  // A hash table. It has room for twice as many values as there can be.
-  uint64_t rows_ = 0;
+  uint64_t rows_ = 0, different_ = 0;
 };
 
 // What a few rows tell about a table in memory.
 struct FewRows {
-  std::vector<std::optional<double>> most;  // as in QueryStats
+  std::vector<std::optional<double>> most, run;  // as in QueryStats
   detail::ScanFilterEstimate stats;  // the number of rows and the bounds of columns, as a file has them
   std::optional<double> share;       // of the rows that pass the conditions which were tried
   double error = 0.0;                // how far off the share can easily be
@@ -812,8 +816,12 @@ std::optional<FewRows> LookAt(const Input& input, const BoundPlan& plan, const C
   if (!looked) return {};
   finish_piece();
   out.most.resize(fields.size());
-  for (size_t c = 0; c < fields.size() && text_of_values <= kMostText; ++c)
-    if (values[c]) out.most[c] = values[c]->Most(static_cast<double>(all)).value_or(static_cast<double>(all));
+  out.run.resize(fields.size());
+  for (size_t c = 0; c < fields.size() && text_of_values <= kMostText; ++c) {
+    if (!values[c]) continue;
+    out.most[c] = values[c]->Most(static_cast<double>(all)).value_or(static_cast<double>(all));
+    out.run[c] = values[c]->Run();
+  }
   for (auto& c : out.stats.columns) {
     c.has_total_bounds = c.has_int_bounds;
     c.total_min_int = c.min_int;
@@ -888,6 +896,7 @@ QueryStats EstimateInput(const Input& input, const std::optional<detail::ScanFil
   const size_t ncols = input.schema.fields.size();
   stats.col_ndv.resize(ncols);
   stats.col_most.resize(ncols);
+  if (seen) stats.col_run = seen->run;
   for (size_t c = 0; c < std::min(ncols, wanted.size()); ++c) {
     if (!wanted[c]) continue;
     if (input.schema.fields[c].type == Type::Boolean) stats.col_most[c] = 2.0;
@@ -1172,6 +1181,7 @@ QueryStats EstimatePlan(const Input& input, const BoundPlan& plan, Columns wante
 
     if (stage.single_row || stage.row_limit || stage.unnest || stage.host_groups || stage.aggregate || stage.ExtendsRows() || !stage.order.empty()) {
       stats.col_range.clear();
+      stats.col_run.clear();
       if (stage.single_row || stage.unnest || stage.host_groups || (stage.aggregate && stage.keys.empty())) stats.col_most.clear();
       stats.looked_at = false;
     }
@@ -1297,6 +1307,7 @@ QueryStats EstimatePlan(const Input& input, const BoundPlan& plan, Columns wante
     // Project / Select stage: propagate column NDV through column passthroughs.
     std::vector<std::optional<double>> next_ndv(stage.values.size(), std::nullopt);
     std::vector<std::optional<std::pair<double, double>>> next_range(stats.col_range.empty() ? 0 : stage.values.size());
+    std::vector<std::optional<double>> next_run(stats.col_run.empty() ? 0 : stage.values.size());
     std::vector<std::optional<double>> next_most(stats.col_most.empty() ? 0 : stage.values.size());
     for (size_t i = 0; i < stage.values.size(); ++i) {
       const auto* col = UnwrapLosslessCol(stage.values[i].get());
@@ -1304,10 +1315,12 @@ QueryStats EstimatePlan(const Input& input, const BoundPlan& plan, Columns wante
         next_ndv[i] = stats.col_ndv[col->column];
       }
       if (col && col->op == Op::Column && col->column < stats.col_range.size()) next_range[i] = stats.col_range[col->column];
+      if (col && col->op == Op::Column && col->column < stats.col_run.size()) next_run[i] = stats.col_run[col->column];
       if (col && col->op == Op::Column && col->column < stats.col_most.size()) next_most[i] = stats.col_most[col->column];
     }
     stats.col_ndv = std::move(next_ndv);
     stats.col_range = std::move(next_range);
+    stats.col_run = std::move(next_run);
     stats.col_most = std::move(next_most);
     KeepUnique(stage, stats.unique);
   }

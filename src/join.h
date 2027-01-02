@@ -29,6 +29,7 @@ struct JoinChild {
   TreePtr<Input> input;
   std::shared_ptr<const BoundPlan> plan;
 };
+class BuildRange;
 struct RangeAggregates;
 // Makes a left join take at most one right row for each left row: of those with equal keys, the one whose
 // time is nearest. The time is no equality key, so nothing may skip rows of either side by its range.
@@ -103,5 +104,6 @@ std::shared_ptr<const JoinPlan> BindJoin(JoinChild left, JoinChild right,
 Invocation MakeJoinPipeline(std::shared_ptr<const JoinPlan> plan,
     std::shared_ptr<OutputState> left, std::shared_ptr<OutputState> right,
     std::shared_ptr<OutputState> output, std::shared_ptr<std::atomic<bool>> built,
-    std::size_t contexts, std::shared_ptr<JoinFilters> filters, JoinBounds bounds = {}, std::shared_ptr<OnlyRow> only_row = {});
+    std::size_t contexts, std::shared_ptr<JoinFilters> filters, JoinBounds bounds = {}, std::shared_ptr<OnlyRow> only_row = {},
+    std::shared_ptr<BuildRange> build_range = {});
 }  // namespace quixote::detail

@@ -334,7 +334,7 @@ class Packer {
     };
     out.offset_width == 8 ? fill(int64_t{}) : fill(int32_t{});
     out.offsets = std::move(offsets).Freeze();
-    out.children = NestedColumns::Make(budget_, type, count * width, [&](size_t) { return StoredField(item, Across(item.type, {first->packed_fields, width}, rows, count)); });
+    out.children = NestedColumns::Make(budget_, type, count * width, [&](size_t) { return StoredField(item, Across(item.type, {first->packed_fields, CheckedSize(width)}, rows, count)); });
     return out;
   }
 
