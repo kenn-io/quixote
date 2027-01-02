@@ -2681,7 +2681,7 @@ class Parser {
       if (canonical == "year" || canonical == "quarter" || canonical == "month" ||
           canonical == "week" || canonical == "day" || canonical == "hour" ||
           canonical == "minute" || canonical == "second" || canonical == "dayofweek" ||
-          canonical == "isodow" || canonical == "dayofyear" || canonical == "epoch") {
+          canonical == "isodow" || canonical == "isoyear" || canonical == "yearweek" || canonical == "dayofyear" || canonical == "epoch") {
         call.text = std::move(canonical);
         SetArgs(call, std::move(arg));
       } else {
