@@ -262,7 +262,9 @@ class NewVersion {
   }
 
   Batch Unchanged(const std::shared_ptr<detail::QueryBudget>& budget, const Piece& piece) const {
-    return detail::MakeBatch(budget, table_.schema(), piece.rows, SliceColumns(table_.batches()[piece.batch], piece.begin));
+    auto columns = SliceColumns(table_.batches()[piece.batch], piece.begin);
+    detail::DropIdleBits(columns, piece.rows);  // The only NULL can have been in a part that is gone.
+    return detail::MakeBatch(budget, table_.schema(), piece.rows, columns);
   }
 
   Batch NewRows(const std::shared_ptr<detail::QueryBudget>& budget, const Piece& piece) const {

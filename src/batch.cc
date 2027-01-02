@@ -893,22 +893,40 @@ void DropIdleBits(std::span<Column> columns, uint64_t rows) {
       column.validity = {};
 }
 
-Table WithoutIdleBits(const Table& table) {
-  std::shared_ptr<QueryBudget> budget;
-  std::pmr::vector<Batch> batches(table.batches().begin(), table.batches().end(), std::pmr::new_delete_resource());
+Table WithoutIdleBits(const std::shared_ptr<MemoryLedger>& ledger, const Table& table) {
   const auto with_bits = [](std::span<const Column> columns) {
     return std::ranges::count_if(columns, [](const auto& column) { return column.validity.size() != 0; });
   };
-  for (auto& batch : batches) {
-    const auto before = Columns(batch);
+  const auto batches = table.batches();
+  std::vector<std::pair<size_t, std::vector<Column>>> changed;
+  for (size_t b = 0; b < batches.size(); ++b) {
+    const auto before = Columns(batches[b]);
     if (!with_bits(before)) continue;
     std::vector<Column> columns(before.begin(), before.end());
-    DropIdleBits(columns, batch.num_rows());
-    if (with_bits(columns) == with_bits(before)) continue;
-    if (!budget) budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), UINT64_MAX);
-    batch = MakeUncheckedBatch(budget, table.schema(), batch.num_rows(), columns);
+    DropIdleBits(columns, batches[b].num_rows());
+    if (with_bits(columns) != with_bits(before)) changed.emplace_back(b, std::move(columns));
   }
-  return budget ? MakeTable(table.schema(), {}, std::move(batches)) : table;
+  if (changed.empty()) return table;
+  // A query that comes meanwhile can wait for what this does not need in the end.
+  struct Notice {
+    MemoryLedger& ledger;
+    ~Notice() { ledger.NotifyRelease(); }
+  } const after_the_budget{*ledger};
+  const auto described = Add(sizeof(BatchData), Add(SchemaBytes(table.schema()), CheckedSize(table.schema().fields.size() + 1, sizeof(Column))));
+  const auto runtime = ledger->observer.lock();
+  const auto budget = runtime ? runtime->TryReserve(Add(CheckedSize(changed.size() + 1, Add(described, 1024)), CheckedSize(batches.size(), sizeof(Batch)))) : nullptr;
+  if (!budget) return table;
+  try {
+    const auto resource = std::make_shared<BudgetResource>(budget);
+    std::pmr::vector<Batch> out(batches.begin(), batches.end(), resource.get());
+    for (const auto& [b, columns] : changed) out[b] = MakeUncheckedBatch(budget, table.schema(), batches[b].num_rows(), columns);
+    auto result = MakeTable(table.schema(), resource, std::move(out));
+    ExportTableBuffers(result);
+    return result;
+  } catch (const EngineError& error) {
+    if (error.code() != ErrorCode::ResourceLimit) throw;
+    return table;
+  }
 }
 
 uint64_t ExportTableBuffers(const Table& table) {

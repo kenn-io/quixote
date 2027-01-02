@@ -262,7 +262,9 @@ Table WithSchema(const Table& table, const Schema& schema);
 // for all that the types say. Most steps are slower with them, and some have a short way only without. A query would have to look for
 // each batch, but whoever stores rows does it once for all later queries. Values inside lists and structs keep theirs.
 void DropIdleBits(std::span<Column> columns, uint64_t rows);
-Table WithoutIdleBits(const Table& table);
+// Of a whole table, whose memory `ledger` counts. What describes the new batches is counted there too. If there is no room for that, or if a
+// query waits for memory, the bits stay.
+Table WithoutIdleBits(const std::shared_ptr<MemoryLedger>& ledger, const Table& table);
 void AttachProfile(Table&, std::shared_ptr<const QueryProfile>);
 // How many bytes of its rows a stored table can lose before a statement has to add up again whether they are worth the
 // storage that they keep (sql::ApplyChanges). If that is not known, minus the number of values that statements have
