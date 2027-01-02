@@ -388,8 +388,8 @@ struct RuntimeState : MemoryObserver {
   // full and none of its contexts has anything to do. If another query needs memory then, the stream gives back what it does not use,
   // and takes it back before its contexts run again. A finished batch goes to the reader without that.
   static bool Rests(const QueryState& query) noexcept {
-    return query.has_reader_ && query.phase_ == QueryState::Phase::Active && !query.pending_ && !query.cpu_ready_ && !query.io_ready_ &&
-           !query.reading_.load(std::memory_order_seq_cst);
+    return query.has_reader_ && query.phase_ == QueryState::Phase::Active && !query.pending_ && !query.external_waiting_ && !query.cpu_ready_ &&
+           !query.io_ready_ && !query.reading_.load(std::memory_order_seq_cst);
   }
   // For a query that waits: whether nobody will read the other result before it goes on. Its own reader cannot do both at the same time.
   static bool IsLeft(const QueryState& query, const QueryState& waiting, int64_t now) noexcept {

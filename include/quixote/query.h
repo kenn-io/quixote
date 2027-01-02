@@ -31,10 +31,15 @@ class QUIXOTE_EXPORT BatchSource {
   std::atomic<bool> used_{false};
 };
 
-// EXPERIMENTAL: move-only, one-shot wake token passed to PollBatchSource::PollNext().
+// EXPERIMENTAL: this class, PollBatchSource, BatchPending, BatchEnd, BatchPoll and
+// Session::FromSource(std::shared_ptr<PollBatchSource>) can still change.
+// Move-only, one-shot wake token passed to PollBatchSource::PollNext().
 // Thread-safe: Wake() may be called from any thread, before or after PollNext() returns.
-// Dropping a live SourceWake without calling Wake() after PollNext() returned BatchPending{}
-// fails the query on an engine worker thread, never on the caller's thread.
+// After Wake(), the token is empty (`!wake`) and another Wake() does nothing.
+// Dropping `wake` without calling Wake() is allowed if PollNext() returned a Batch or
+// BatchEnd{}, or after RequestCancel(). Dropping a live SourceWake without calling Wake()
+// after PollNext() returned BatchPending{} (when not cancelled) fails the query
+// asynchronously on an engine worker thread, never on the caller's thread.
 class QUIXOTE_EXPORT SourceWake {
  public:
   SourceWake() = default;
@@ -57,12 +62,19 @@ struct BatchPending {};
 struct BatchEnd {};
 using BatchPoll = std::variant<BatchPending, Batch, BatchEnd>;
 
-// EXPERIMENTAL: non-blocking, wake-driven batch source for Session::FromPollSource().
-// Unlike BatchSource (whose Next() runs on a dedicated waiting thread and may block),
-// PollNext() runs on an engine worker thread without holding any engine lock and must not
-// block. When no batch is ready yet, retain `wake` and return BatchPending{}; the query
-// parks without holding a thread until `wake.Wake()` is called. While waiting, the query
-// keeps its memory reservation.
+// EXPERIMENTAL: this class and Session::FromSource(std::shared_ptr<PollBatchSource>) can
+// still change. Non-blocking, wake-driven batch source mirroring BatchSource.
+// Each instance can be used by one execution only; a second execution fails with
+// ErrorCode::Invalid. Unlike BatchSource (whose Next() runs on a dedicated waiting thread
+// and may block), PollNext() runs on an engine worker thread without holding any engine
+// lock and must not block. When no batch is ready yet, retain `wake` and return
+// BatchPending{}; the query parks without holding a thread until `wake.Wake()` is called.
+//
+// Memory: while waiting on BatchPending{}, the query keeps its memory reservation. By
+// default a query reserves a quarter of the runtime's memory, so four or five idle
+// waiting queries block every other query (including `SELECT 1`). Set
+// ExecutionOptions::memory_limit low (or use a small session limit) when many poll
+// queries may wait at the same time.
 class QUIXOTE_EXPORT PollBatchSource {
  public:
   PollBatchSource() = default;

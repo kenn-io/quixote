@@ -574,7 +574,7 @@ Query Session::FromSource(std::shared_ptr<BatchSource> source) const {
   if (!source) throw EngineError(ErrorCode::Invalid, "missing batch source");
   return detail::QueryAccess::Make(*this, std::make_shared<detail::Input>(std::move(source)));
 }
-Query Session::FromPollSource(std::shared_ptr<PollBatchSource> source) const {
+Query Session::FromSource(std::shared_ptr<PollBatchSource> source) const {
   if (!source) throw EngineError(ErrorCode::Invalid, "missing poll batch source");
   return detail::QueryAccess::Make(*this, std::make_shared<detail::Input>(std::move(source)));
 }

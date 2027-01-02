@@ -253,7 +253,7 @@ void TestIssueSumExample() {
       auto src = std::make_shared<ScriptedPollSource>(Int64Schema());
       src->PushBatch(b1);
       src->PushBatch(b_empty);
-      auto stream = session.FromPollSource(src).GroupBy({}, {Col("x").Sum()}).Stream();
+      auto stream = session.FromSource(src).GroupBy({}, {Col("x").Sum()}).Stream();
       src->WaitUntilParked();
       CHECK(!stream.WaitFor(std::chrono::milliseconds(0)));
       src->PushBatch(b2);
@@ -265,7 +265,7 @@ void TestIssueSumExample() {
     {
       auto src = std::make_shared<ScriptedPollSource>(Int64Schema());
       src->PushBatch(b1);
-      session.RegisterQuery("poll_nums", session.FromPollSource(src));
+      session.RegisterQuery("poll_nums", session.FromSource(src));
       auto stream = session.Sql("SELECT sum(x) FROM poll_nums").Stream();
       src->WaitUntilParked();
       src->PushBatch(b2);
@@ -279,7 +279,7 @@ void TestIssueSumExample() {
   {
     auto src = std::make_shared<ScriptedPollSource>(Int64Schema());
     src->PushEnd();
-    auto q = session.FromPollSource(src);
+    auto q = session.FromSource(src);
     CHECK(q.Collect().num_rows() == 0);
     bool rejected = false;
     try {
@@ -296,7 +296,7 @@ void TestIssueSumExample() {
     src->PushBatch(MakeInt64Batch(session, {1}, "wrong_name"));
     bool type_err = false;
     try {
-      (void)session.FromPollSource(src).Collect();
+      (void)session.FromSource(src).Collect();
     } catch (const EngineError& e) {
       type_err = e.code() == ErrorCode::Type;
     }
@@ -307,7 +307,7 @@ void TestIssueSumExample() {
     src->PushError("upstream socket reset");
     bool io_err = false;
     try {
-      (void)session.FromPollSource(src).Collect();
+      (void)session.FromSource(src).Collect();
     } catch (const EngineError& e) {
       io_err = e.code() == ErrorCode::IO && std::string(e.what()).find("upstream socket reset") != std::string::npos;
     }
@@ -392,7 +392,7 @@ void TestThousandIdleWaitingQueries() {
     auto src = std::make_shared<CountingIdleSource>(schema, static_cast<int64_t>(i + 1),
                                                     &parked_mu, &parked_cv, &parked_count);
     sources.push_back(src);
-    streams.push_back(session.FromPollSource(src).GroupBy({}, {Col("x").Sum()}).Stream(opts));
+    streams.push_back(session.FromSource(src).GroupBy({}, {Col("x").Sum()}).Stream(opts));
   }
 
   {
@@ -427,7 +427,7 @@ void TestCancelLimitAndAbandon() {
   // 3a: Session::Cancel() while idle (host never calls Wake(), then calls Wake() after cancel).
   {
     auto src = std::make_shared<ScriptedPollSource>(Int64Schema());
-    auto stream = session.FromPollSource(src).GroupBy({}, {Col("x").Sum()}).Stream();
+    auto stream = session.FromSource(src).GroupBy({}, {Col("x").Sum()}).Stream();
     src->WaitUntilParked();
     session.Cancel();
     bool cancelled = false;
@@ -447,7 +447,7 @@ void TestCancelLimitAndAbandon() {
   {
     auto src = std::make_shared<ScriptedPollSource>(Int64Schema());
     {
-      auto stream = session.FromPollSource(src).Stream();
+      auto stream = session.FromSource(src).Stream();
       src->WaitUntilParked();
     }
     CHECK(src->Cancelled());
@@ -458,7 +458,7 @@ void TestCancelLimitAndAbandon() {
     auto src = std::make_shared<ScriptedPollSource>(Int64Schema());
     src->drop_wake_on_cancel = true;
     src->PushBatch(MakeInt64Batch(session, {42}));
-    auto tbl = session.FromPollSource(src).Limit(1).Collect();
+    auto tbl = session.FromSource(src).Limit(1).Collect();
     CHECK(tbl.num_rows() == 1);
     CHECK(SingleInt64(tbl) == 42);
     CHECK(src->Cancelled());
@@ -467,7 +467,7 @@ void TestCancelLimitAndAbandon() {
     auto idle_src = std::make_shared<ScriptedPollSource>(Int64Schema());
     idle_src->drop_wake_on_cancel = true;
     auto fast_tbl = session.Sql("SELECT CAST(42 AS BIGINT) AS x").Collect();
-    auto q = session.FromTable(fast_tbl).UnionAll(session.FromPollSource(idle_src)).Limit(1);
+    auto q = session.FromTable(fast_tbl).UnionAll(session.FromSource(idle_src)).Limit(1);
     auto tbl = q.Collect();
     CHECK(tbl.num_rows() == 1);
     CHECK(SingleInt64(tbl) == 42);
@@ -476,7 +476,7 @@ void TestCancelLimitAndAbandon() {
   // 3d: Abandoned SourceWake while parked fails on an engine worker thread, NEVER on the host thread!
   {
     auto src = std::make_shared<ScriptedPollSource>(Int64Schema());
-    auto stream = session.FromPollSource(src).GroupBy({}, {Col("x").Sum()}).Stream();
+    auto stream = session.FromSource(src).GroupBy({}, {Col("x").Sum()}).Stream();
     src->WaitUntilParked();
     std::thread::id host_drop_thread{};
     std::thread host_dropper([&] {
@@ -544,7 +544,7 @@ void TestChosenOrderStateMachine() {
     order->Seed(seed);
     auto src = std::make_shared<ScriptedPollSource>(Int64Schema());
     src->wake_synchronously_on_first_pending = true;
-    auto stream = session.FromPollSource(src).GroupBy({}, {Col("x").Sum()}).Stream();
+    auto stream = session.FromSource(src).GroupBy({}, {Col("x").Sum()}).Stream();
     // Run a few steps so the first PollNext fires (waking early) and re-polls to park on the second Pending.
     order->RunAll();
     CHECK(!stream.WaitFor(std::chrono::milliseconds(0)));
@@ -564,7 +564,7 @@ void TestChosenOrderStateMachine() {
     order->Seed(42);
     auto src = std::make_shared<ScriptedPollSource>(Int64Schema());
     src->drop_wake_synchronously_on_pending = true;
-    auto stream = session.FromPollSource(src).Stream();
+    auto stream = session.FromSource(src).Stream();
     order->RunAll();
     bool invalid = false;
     try {
@@ -584,7 +584,7 @@ void TestChosenOrderStateMachine() {
     src->PushBatch(b1);
     src->PushBatch(b2);
     src->PushEnd();
-    auto stream = session.FromPollSource(src).GroupBy({}, {Col("x").Sum()}).Stream();
+    auto stream = session.FromSource(src).GroupBy({}, {Col("x").Sum()}).Stream();
     CHECK(SingleInt64FromChosenStream(*order, stream) == 12);
     order->RunAll();
     src->FireSavedDoneWakes();
@@ -596,7 +596,7 @@ void TestChosenOrderStateMachine() {
     order->Seed(100 + seed);
     auto src = std::make_shared<ScriptedPollSource>(Int64Schema());
     src->PushBatch(b1);
-    auto q = session.FromPollSource(src).GroupBy({}, {Col("x").Sum()});
+    auto q = session.FromSource(src).GroupBy({}, {Col("x").Sum()});
     const auto output = std::make_shared<detail::OutputState>();
     auto plan = detail::PrepareQuery(detail::QueryAccess::Data(q), output, true, 4, 64ULL << 20);
     const auto state = detail::RuntimeAccess::Start(
@@ -635,7 +635,7 @@ void TestChosenOrderStateMachine() {
   for (uint64_t seed = 0; seed < 20; ++seed) {
     order->Seed(200 + seed);
     auto src = std::make_shared<ScriptedPollSource>(Int64Schema());
-    auto stream = session.FromPollSource(src).GroupBy({}, {Col("x").Sum()}).Stream();
+    auto stream = session.FromSource(src).GroupBy({}, {Col("x").Sum()}).Stream();
     int stage = 0;
     while (!stream.WaitFor(std::chrono::milliseconds(0))) {
       if (order->RunSteps(1) == 0) {
@@ -662,7 +662,7 @@ void TestChosenOrderStateMachine() {
   for (uint64_t seed = 0; seed < 10; ++seed) {
     order->Seed(300 + seed);
     auto src = std::make_shared<ScriptedPollSource>(Int64Schema());
-    auto q = session.FromPollSource(src);
+    auto q = session.FromSource(src);
     auto u = q.UnionAll(q).GroupBy({}, {Col("x").Sum()});
     auto stream = u.Stream();
     order->RunAll();
@@ -681,7 +681,7 @@ void TestChosenOrderStateMachine() {
   {
     order->Seed(400);
     auto src = std::make_shared<ScriptedPollSource>(Int64Schema());
-    auto stream = session.FromPollSource(src).Stream();
+    auto stream = session.FromSource(src).Stream();
     order->RunAll();
     CHECK(src->HasWake());
     {
@@ -713,7 +713,7 @@ void TestConcurrentStress() {
     // 5a: Concurrent Wake() racing with PollNext returning BatchPending{}.
     for (int iter = 0; iter < 32; ++iter) {
       auto src = std::make_shared<ScriptedPollSource>(Int64Schema());
-      auto stream = session.FromPollSource(src).GroupBy({}, {Col("x").Sum()}).Stream();
+      auto stream = session.FromSource(src).GroupBy({}, {Col("x").Sum()}).Stream();
       std::thread feeder([&] {
         src->PushBatch(b1);
         src->PushBatch(b2);
@@ -727,7 +727,7 @@ void TestConcurrentStress() {
     // 5b: Concurrent Cancel() racing with Wake() and PollNext.
     for (int iter = 0; iter < 32; ++iter) {
       auto src = std::make_shared<ScriptedPollSource>(Int64Schema());
-      auto stream = session.FromPollSource(src).GroupBy({}, {Col("x").Sum()}).Stream();
+      auto stream = session.FromSource(src).GroupBy({}, {Col("x").Sum()}).Stream();
       std::thread waker([&] {
         src->PushBatch(b1);
         src->PushBatch(b2);
@@ -748,7 +748,7 @@ void TestConcurrentStress() {
     // 5c: Concurrent abandon (~SourceWake) racing with Cancel().
     for (int iter = 0; iter < 32; ++iter) {
       auto src = std::make_shared<ScriptedPollSource>(Int64Schema());
-      auto stream = session.FromPollSource(src).Stream();
+      auto stream = session.FromSource(src).Stream();
       src->WaitUntilParked();
       std::thread abandoner([&] { auto w = src->TakeWake(); });
       std::thread canceller([&] { detail::QueryAccess::CancelHandle(stream)(); });
@@ -764,7 +764,7 @@ void TestConcurrentStress() {
     // 5d: Concurrent SourceReplay (2 UNION ALL readers over 1 PollBatchSource).
     for (int iter = 0; iter < 16; ++iter) {
       auto src = std::make_shared<ScriptedPollSource>(Int64Schema());
-      auto q = session.FromPollSource(src);
+      auto q = session.FromSource(src);
       auto stream = q.UnionAll(q).GroupBy({}, {Col("x").Sum()}).Stream();
       std::thread feeder([&] {
         src->WaitUntilParked();
@@ -779,6 +779,137 @@ void TestConcurrentStress() {
   CHECK(rt->stats().held_bytes == 0);
 }
 
+// 6. SourceWake post-Wake/drop contracts and default vs low memory_limit reservation behavior.
+void TestReservationAndWakeContracts() {
+  // 6a: Wake() empties the token, a second Wake() is a no-op, and dropping wake after Batch/BatchEnd/Cancel is safe.
+  {
+    auto rt = MakeTestRuntime({2, 1, 64 * 1024 * 1024});
+    Session session(rt, 16 * 1024 * 1024);
+
+    struct ContractSource final : public PollBatchSource {
+      Schema schema_;
+      Batch b_;
+      int step_ = 0;
+      bool saw_live_wake_ = false;
+      bool wake_emptied_ = false;
+      ContractSource(Schema s, Batch b) : schema_(std::move(s)), b_(std::move(b)) {}
+      const Schema& schema() const override { return schema_; }
+      BatchPoll PollNext(SourceWake wake) override {
+        if (step_ == 0) {
+          ++step_;
+          // Drop `wake` without calling Wake() when returning a Batch directly.
+          return b_;
+        }
+        if (step_ == 1) {
+          ++step_;
+          saw_live_wake_ = static_cast<bool>(wake);
+          wake.Wake();
+          wake_emptied_ = !static_cast<bool>(wake);
+          wake.Wake();  // Second Wake() must be a safe no-op.
+          return BatchPending{};
+        }
+        // Drop `wake` without calling Wake() when returning BatchEnd{}.
+        return BatchEnd{};
+      }
+      void RequestCancel() noexcept override {}
+    };
+
+    auto src = std::make_shared<ContractSource>(Int64Schema(), MakeInt64Batch(session, {7, 8}));
+    auto stream = session.FromSource(src).GroupBy({}, {Col("x").Sum()}).Stream();
+    CHECK(SingleInt64FromStream(stream) == 15);
+    CHECK(src->saw_live_wake_);
+    CHECK(src->wake_emptied_);
+
+    // Dropping `wake` after RequestCancel() must yield Cancelled, not abandoned-wake Invalid.
+    struct CancelDropSource final : public PollBatchSource {
+      Schema schema_;
+      std::mutex mu_;
+      std::condition_variable cv_;
+      SourceWake wake_;
+      bool parked_ = false;
+      bool cancelled_ = false;
+      explicit CancelDropSource(Schema s) : schema_(std::move(s)) {}
+      const Schema& schema() const override { return schema_; }
+      BatchPoll PollNext(SourceWake wake) override {
+        std::lock_guard lock(mu_);
+        wake_ = std::move(wake);
+        parked_ = true;
+        cv_.notify_all();
+        return BatchPending{};
+      }
+      void RequestCancel() noexcept override {
+        SourceWake dropped;
+        {
+          std::lock_guard lock(mu_);
+          cancelled_ = true;
+          dropped = std::move(wake_);
+        }
+        // Drop without calling Wake().
+      }
+      void WaitUntilParked() {
+        std::unique_lock lock(mu_);
+        cv_.wait(lock, [&] { return parked_; });
+      }
+    };
+    auto csrc = std::make_shared<CancelDropSource>(Int64Schema());
+    auto cstream = session.FromSource(csrc).Stream();
+    csrc->WaitUntilParked();
+    detail::QueryAccess::CancelHandle(cstream)();
+    bool saw_cancelled = false;
+    try {
+      while (cstream.Next()) {}
+    } catch (const EngineError& e) {
+      saw_cancelled = e.code() == ErrorCode::Cancelled;
+    }
+    CHECK(saw_cancelled);
+  }
+
+  // 6b: Default 1/4-runtime reservation: 5 waiting poll queries block SELECT 1 until one finishes;
+  // with low ExecutionOptions::memory_limit, 5 waiting poll queries let SELECT 1 finish immediately.
+  {
+    constexpr uint64_t kRuntimeMem = 64 * 1024 * 1024;
+    constexpr uint64_t kQuarterMem = kRuntimeMem / 4;
+    auto rt = MakeTestRuntime({2, 1, kRuntimeMem});
+    Session session(rt, kQuarterMem);
+
+    std::vector<std::shared_ptr<ScriptedPollSource>> sources;
+    std::vector<ResultStream> streams;
+    for (int i = 0; i < 5; ++i) {
+      auto src = std::make_shared<ScriptedPollSource>(Int64Schema());
+      sources.push_back(src);
+      streams.push_back(session.FromSource(src).Stream());
+    }
+    // First four queries reserve 4 * 16 MiB = 64 MiB and park; the 5th waits at admission.
+    for (int i = 0; i < 4; ++i) sources[i]->WaitUntilParked();
+
+    auto probe = session.Sql("SELECT 1").Stream();
+    CHECK(!probe.WaitFor(std::chrono::milliseconds(20)));
+
+    // Closing the waiting poll queries frees reservations and lets SELECT 1 complete.
+    for (auto& s : streams) s.Close();
+    streams.clear();
+    CHECK(probe.Next().has_value());
+    CHECK(!probe.Next().has_value());
+    CHECK(rt->stats().held_bytes == 0);
+
+    // Now set ExecutionOptions::memory_limit low: all 5 park and SELECT 1 runs immediately.
+    ExecutionOptions low;
+    low.memory_limit = 128 * 1024;
+    low.max_contexts = 1;
+    sources.clear();
+    for (int i = 0; i < 5; ++i) {
+      auto src = std::make_shared<ScriptedPollSource>(Int64Schema());
+      sources.push_back(src);
+      streams.push_back(session.FromSource(src).Stream(low));
+    }
+    for (int i = 0; i < 5; ++i) sources[i]->WaitUntilParked();
+    CHECK(session.Sql("SELECT 1").Collect(low).num_rows() == 1);
+    for (auto& s : streams) s.Close();
+    streams.clear();
+    CHECK(rt->stats().held_bytes == 0);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -787,6 +918,7 @@ int main() {
   TestCancelLimitAndAbandon();
   TestChosenOrderStateMachine();
   TestConcurrentStress();
+  TestReservationAndWakeContracts();
   if (g_failures) {
     std::cerr << g_failures << " failure(s)\n";
     return 1;
