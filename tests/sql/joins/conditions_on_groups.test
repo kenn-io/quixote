@@ -81,9 +81,9 @@ SELECT g.shop FROM (SELECT NULL AS shop) s JOIN (SELECT DISTINCT shop::INTEGER A
 shop int32
 
 query
-SELECT a.shop FROM areas a JOIN (SELECT DISTINCT NULL AS shop FROM sales) g ON a.shop::INTEGER = g.shop WHERE g.shop LIKE 'n%'
+SELECT s.shop FROM (SELECT DISTINCT shop::INTEGER AS shop FROM sales) s JOIN (SELECT DISTINCT NULL AS shop FROM sales) g ON s.shop = g.shop WHERE g.shop LIKE 'n%'
 ----
-shop int64
+shop int32
 
 # Both columns are a DECIMAL(20, 0), but only one is declared so. The other is a whole number too large for a BIGINT, and stays one with `//`.
 query
