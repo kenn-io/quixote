@@ -1712,7 +1712,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       const bool pass = PassesGroups();
       // It only has to find out that nothing is left for it, and needs no slot for that.
       const bool ends = scan_ && !held_ && !locals_[index].finished && scan_->NextOrdinal(index) == ScanState::no_more_rows;
-      if (!ends && !MayGroup(index)) return InvokeResult::Waiting;
+      if (!ends && !(scan_ && locals_[index].finished) && !MayGroup(index)) return InvokeResult::Waiting;
       if ((!plan_->aggregate || pass) && !ends) {
         std::lock_guard output_lock(output_->mutex);
         // Rows that it still holds back can be the next ones.

@@ -148,16 +148,18 @@ void AllOfThemGroupIfTheTablesAreSmall() {
 // The groupings in the middle of a query, and at its end.
 const std::vector<std::string> kQueries{kMany, kFew, "SELECT many, count(*) AS n FROM rows GROUP BY many", "SELECT name, count(*) AS n FROM rows WHERE i % 3 > 0 GROUP BY name ORDER BY n, name LIMIT 5",
                                         "SELECT few, count(*) AS n FROM (SELECT many, few FROM rows GROUP BY many, few) AS q GROUP BY few", "SELECT a.many, n FROM rows AS a JOIN (SELECT many, count(*) AS n FROM rows GROUP BY many) AS b ON a.many = b.many WHERE a.i < 50",
-                                        "SELECT many, count(*) AS n FROM rows GROUP BY many LIMIT 7"};
+                                        "SELECT many, count(*) AS n FROM rows GROUP BY many LIMIT 7",
+                                        // Both groupings read rows that the query has stored.
+                                        "WITH q AS MATERIALIZED (SELECT many, name, i FROM rows WHERE i % 3 > 0) SELECT a.many, n, s FROM (SELECT many, count(*) AS n FROM q GROUP BY many) AS a JOIN (SELECT many, sum(i) AS s FROM q GROUP BY many) AS b ON a.many = b.many"};
 
-// Whenever all threads sleep, one more wake must find nothing to do.
-void NobodyIsForgotten() {
+// Whenever all threads sleep, one more wake must find nothing to do. With a directory, rows that the query stores can go to disk.
+void NobodyIsForgotten(const std::string& directory) {
   const Small small;
   for (const auto& sql : kQueries)
     for (const auto from : kAll)
       for (const uint64_t limit : {600 << 10, 1500 << 10})
         for (uint64_t seed = 0; seed < 6; ++seed) {
-          const auto [runtime, order] = ChosenOrder::Make({5, 1, uint64_t{1} << 30}, ChosenOrder::Calls::AreSteps);
+          const auto [runtime, order] = ChosenOrder::Make(directory.empty() ? RuntimeOptions{5, 1, uint64_t{1} << 30} : RuntimeOptions{5, 1, uint64_t{1} << 30, directory}, ChosenOrder::Calls::AreSteps);
           order->Seed(seed);
           if (seed % 2) order->LetSomeWait(10);
           Session session(runtime, limit);
@@ -312,7 +314,10 @@ int main() try {
 #endif
   RUN(MoreContextsNeedLittleMore());
   RUN(AllOfThemGroupIfTheTablesAreSmall());
-  RUN(NobodyIsForgotten());
+  RUN(NobodyIsForgotten({}));
+  const auto disk = MakeTestDirectory("quixote-few-tables-disk");
+  RUN(NobodyIsForgotten(disk.string()));
+  CHECK(std::filesystem::remove(disk));
 #ifdef QUIXOTE_TEST_PARQUET
   RUN(OneThatMayNotReadTakesNoPlace());
 #endif
