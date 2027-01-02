@@ -242,6 +242,22 @@ void StepsOnTheWayToTheCallerDoNotMatter() {
   CHECK(PagesBeforeWaiting(kPage, little, 0, Consumer::AnyOrder, both) == 4);
 }
 
+// A join keeps all rows of its right side, as a collected result does. So the scan of that side reads ahead too, whatever comes after
+// the join. The rows leave the join in any order here, so a sort puts them right.
+void TheRightSideOfAJoinReadsAhead() {
+  constexpr uint64_t little = 2 * kContextMemory - 2;
+  const Schema other{{{"y", Type::Int64, false, {}}}, {}};
+  const Over right = [&](Query scan, Session& session) {
+    const auto few = session.FromTable(Table::FromBatches(other, {FixtureBatch(other, {{int64_t{1}, int64_t{7}}})}));
+    return few.Join(std::move(scan), {"y"}, {"x"}, JoinType::Right).Select({Col("x")}).Sort({{"x"}});
+  };
+  for (const auto consumer : {Consumer::Caller, Consumer::Stage}) {
+    CHECK(PagesBeforeWaiting(kPage, little, 0, consumer, right) == 3);
+    CHECK(PagesBeforeWaiting(kPage, little, little / 2, consumer, right) == 1);
+    CHECK(PagesBeforeWaiting(kFirstLead + kPage, little, 0, consumer, right) == 1);
+  }
+}
+
 // How many pages of 40 kB the second context has read when it finds that it has to wait, with a memory of 1 MiB. All other contexts
 // stay in their first page until then, and it begins when they are there: what they are about to finish counts.
 size_t LargePagesBeforeWaiting(size_t contexts, Consumer consumer) {
@@ -445,6 +461,7 @@ int main() {
   RUN(AContextWaitsAfterOnePage());
   RUN(LittleMemoryIsEnoughForTheCaller());
   RUN(StepsOnTheWayToTheCallerDoNotMatter());
+  RUN(TheRightSideOfAJoinReadsAhead());
   RUN(PagesInTheMakingCount());
   RUN(KeptRowsLeaveHalfOfTheMemoryFree());
   RUN(TheLeadGrowsForAConsumerThatWaits());

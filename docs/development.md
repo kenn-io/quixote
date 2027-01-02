@@ -293,6 +293,11 @@ On macOS, install Xcode and select it with `xcode-select`. The runner takes a
 separate whole-process Time Profiler recording, including Python startup, and
 writes `xctrace_top.txt`. Use a counter-only run for wall-time comparisons.
 
+To measure how fast files are read, keep them on a disk, with their pages in
+memory. A file system in memory (tmpfs) is no replacement: Linux cannot say there
+which pages are in memory, so the scan reads in another way, and that took up to
+twice as long.
+
 ## See what makes the library large
 
 On Linux, `scripts/code_size.py` adds up the machine code of a build by part of the engine, by source file and by

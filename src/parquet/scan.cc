@@ -48,6 +48,10 @@
 #else
 #include <fcntl.h>
 #include <sys/stat.h>
+#if defined(__APPLE__)
+#include <sys/mman.h>
+#include <sys/mount.h>
+#endif
 #if defined(__linux__)
 #include <charconv>
 #include <cstdio>
@@ -202,7 +206,12 @@ class LocalFile final : public VectoredFile {
     const auto current = Describe(stat);
     return current.size == version_.size && current.written == version_.written;
   }
-  ~LocalFile() override { ::close(fd_); }
+  ~LocalFile() override {
+#if defined(__APPLE__)
+    if (auto* map = map_.load(std::memory_order_relaxed); map && map != MAP_FAILED) ::munmap(map, size_);
+#endif
+    ::close(fd_);
+  }
   int64_t size() const override { return size_; }
   std::string_view path() const override { return path_; }
   // Asks the kernel to read these bytes, and does not wait for them. It may ignore that.
@@ -243,7 +252,7 @@ class LocalFile final : public VectoredFile {
   }
 #endif
   bool CanReadAvailable() const noexcept override {
-#if defined(__linux__)
+#if defined(__linux__) || defined(__APPLE__)
     return true;
 #else
     return false;
@@ -260,6 +269,21 @@ class LocalFile final : public VectoredFile {
     }
     // 0 can also mean that nothing is in memory: Linux 5.9 and 5.10 have this bug, see preadv2(2). At the real end, the
     // read that follows finds out.
+    io.bytes = got;
+    return static_cast<std::size_t>(got);
+#elif defined(__APPLE__)
+    // Only the smallest reads, which are those of page headers and of the ends of files. To hand one of these to another thread takes longer
+    // than to read it. All others are for the I/O threads, which copy while the rest decodes. With all reads here, a query with 4 threads
+    // took up to a third longer, and with the first look at each column here, an I/O thread does not widen that to the whole column.
+    if (bytes.size() > kSmallRead) return 0;
+    bytes = bytes.first(InMemory(offset, bytes.size()));
+    if (bytes.empty()) return 0;
+    ProfileScope io(ProfileScope::Current(), "ParquetScan.IO", ProfilePhase::Read);
+    const auto got = ::pread(fd_, bytes.data(), bytes.size(), offset);
+    if (got < 0) {
+      if (errno == EINTR) return 0;
+      IOError(path_);
+    }
     io.bytes = got;
     return static_cast<std::size_t>(got);
 #else
@@ -305,6 +329,38 @@ class LocalFile final : public VectoredFile {
 #endif
     return {stat.st_dev, stat.st_ino, stat.st_size, {written.tv_sec, written.tv_nsec}, {changed.tv_sec, changed.tv_nsec}};
   }
+#if defined(__APPLE__)
+  // For InMemory(). A file on a network drive has none, because even a read of what is in memory can ask the server first.
+  void* Map() const {
+    struct statfs drive;
+    if (!regular_ || size_ <= 0 || ::fstatfs(fd_, &drive) != 0 || !(drive.f_flags & MNT_LOCAL)) return MAP_FAILED;
+    return ::mmap(nullptr, size_, PROT_READ, MAP_SHARED, fd_, 0);
+  }
+  // How many of these bytes, from the first one on, are in memory now. macOS has no read that takes only these, but it tells it of the
+  // pages of a mapping. Nobody reads through this mapping, so it does no harm if the file gets shorter. A page can go before the read
+  // that follows, which then waits for the disk.
+  size_t InMemory(int64_t offset, size_t bytes) const {
+    void* map = map_.load(std::memory_order_acquire);
+    if (!map) {
+      void* mine = Map();
+      if (map_.compare_exchange_strong(map, mine, std::memory_order_acq_rel, std::memory_order_acquire)) map = mine;
+      else if (mine != MAP_FAILED) ::munmap(mine, size_);  // Another thread was first.
+    }
+    if (map == MAP_FAILED || offset < 0 || offset >= size_) return 0;
+    static const int64_t page = ::getpagesize();
+    const auto end = offset + static_cast<int64_t>(std::min<uint64_t>(bytes, size_ - offset));
+    for (auto at = offset / page * page; at < end;) {
+      std::array<char, 64> pages;
+      const auto count = std::min<int64_t>((end - at + page - 1) / page, pages.size());
+      if (::mincore(static_cast<char*>(map) + at, count * page, pages.data()) != 0) return 0;
+      const auto missing = std::ranges::find_if(pages.begin(), pages.begin() + count, [](char c) { return !(c & MINCORE_INCORE); });
+      at += (missing - pages.begin()) * page;
+      if (missing != pages.begin() + count) return static_cast<size_t>(std::max<int64_t>(at - offset, 0));
+    }
+    return static_cast<size_t>(end - offset);
+  }
+  mutable std::atomic<void*> map_{nullptr};
+#endif
   Version version_;
   bool regular_;
   int fd_;
@@ -972,7 +1028,6 @@ class State final : public ScanState {
 
 // Opens the local files of a data set in order. From the first one on whose end is not in memory, the next
 // ones are open already, and the kernel reads their ends meanwhile. Otherwise each would wait for the disk.
-// macOS does not tell what is in memory, so it is asked for all files there. That takes no time.
 class FileQueue {
  public:
   explicit FileQueue(const std::vector<ScanFile>& files) {
@@ -2661,10 +2716,9 @@ void State::PlanRanges(size_t contexts, std::span<const ScanKeyFilter> keys, con
   const auto shared_bytes = plan_.SharedPartBytes(budget_->state()->limit, contexts);
   split_all(survives, [&](const RowGroup& group, bool located) {
     uint64_t most = contexts / survivors;
-    // Contexts that are done early take further parts. But two of them decompress each page at a boundary, as for PartsAhead. With pages of
-    // 1 MiB that is up to a third more CPU time for little. A boundary for eight pages would avoid half of these cases, but files with
-    // small pages lost about half of what they gain. With one or two contexts there is next to nothing to share out, and the parts took up
-    // to 13 % longer.
+    // Contexts that are done early take further parts. But two of them decompress each page at a boundary, as for PartsAhead. That is up to
+    // a fifth more CPU time. With a boundary for eight pages it was less, but one query lost more than half of what it gains. With one or
+    // two contexts there is next to nothing to share out, and the parts took up to 13 % longer.
     if (contexts > 2 && in_one_place(group)) most = std::clamp(1 + plan_.PagingOf(group, selected_).pages / 3, most, 3 * most);
     const auto count = std::min(plan_.PartsShared(group, selected_, shared_bytes, located), most);
     // A context that has read as far ahead as it may waits for those before it. So a part must not be longer than that.
@@ -4335,11 +4389,29 @@ ScanResult State::ReadNext(QueryState& query, std::size_t index, uint64_t max_ro
     };
     // Most batches fit even if all their texts are as long as they can be.
     auto bytes = texts(&ColumnReader::MostTextBytes);
-    if (!work.Fits(count, bytes)) bytes = texts(&ColumnReader::NextTextBytes);
-    while (count > 1 && !work.Fits(count, bytes)) {
-      count = (count + 1) / 2;
-      work.cut = true;
+    if (!work.Fits(count, bytes)) {
+      // The batch is halved until it fits. With little memory it has far fewer rows then, and it would take longer to add up all the
+      // texts that do not fit than to read those that do. So this begins with rows that fit for sure, and goes back to twice as many
+      // as long as they fit too.
+      const auto all = count;
+      uint32_t halves = 0;
+      const auto halved = [&](uint32_t times) {
+        auto rows = all;
+        while (times--) rows = (rows + 1) / 2;
+        return rows;
+      };
+      for (; count > 1 && !work.Fits(count, bytes); bytes = texts(&ColumnReader::MostTextBytes)) count = halved(++halves);
       bytes = texts(&ColumnReader::NextTextBytes);
+      for (; halves; --halves) {
+        const auto fits = std::exchange(count, halved(halves - 1));
+        const auto more = texts(&ColumnReader::NextTextBytes);
+        if (!work.Fits(count, more)) {
+          count = fits;
+          work.cut = true;
+          break;
+        }
+        bytes = more;
+      }
     }
     if (count) work.text_bytes += bytes / count;
     return count;

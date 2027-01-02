@@ -178,7 +178,7 @@ the experimental API, and identify any missing gate explicitly.
 ## Release day
 
 The scripts in `scripts/release/` try a release the way its users get it, and check everything around it that no workflow checks.
-They need `docker`, `gh`, `readelf` and `uv` on an x86-64 Linux machine. Only the last call in the table changes anything outside
+They need `docker`, `gh`, `readelf`, `strace` and `uv` on an x86-64 Linux machine. Only the last call in the table changes anything outside
 of it. In this order no link is ever dead:
 
 | | Step | Command |
@@ -190,7 +190,7 @@ of it. In this order no link is ever dead:
 | 5 | The owner approves the environment `pypi` in that run. **An upload cannot be taken back.** GitHub asks only if the environment has a required reviewer, so `github_release.sh` looks for one before the tag. | |
 | 6 | Install the release from PyPI. | `from_pypi.sh VERSION build/release-check/SHA256SUMS-VERSION` |
 | 7 | Put the website of the same commit live, as described below. | |
-| 8 | Check the tag, PyPI and the website, then publish the release on GitHub at that tag. | `github_release.sh VERSION COMMIT ENGINE tagged`, then the same with `publish` |
+| 8 | Check the tag, PyPI, the website and the four programs of step 4, then publish the release on GitHub at that tag, with the programs. | `github_release.sh VERSION COMMIT ENGINE tagged`, then the same with `publish` |
 
 `RUN` is the number of a run of `wheels.yml`, and in step 4 that of `publish.yml`. `COMMIT` and `ENGINE` have all 40 digits. `ENGINE`
 is the commit that was measured and went through the whole of `scripts/qualify_install.py`; the workflows run only its native part.
@@ -198,6 +198,9 @@ After that commit, only documents, examples, tests and the version may change, a
 
 - **macOS:** with `QUIXOTE_RELEASE_MAC=<host>`, `candidate.sh` and `from_pypi.sh` also use the packages on a Mac with Apple silicon, by
   `ssh`. Without it they say that no Mac was tried. **Windows** is tried only by the workflow.
+- **The program `quixote`:** the job of the wheels builds it once for each system, and runs its tests. The bundle has the four archives in
+  `command/`, and `publish.yml` lets GitHub attest from which commit they come. The guide gives their addresses without a version, so
+  their names stay the same in each release. Nobody signs them for macOS or Windows.
 - **What the changelog says about behavior:** `claims.py` prints what a release answers where something has changed. Run it with the last
   release and with the new wheel, and compare. Each line that differs has to be in the changelog. Add the cases of the new release first.
 - **Old numbers in the guide:** `check_site.py FOLDER --mentions <last version>` shows where the website still names the last release.

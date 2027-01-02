@@ -476,8 +476,21 @@ std::optional<bool> Matches(const BoundExpr& expr, const FileLayout& file,
   if (expr.op == Op::IsNotNull) return stats.null_count != rows;
   const bool comparison = expr.op == Op::Less || expr.op == Op::LessEqual ||
                           expr.op == Op::Equal || expr.op == Op::NotEqual;
-  const bool starts_with = expr.op == Op::StartsWith && column->type.has_byte_offsets();
-  if (expr.op == Op::EndsWith || expr.op == Op::Contains || expr.op == Op::Like)
+  // What every text that matches begins with. ILIKE has no such text here, since bounds do not ignore case.
+  std::string_view prefix;
+  bool whole = false;  // Without a wildcard, it is all of the text.
+  if (expr.op == Op::StartsWith && column->type.has_byte_offsets()) prefix = expr.text;
+  if (expr.op == Op::Like && !expr.value) {
+    prefix = std::string_view(expr.text).substr(0, expr.text.find_first_of("%_"));
+    whole = prefix.size() == expr.text.size();
+  }
+  if (expr.op == Op::RegexpLike) {  // Also LIKE with ESCAPE.
+    const auto& beginning = BeginningOf(*expr.regex);
+    prefix = beginning.text;
+    whole = beginning.whole;
+  }
+  const bool starts_with = expr.op == Op::StartsWith ? column->type.has_byte_offsets() : !prefix.empty();
+  if (expr.op == Op::EndsWith || expr.op == Op::Contains || ((expr.op == Op::Like || expr.op == Op::RegexpLike) && !starts_with))
     return stats.null_count != rows;
   if (!comparison && expr.op != Op::IsIn && !starts_with) return {};
   const auto* operand = reversed ? expr.left.get() : expr.right.get();
@@ -535,9 +548,8 @@ std::optional<bool> Matches(const BoundExpr& expr, const FileLayout& file,
       numeric_bound(*stats.lower) > numeric_bound(*stats.upper)))
     return true;
   if (starts_with) {
-    const std::string_view prefix = expr.text;
     return (!stats.upper || *stats.upper >= prefix) &&
-        (!stats.lower || std::string_view(*stats.lower).substr(0, prefix.size()) <= prefix);
+        (!stats.lower || std::string_view(*stats.lower).substr(0, whole ? std::string_view::npos : prefix.size()) <= prefix);
   }
   auto allows = [&](Int128 value, int scale, std::string_view text) {
     int lo = stats.lower ? compare(*stats.lower, value, scale, text) : -1;
