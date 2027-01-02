@@ -9,7 +9,9 @@ option(QUIXOTE_DEVELOPER_MODE "Check local build storage before development buil
 find_program(QUIXOTE_CCACHE NAMES ccache)
 if(QUIXOTE_CCACHE)
   set(quixote_ccache_max_size 8GiB)
-  if("$ENV{GITHUB_ACTIONS}" STREQUAL "true")
+  if(NOT "$ENV{CCACHE_MAXSIZE}" STREQUAL "")  # What the launcher says below counts more than the environment.
+    set(quixote_ccache_max_size "$ENV{CCACHE_MAXSIZE}")
+  elseif("$ENV{GITHUB_ACTIONS}" STREQUAL "true")
     set(quixote_ccache_max_size 2GiB)
   endif()
   set(quixote_ccache_launcher

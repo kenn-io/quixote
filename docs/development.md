@@ -624,8 +624,8 @@ changes engine code runs `tests/qualification/sanitize-inputs.toml`, the suites
 that read outside data. Pushes to `main`, manual runs and pull requests labeled
 `run-sanitizers` run `tests/qualification/standalone.toml`, which must list every
 registered native test. Add a new test executable to that file, and to the first
-one if it reads bytes Quixote did not write. The full recipe runs in three jobs
-side by side, each with every third line of the file (`--part 1/3`), and the
+one if it reads bytes Quixote did not write. The full recipe runs in four jobs
+side by side, each with every fourth line of the file (`--part 1/4`), and the
 check `sanitizers` says whether all jobs passed. The label does nothing on a pull
 request that changes no engine code. Start the workflow by hand there.
 
