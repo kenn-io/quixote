@@ -665,9 +665,10 @@ void TestChosenOrderStateMachine() {
     const auto state = detail::RuntimeAccess::Start(
         session,
         [output, invoke = std::move(plan.invoke)](detail::QueryState& qs, size_t idx) mutable {
-          const auto result = output->table ? detail::InvokeResult::Finished : invoke(qs, idx);
-          if (output->table) qs.Wake();
-          return output->table ? detail::InvokeResult::Finished : result;
+          const auto result = output->complete.load(std::memory_order_acquire) ? detail::InvokeResult::Finished : invoke(qs, idx);
+          const bool done = output->complete.load(std::memory_order_acquire);
+          if (done) qs.Wake();
+          return done ? detail::InvokeResult::Finished : result;
         },
         64ULL << 20,
         [output, cancel = std::move(plan.cancel_sources)] {
@@ -1127,8 +1128,10 @@ void TestGroupedLimitStopsParkedPollWait() {
             [output, invoke = std::move(plan.invoke), &publish_started, &published](
                 detail::QueryState& qs, size_t idx) mutable {
               if (published.load(std::memory_order_acquire) > 0) return detail::InvokeResult::Finished;
-              const auto result = output->table ? detail::InvokeResult::Waiting : invoke(qs, idx);
-              if (output->table) {
+              const auto result = output->complete.load(std::memory_order_acquire)
+                                      ? detail::InvokeResult::Waiting
+                                      : invoke(qs, idx);
+              if (output->complete.load(std::memory_order_acquire)) {
                 if (!publish_started.exchange(true, std::memory_order_acq_rel)) {
                   qs.StartPublish(0, [&] {
                     published.fetch_add(1, std::memory_order_release);
