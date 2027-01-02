@@ -92,6 +92,22 @@ def test_pages_of_rows(session):
             page(value, 0)
 
 
+def test_a_limit_is_computed_from_values(session):
+    def page(limit, params):
+        return pa.table(session.sql(f"SELECT k FROM t ORDER BY k LIMIT {limit}", params=params).collect())["k"].to_pylist()
+
+    assert [page("? + 1", [1]), page("coalesce(?, 2)", [None]), page("? * 2", [None]), page("$1 OFFSET $1 + 1", [1]), page("CAST(? AS BIGINT)", ["1"])] == [
+        [1, 2], [1, 2], [1, 2, 3], [3], [1]]
+    with pytest.raises(ValueError, match="the number after LIMIT must be a whole number from 0 on, not -2"):
+        page("? - 3", [1])
+    with qe.adbc.connect() as connection, connection.cursor() as cursor:
+        for limit, types in (("? + 1", [pa.int64()]), ("coalesce(?, 3) OFFSET CAST(? AS VARCHAR)::INTEGER", [pa.int64(), pa.string()])):
+            assert cursor.adbc_prepare(f"SELECT 1 AS a LIMIT {limit}").types == types
+        for limit, rows in ((0, 1), (1, 2), (None, 3)):
+            cursor.execute("SELECT range FROM range(3) LIMIT ? + 1", (limit,))
+            assert len(cursor.fetchall()) == rows
+
+
 @pytest.mark.parametrize("names", [["1+2"], ["k + 1000 * k", "abs(k) - 17", "upper('some text that is longer than a short one')"]], ids=len)
 def test_a_column_without_a_name_keeps_its_text(session, names):
     """The statement is parsed again when the limit is known."""

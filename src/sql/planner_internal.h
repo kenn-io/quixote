@@ -736,6 +736,11 @@ struct LookupInput {
 };
 std::optional<LookupInput> MatchLookupInput(const Relation& inner, const Relation& outer, const GroupEnv& group);
 
+// The statement with a number in the place of each parameter and expression after LIMIT, OFFSET and FETCH. Nothing if it has none of
+// these. Everything that looks at a limit then finds it as if it were written there.
+std::optional<StatementAst> WithLimits(StatementState& statement, const Session& session, const StatementAst& stmt,
+                                       const std::vector<BoundParam>& params);
+
 // Query planner (implemented in planner.cc):
 Relation PlanQuery(PlannerState& st, const QueryAst& ast, const Relation* aggregate_parent = nullptr);
 Relation PlanFromClause(PlannerState& st, const TableRefAst* from);

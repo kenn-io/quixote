@@ -513,13 +513,12 @@ using StatementBody = std::variant<
     UpdateAst,
     MergeAst>;
 
-// A parameter after LIMIT, OFFSET or FETCH, from 1.
-struct LimitParam {
-  int64_t index = 0;
-  Position pos{};
+// What stands after LIMIT, OFFSET or FETCH, if it is not a plain number: a parameter or another constant expression.
+struct OpenLimit {
+  std::shared_ptr<const ExprAst> value;
   const char* clause = "";
 };
-// The numbers for them, by the index of the parameter minus 1. None is NULL, which means no limit.
+// The numbers for them, in the same order. None is NULL, which means no limit.
 using LimitValues = std::vector<std::optional<uint64_t>>;
 
 struct StatementAst {
@@ -530,7 +529,7 @@ struct StatementAst {
   std::string_view source_text;         // the part of it that is this statement
   Position source_pos{};
   // If there are any, the queries of `body` lack these limits. The planner parses the text again with the values.
-  std::vector<LimitParam> limit_params;
+  std::vector<OpenLimit> open_limits;
 };
 
 // Whether a name in lower case is one of the host's aggregate functions. Empty if there are none.

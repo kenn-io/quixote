@@ -1,0 +1,157 @@
+# Constant expressions after LIMIT, OFFSET and FETCH FIRST.
+
+statement ok
+CREATE TABLE five AS SELECT range AS x FROM range(5)
+
+query
+SELECT x FROM five ORDER BY x LIMIT 1 + 1
+----
+x int64
+0
+1
+
+query
+SELECT x FROM five ORDER BY x LIMIT (2) OFFSET 2 * 2 - 1
+----
+x int64
+3
+4
+
+query
+SELECT x FROM five ORDER BY x OFFSET 1 + 1 ROWS FETCH NEXT (1 + 1) ROWS ONLY
+----
+x int64
+2
+3
+
+query
+SELECT x FROM five ORDER BY x LIMIT list_max([1, 2]) OFFSET CAST('1' AS INTEGER)
+----
+x int64
+1
+2
+
+query
+SELECT x FROM five ORDER BY x LIMIT coalesce(NULL, 1)
+----
+x int64
+0
+
+query
+SELECT x FROM five ORDER BY x LIMIT 3 - 3
+----
+x int64
+
+# NULL means no limit.
+query
+SELECT x FROM five ORDER BY x LIMIT NULL + 1 OFFSET 3
+----
+x int64
+3
+4
+
+query
+SELECT x FROM five ORDER BY x LIMIT NULL OFFSET NULL
+----
+x int64
+0
+1
+2
+3
+4
+
+# In each place where a query can stand.
+query
+SELECT x FROM five WHERE x IN (SELECT x FROM five ORDER BY x DESC LIMIT 1 + 1) ORDER BY x
+----
+x int64
+3
+4
+
+query
+WITH q AS (SELECT x FROM five ORDER BY x LIMIT 1 + 2) SELECT count(*) AS n, (SELECT x FROM five ORDER BY x DESC LIMIT 2 - 1) AS last FROM q
+----
+n int64  last int64
+3        4
+
+query
+(SELECT x FROM five ORDER BY x LIMIT 1 + 1) UNION ALL SELECT 9 ORDER BY x LIMIT 3 - 1 OFFSET 2 - 1
+----
+x int64
+1
+9
+
+statement ok
+CREATE VIEW first_2 AS SELECT x FROM five ORDER BY x LIMIT 1 + 1
+
+query
+SELECT a.x, b.x AS y FROM first_2 a JOIN first_2 b ON a.x < b.x
+----
+x int64  y int64
+0        1
+
+statement ok
+CREATE TABLE grown AS SELECT x FROM five ORDER BY x LIMIT 4 // 2
+
+statement ok
+INSERT INTO grown SELECT 7 FROM five LIMIT 1 + 1
+
+query
+SELECT x FROM grown ORDER BY x
+----
+x int64
+0
+1
+7
+7
+
+statement error Invalid
+SELECT x FROM five LIMIT 1 - 2
+----
+the number after LIMIT must be a whole number from 0 on, not -1
+
+statement error Invalid
+SELECT x FROM five OFFSET -1
+----
+the number after OFFSET must be a whole number from 0 on, not -1
+
+# DuckDB rounds this.
+skipif duckdb
+statement error Type
+SELECT x FROM five LIMIT 2.0
+----
+the number after LIMIT must be a whole number from 0 on, not a value of type decimal128(2, 1)
+
+# DuckDB rounds this.
+skipif duckdb
+statement error Type
+SELECT x FROM five LIMIT 10 / 4
+----
+the number after LIMIT must be a whole number from 0 on, not a value of type float64
+
+statement error Invalid
+SELECT x FROM five LIMIT x + 1
+----
+LIMIT cannot read a column: x
+
+statement error Invalid
+CREATE VIEW wrong AS SELECT x FROM five LIMIT x
+----
+LIMIT cannot read a column: x
+
+statement error Invalid
+SELECT x FROM five LIMIT count(*)
+----
+aggregate function 'count' is not allowed here
+
+statement error Invalid
+SELECT x FROM five LIMIT 9223372036854775807 + 1
+----
+integer overflow
+
+# DuckDB takes a subquery.
+skipif duckdb
+statement error NotImplemented
+SELECT x FROM five LIMIT 1 + (SELECT 1)
+----
+a subquery after LIMIT is not supported

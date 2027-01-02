@@ -1090,7 +1090,7 @@ bool IsPlainValue(const sql::ExprAst& value) {
 // Whether a statement is INSERT ... VALUES with one row of plain values.
 bool InsertsPlainRow(const sql::StatementAst& stmt) {
   const auto* insert = std::get_if<sql::InsertAst>(&stmt.body);
-  if (!insert || !insert->query || !stmt.limit_params.empty()) return false;
+  if (!insert || !insert->query || !stmt.open_limits.empty()) return false;
   const auto& query = *insert->query;
   const auto* values = std::get_if<sql::ValuesAst>(&query.body);
   return values && values->rows.size() == 1 && query.ctes.empty() && query.order_by.empty() && !query.limit && !query.offset &&
