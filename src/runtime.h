@@ -229,7 +229,7 @@ class QueryState {
   // With how much it may begin if its reservation is not free, and what its contexts run then. Zero if it may not.
   uint64_t small_bytes_ = 0;
   std::function<Invocation(Invocation)> small_start_;
-  std::shared_ptr<BudgetState> small_state_;  // Once it has begun so. Set before its contexts run.
+  std::shared_ptr<BudgetState> small_state_;  // While its contexts run that. Changes under the lock when none of them does.
   bool begun_small_ = false;  // And has not got the whole. In RuntimeState::small_starts.
   bool begins_again_ = false;  // Waits for the whole since then. In RuntimeState::queued.
   uint64_t again_bytes_ = 0;   // And has so much.

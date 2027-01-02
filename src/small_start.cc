@@ -13,12 +13,12 @@ namespace quixote::detail {
 class SmallStart::Run {
  public:
   Run(std::shared_ptr<OutputState> output, bool collect, size_t contexts, uint64_t bytes, Prepare prepare)
-      : output_(std::move(output)), collect_(collect), contexts_(contexts), few_(std::clamp<uint64_t>(bytes / kBytesForEach, 1, contexts)), prepare_(std::move(prepare)),
-        gate_(contexts) {}
+      : output_(std::move(output)), collect_(collect), contexts_(contexts), few_(std::clamp<uint64_t>(bytes / kBytesForEach, 1, contexts)), prepare_(std::move(prepare)) {}
 
   void Begin(Invocation whole) {
     whole_ = std::move(whole);
     own_.resize(contexts_);
+    gate_.emplace(contexts_);
   }
 
   InvokeResult Invoke(QueryState& query, size_t context) {
@@ -31,11 +31,11 @@ class SmallStart::Run {
     if (query.IsTerminal()) return InvokeResult::Cancelled;
     if (done_.load(std::memory_order_acquire)) return context || collect_ ? InvokeResult::Finished : HandOver();
     if (!begun_.load(std::memory_order_relaxed) && !begun_.exchange(true)) return Open(query);
-    if (std::exchange(gate_.Held(context), false)) {
-      if (query.MustBeginAgain()) gate_.Close();
-      if (gate_.Leave()) return End(query);
+    if (std::exchange(gate_->Held(context), false)) {
+      if (query.MustBeginAgain()) gate_->Close();
+      if (gate_->Leave()) return End(query);
     }
-    if (context >= few_ || !gate_.Enter()) return InvokeResult::Waiting;
+    if (context >= few_ || !gate_->Enter()) return InvokeResult::Waiting;
     auto result = InvokeResult::Ready;
     try {
       auto& invoke = own_[context];
@@ -47,16 +47,16 @@ class SmallStart::Run {
     }
     if (small_output_->sink_wake.exchange(false)) {
       std::lock_guard lock(small_output_->mutex);
-      if (small_output_->table) gate_.Close();
+      if (small_output_->table) gate_->Close();
     }
     const bool reads = query.HasOutstandingIO(context);
     // A step can have got by without the memory that it was refused. It would do better with the whole.
-    if (query.MustBeginAgain()) gate_.Close();
+    if (query.MustBeginAgain()) gate_->Close();
     if (reads) {
-      gate_.Held(context) = true;
+      gate_->Held(context) = true;
       return InvokeResult::Waiting;
     }
-    if (gate_.Leave()) return End(query);
+    if (gate_->Leave()) return End(query);
     return result == InvokeResult::Finished ? InvokeResult::Waiting : result;  // The query ends with the result.
   }
 
@@ -80,7 +80,7 @@ class SmallStart::Run {
   InvokeResult Open(QueryState& query) {
     auto output = std::make_shared<OutputState>();
     Set(output, prepare_(output, few_));
-    gate_.Open();
+    gate_->Open();
     if (few_ > 1) query.Wake();
     return InvokeResult::Ready;
   }
@@ -111,6 +111,11 @@ class SmallStart::Run {
     Set(nullptr, {});
     query.BeginAgain();
     again_.store(true, std::memory_order_release);
+    {
+      // The caller can sleep already. If the query waits for memory now, the caller has to look now and then: see WaitForOutput.
+      std::lock_guard lock(output_->mutex);
+      output_->changed.notify_all();
+    }
     if (contexts_ > 1) query.Wake();
     return InvokeResult::Ready;
   }
@@ -154,7 +159,7 @@ class SmallStart::Run {
   PreparedPipeline small_;
   std::shared_ptr<OutputState> small_output_;
   std::vector<Invocation> own_;  // Each context runs its own copy, first of the small pipeline and then of the real one.
-  RoundGate gate_;
+  std::optional<RoundGate> gate_;
   std::optional<Table> rows_;  // Of a stream, once it has all of them, and how many of its batches the caller has got.
   size_t next_ = 0;
   std::atomic<bool> begun_{false}, done_{false}, again_{false};

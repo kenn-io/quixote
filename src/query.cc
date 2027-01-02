@@ -117,9 +117,11 @@ struct StreamData {
   bool WaitForOutput(std::unique_lock<std::mutex>& lock, std::optional<Time> end, Done done) const {
     for (;;) {
       if (!query->WaitsForMemory()) {
-        if (end) return output->changed.wait_until(lock, *end, done);
-        output->changed.wait(lock, done);
-        return true;
+        // One that has begun with a small part of its memory can have to wait for the rest. SmallStart says so here.
+        const auto waits_or_done = [&] { return done() || query->WaitsForMemory(); };
+        if (!end) output->changed.wait(lock, waits_or_done);
+        else if (!output->changed.wait_until(lock, *end, waits_or_done)) return false;
+        if (done()) return true;
       }
       // Before it waits, since a caller can come for a few milliseconds at a time.
       lock.unlock();
@@ -136,6 +138,8 @@ struct StreamData {
     };
   }
   std::shared_ptr<Runtime> runtime;
+  // For SmallStart. The query itself does not hold this, since it belongs to the runtime, and a worker must not be the last to let go of that.
+  std::shared_ptr<const QueryData> source;
   std::shared_ptr<QueryState> query;
   std::shared_ptr<OutputState> output;
   Schema schema;
@@ -560,7 +564,12 @@ std::unique_ptr<StreamData> StartExecution(const std::shared_ptr<const QueryData
   if (!stored && !options.profile && !CallsApplication(data)) {
     const auto limit = RuntimeAccess::MemoryLimit(data.binding, options.memory_limit);
     small = std::make_shared<SmallStart>(output, collect, contexts, RuntimeAccess::SmallPart(data.binding),
-        [source, limit](std::shared_ptr<OutputState> to, size_t few) { return PrepareQuery(*source, std::move(to), true, few, limit); });
+        [source = std::weak_ptr(source), limit](std::shared_ptr<OutputState> to, size_t few) {
+          const auto live = source.lock();
+          if (!live) throw EngineError(ErrorCode::Cancelled, "query cancelled");  // Nobody wants the result any more.
+          return PrepareQuery(*live, std::move(to), true, few, limit);
+        });
+    execution->source = source;
     small_start = [small](Invocation whole) { return small->Wrap(std::move(whole)); };
   }
   auto cancel = [output, small, sources = std::move(pipeline.cancel_sources), on_stop = std::move(on_stop)] {

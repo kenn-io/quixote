@@ -178,8 +178,8 @@ or `qe.Session()` creates one shared default `Runtime` sized to your machine
 - `memory_limit`: 80% of the memory of the machine, or of the container if that is less. How
   much of it is free at the moment does not matter. In a container below 480 MiB it is less,
   because Python and Arrow need room too: 96 MiB stay free, or half of the container
-- default `Session` `query_memory_limit`: `runtime.memory_limit // 4`. Most queries reserve
-  all of it while they run. A stream that you do not read at the moment
+- default `Session` `query_memory_limit`: 15/64 of `runtime.memory_limit`, a little less than a
+  quarter, so that four large queries leave room for small ones. Most queries reserve all of it while they run. A stream that you do not read at the moment
   [lends what it does not use](adbc.md#several-open-cursors) to other queries. A query that is
   alone can get up to half
 
@@ -191,12 +191,22 @@ beside large programs a query stays at its quarter. A stream stays at a quarter,
 reads from your own code. `result.profile.memory_limit` says what a query had in the end.
 
 A limit that you set stays exact: `qe.Session(query_memory_limit="2 GiB")` for a session, or
-`query.collect(memory_limit="2 GiB")` for one query. To go back to an exact quarter, pass
-`query_memory_limit=runtime.memory_limit // 4`.
+`query.collect(memory_limit="2 GiB")` for one query. So with
+`query_memory_limit=runtime.memory_limit // 4`, no query gets more than a quarter.
 
-With these defaults, three or four large queries reserve all the memory that queries can
-have. The next query waits until one of them ends, even if it only looks up one row. If
-small queries run beside large ones, give the large ones a session with a lower limit:
+**A small query does not wait for large ones.** With these defaults, four large queries reserve
+nearly all the memory. A query that does not find enough then begins with a small part: 1/256 of
+`runtime.memory_limit`, and at least 1 MiB. To look up a few rows takes no more than that. If it is not
+enough, the query begins again as soon as all of its memory is free, at its old place in the
+queue. So it never runs later than if it had waited. Some queries always wait for all of their
+memory:
+
+- a query that writes a file or a table
+- a query that reads from your own code, such as an Arrow stream or a Python function
+- `EXPLAIN ANALYZE` and `collect(profile=True)`, because a profile shows a single run
+
+If such small queries run beside large ones, or if more than four large ones are to run at once,
+give the large ones a session with a lower limit:
 
 ```python
 limit = qe.default_runtime().memory_limit // 16

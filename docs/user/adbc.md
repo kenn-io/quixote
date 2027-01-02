@@ -69,7 +69,7 @@ on memory is a number of bytes: `"64 MiB"`, as in Python, is an error here.
 quixote.adbc.connect(db_kwargs={"quixote.memory_limit": str(64 * 1024 * 1024)})
 ```
 
-This gives each query 16 MiB, a quarter, and up to 32 MiB to a statement such as `INSERT` or
+This gives each query 15 MiB, nearly a quarter, and up to 32 MiB to a statement such as `INSERT` or
 `CREATE TABLE ... AS` that is [alone](python.md#runtimes-sessions-and-limits). Read resolved values with
 `AdbcDatabaseGetOption` or `AdbcDatabaseGetOptionInt`.
 
@@ -78,7 +78,7 @@ This gives each query 16 MiB, a quarter, and up to 32 MiB to a statement such as
 | `quixote.cpu_threads` | threads | The hardware threads that the process may use, often two for each core. A query [can take fewer](python.md#how-many-threads-a-query-takes) |
 | `quixote.io_threads` | threads | `min(cpu_threads, 8)` |
 | `quixote.memory_limit` | bytes | 80% of the memory of the machine or the container, however much of it is free. [Less in a small container](python.md#runtimes-sessions-and-limits) |
-| `quixote.query_memory_limit` | bytes | A quarter of `quixote.memory_limit`. A limit that you set stays exact |
+| `quixote.query_memory_limit` | bytes | 15/64 of `quixote.memory_limit`, nearly a quarter. A limit that you set stays exact |
 | `quixote.kept_memory_limit` | bytes | See [memory between queries](python.md#memory-between-queries). `0` keeps none |
 
 ## Other languages
@@ -153,7 +153,7 @@ for number in range(12):
     cursors.append(cursor)
 ```
 
-Each query may use a quarter of the database's memory by default. While you do not read a
+Each query may use nearly a quarter of the database's memory by default. While you do not read a
 cursor, it keeps only the memory that it uses. Other queries can have the rest, and the
 cursor gets it back before it makes more rows. This has four effects:
 

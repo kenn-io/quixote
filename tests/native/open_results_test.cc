@@ -204,6 +204,23 @@ void AQueryFailsIfOnlyReadersCouldHelp() {
   for (auto& one : full.open) CHECK(one.ReadAll() == kRows);
 }
 
+// A query that has begun with a little memory can have to wait for more while its caller sleeps. Then the caller has to look at the time.
+void WhoSleepsHearsThatTheQueryWaits() {
+  Full full(Large);
+  Forward(kUntilIdle);
+  const auto& waiting = RuntimeAccess::Ledger(RuntimeAccess::Bind(full.engine.session))->waiting;
+  const auto many = full.engine.session.Sql("SELECT count(*) AS n FROM (SELECT range % 1000003 AS g FROM range(3000000) GROUP BY g)");
+  auto query = QueryAccess::StartCollect(many, {.memory_limit = full.engine.limit - full.engine.used() + M});
+  bool failed = false;
+  std::thread caller([&] {
+    try { (void)query.Finish(); } catch (const EngineError& error) { failed = error.code() == ErrorCode::ResourceLimit; }
+  });
+  while (!waiting) std::this_thread::yield();
+  Forward(kPatience);
+  caller.join();
+  CHECK(failed);
+}
+
 // What the program has got counts too, and only the program can let go of it.
 void TheErrorNamesWhatTheProgramKeeps() {
   Full full(Large);
@@ -524,6 +541,7 @@ int main() {
   RUN(AResultThatIsReadKeepsItsMemory());
   RUN(AskingIsNotReading());
   RUN(AQueryFailsIfOnlyReadersCouldHelp());
+  RUN(WhoSleepsHearsThatTheQueryWaits());
   RUN(TheErrorNamesWhatTheProgramKeeps());
   RUN(AReaderWaitsForQueriesThatRun());
   RUN(TwoThatNeverFitTogetherTakeTurns());

@@ -744,6 +744,23 @@ finalization in the bound. Uncompressed Parquet column ranges may certify scalar
 length alone cannot certify decoded pages. Grouping
 and escaping projection output need their own complete bounds.
 
+**A request that does not fit first tries with a small part.** Most small queries need far less than Q, but
+only a run can tell. So if its whole reservation is not free, a query begins with max(R/256, 1 MiB) and runs a
+pipeline of its own whose output nobody sees (`src/small_start.h`). If that comes to its end, its rows are the
+result.
+
+- An allocation beyond the small part does not wait. All contexts leave, everything that the query has is freed, and it
+  waits for its whole reservation at its old place in the queue. Then it runs the real pipeline, which was
+  prepared at submission and has not been touched. A query that waits holds only its contexts, so these cannot block each other.
+- It gets the whole reservation at the moment when it would have got it without this, also if the small pipeline
+  still runs then. That one has few threads, and for a stream it collects all rows before the first. So nothing
+  begins later than without a small start, and only work is lost that would not have been done yet.
+- All small parts together are at most R/16. And a request begins with one only if the largest older request still fits
+  beside them once all others have ended. So small starts never keep a large request waiting.
+- Whoever asks how much memory is free hears of the whole. Otherwise a step would go to disk, or choose a plan for little memory.
+- A query must be able to run twice. So this is not for queries that call the application, read a source that can be read only once, or
+  write, nor for those with a profile, which shows a single run.
+
 On a successful stream pull, atomically transfer the delivered allocation's
 charge from that query's working bytes to H. Its active reservation, Q or a
 certified prepared bound, stays in A for continued work, unless it is idle. Transfer only
@@ -1133,8 +1150,8 @@ available process and cgroup CPUs, `clamp(cpu_threads, 1, 8)` I/O threads, and
 80% of host or cgroup memory. `Session(runtime=None, *, query_memory_limit=None)`
 holds a shared reference to the supplied runtime, or to the lazily created
 default runtime when omitted. When `query_memory_limit` is omitted, it defaults
-to `runtime.memory_limit // 4`, matching the 4:1 ratio that keeps a nested
-`collect()` admissible alongside an open `stream()`.
+to 15/64 of `runtime.memory_limit`. That keeps a nested `collect()` admissible alongside an open
+`stream()`, and leaves a sixteenth for [small starts](#resource-limits-and-completion) beside four large queries.
 `collect(memory_limit=...)` and `stream(memory_limit=...)` override it per
 execution. Multiple sessions can share one runtime. For streams, these limits bound working capacity and admission. Caller-retained
 batches may exceed them. `collect()` must fit its whole output within its

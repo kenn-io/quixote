@@ -1120,7 +1120,10 @@ struct RuntimeState : MemoryObserver {
     if (!cpu_task) context.io_running = false;
     // A worker can give up because the query is over. If the query was cancelled, its error is
     // already there, and if its output is complete, as after a limit, nothing has failed.
-    if (error && !(query->phase_ == QueryState::Phase::Stopping && IsCancellation(error)))
+    // And a read or a write can have met the end of the small part of its memory that the query has begun with. Then the context
+    // comes back, and the query begins again.
+    if (error && !(query->phase_ == QueryState::Phase::Stopping && IsCancellation(error)) &&
+        !(!cpu_task && query->small_state_ && query->MustBeginAgain()))
       FailLocked(*query, std::move(error));
     if (lost) {
       // Its new worker says what becomes of it.
@@ -1594,13 +1597,16 @@ bool QueryState::MustBeginAgain() const noexcept {
 void QueryState::BeginAgain() noexcept {
   regexes_.Clear();  // No context runs, and nobody else uses them.
   std::lock_guard lock(runtime_->mutex);
-  if (phase_ == Phase::Active && begun_small_) runtime_->BeginAgainLocked(*this);  // Else it is over, or has the whole.
+  if (phase_ != Phase::Active) return;
+  small_state_.reset();
+  if (begun_small_) runtime_->BeginAgainLocked(*this);  // Else it has the whole already.
 }
 
 void QueryState::EndSmallStart() noexcept {
   {
     std::lock_guard lock(runtime_->mutex);
     if (phase_ != Phase::Active) return;
+    small_state_.reset();
     runtime_->EndSmallLocked(*this);
     budget_->EndSmall(64 << 10);
   }
