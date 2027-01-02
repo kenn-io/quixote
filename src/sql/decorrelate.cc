@@ -66,12 +66,12 @@ bool IsWindowOnlyName(std::string_view fn) {
          fn == "first_value" || fn == "last_value" || fn == "nth_value";
 }
 
-// How many lists, structs, maps and other types a type is made of.
-static size_t PartsIn(const Type& type) {
+// How much a type says: a list of lists more than a list, and one of texts more than one of Int32, which stands for knowing nothing.
+static size_t Says(const Type& type) {
   detail::CheckStack();
-  size_t count = 1;
-  if (type.is_nested()) for (const auto& field : type.fields()) count += PartsIn(field.type);
-  return count;
+  size_t much = type == Type::Int32 ? 1 : 2;
+  if (type.is_nested()) for (const auto& field : type.fields()) much += Says(field.type);
+  return much;
 }
 
 void RecordParamIndex(PlannerState& st, size_t idx, Type target, bool is_default) {
@@ -80,8 +80,7 @@ void RecordParamIndex(PlannerState& st, size_t idx, Type target, bool is_default
     if (st.inferred_param_defaults.size() < st.inferred_params->size())
       st.inferred_param_defaults.resize(st.inferred_params->size());
     auto& slot = st.inferred_param_defaults[idx];
-    // Int32 stands for knowing nothing, as in CASE or coalesce, so any other default says more. A list of lists says more than a list.
-    if (!slot || *slot == Type::Int32 || PartsIn(target) > PartsIn(*slot)) slot = target;
+    if (!slot || Says(target) > Says(*slot)) slot = target;
   } else {
     auto& cands = (*st.inferred_params)[idx];
     if (std::find(cands.begin(), cands.end(), target) == cands.end()) {
