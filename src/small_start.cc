@@ -29,7 +29,10 @@ class SmallStart::Run {
       return invoke(query, context);
     }
     if (query.IsTerminal()) return InvokeResult::Cancelled;
-    if (done_.load(std::memory_order_acquire)) return context || collect_ ? InvokeResult::Finished : HandOver();
+    if (done_.load(std::memory_order_acquire)) {
+      if (collect_) return InvokeResult::Waiting;  // Until the caller has the table, its memory is that of the query.
+      return context ? InvokeResult::Finished : HandOver();
+    }
     if (!begun_.load(std::memory_order_relaxed) && !begun_.exchange(true)) return Open(query, context);
     if (std::exchange(gate_.Held(context), false)) {
       if (query.MustBeginAgain()) gate_.Close();
@@ -95,8 +98,7 @@ class SmallStart::Run {
       std::lock_guard lock(small_output_->mutex);
       table.swap(small_output_->table);
     }
-    if (table) {
-      query.EndSmallStart();
+    if (table && query.EndSmallStart()) {
       if (collect_) {
         std::lock_guard lock(output_->mutex);
         if (output_->failed) return InvokeResult::Cancelled;
@@ -110,6 +112,7 @@ class SmallStart::Run {
       if (contexts_ > 1) query.Wake();
       return InvokeResult::Ready;
     }
+    table.reset();
     if (query.IsTerminal()) return InvokeResult::Cancelled;
     std::ranges::fill(own_, Invocation());
     Set(nullptr, {});

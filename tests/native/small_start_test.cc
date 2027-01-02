@@ -6,14 +6,17 @@
 #include <chrono>
 #include <iostream>
 #include <memory>
+#include <optional>
 #include <random>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <utility>
 #include <vector>
 
 #include "batches_source.h"
 #include "check.h"
+#include "chosen_order.h"
 #include "query.h"
 #include "quixote/error.h"
 #include "quixote/sql.h"
@@ -34,6 +37,13 @@ const std::string kLookup = "SELECT v FROM t WHERE k = 500";
 const std::string kSomeRows = "SELECT v + 1 AS a FROM large WHERE v < 100000";  // less than 1 MiB, in several batches
 const std::string kLong = "SELECT sum(range % 7) AS s FROM range(1000000000000)";  // Nobody waits for its end.
 const std::string kGroups = "SELECT v % 50000 AS g, count(*) AS n FROM large GROUP BY g";  // takes some MiB
+
+// A query with one context and, for a stream, a reader. With `small`, it may begin with a small part.
+std::shared_ptr<QueryState> Start(Session& session, Invocation invoke, uint64_t bytes, bool stream, std::shared_ptr<SmallBeginning> small = nullptr) {
+  return RuntimeAccess::Start(RuntimeAccess::Bind(session), std::move(invoke), bytes, {}, 1, {}, false, {}, SIZE_MAX, nullptr, 0, stream, {}, true,
+                              std::move(small));
+}
+InvokeResult Waits(QueryState&, size_t) { return InvokeResult::Waiting; }
 
 // A query that takes `bytes` and does nothing until it is told to end. It never begins with less.
 class Holder {
@@ -112,7 +122,7 @@ RowSums Read(ResultStream stream) {
   while (const auto batch = stream.Next()) out.Add(*batch);
   return out;
 }
-bool Waits(Collection& query) { return !query.WaitFor(20ms); }
+bool StillWaits(Collection& query) { return !query.WaitFor(20ms); }
 
 void ALookupRunsBesideLargeQueries() {
   for (const size_t threads : {1, 4, 16}) {
@@ -137,11 +147,11 @@ void WhoNeedsMoreBeginsAgain() {
     auto groups = QueryAccess::StartCollect(query);
     auto stream = query.Stream();
     while (SmallStart::begun_again < before + 2) std::this_thread::yield();
-    CHECK(Waits(groups) && !stream.WaitFor(20ms));
+    CHECK(StillWaits(groups) && !stream.WaitFor(20ms));
     // While they wait, they keep nothing, and others find the small part free.
     CHECK(world.Reserved() == reserved);
     CHECK(World::Sums(world.session.Sql(kLookup).Collect()).SameRows(world.expected[0]));
-    CHECK(Waits(groups) && !stream.WaitFor(0ms));
+    CHECK(StillWaits(groups) && !stream.WaitFor(0ms));
     CHECK(std::ranges::count(world.runtime->Executions(), ExecutionState::Queued, &ExecutionInfo::state) == 2);
     large.pop_back();
     large.pop_back();
@@ -174,11 +184,11 @@ void TheOldestGetsTheMemory() {
   auto groups = QueryAccess::StartCollect(world.session.Sql(kGroups));
   while (SmallStart::begun_again == before) std::this_thread::yield();
   Holder last(world.session, kLimit);
-  CHECK(Waits(groups));
+  CHECK(StillWaits(groups));
   large.pop_back();  // The last one is smaller than the others, so this is too little for anybody.
   large.pop_back();
   first.WaitUntilItBegins();
-  CHECK(Waits(groups) && !last.HasBegun());
+  CHECK(StillWaits(groups) && !last.HasBegun());
   large.pop_back();
   CHECK(World::Sums(groups.Finish()).SameRows(world.expected[1]));
   last.WaitUntilItBegins();
@@ -197,7 +207,7 @@ void TwoThatWantAllOfTheMemory() {
   constexpr uint64_t limit = kAll - 1024;
   auto first = QueryAccess::StartCollect(query, {.memory_limit = limit}), second = QueryAccess::StartCollect(query, {.memory_limit = limit});
   while (SmallStart::begun_again < before + 2) std::this_thread::yield();
-  CHECK(Waits(first) && Waits(second) && world.Reserved() == reserved);
+  CHECK(StillWaits(first) && StillWaits(second) && world.Reserved() == reserved);
   large.clear();
   CHECK(World::Sums(first.Finish()).SameRows(expected));
   CHECK(World::Sums(second.Finish()).SameRows(expected));
@@ -223,10 +233,10 @@ void TheSmallPipelineDoesNotDecideForTheRealOne() {
   auto large = world.Fill(8 * kMiB);
   const auto small = std::make_shared<LimitsItself>();
   std::atomic<uint64_t> has{0};
-  const auto query = RuntimeAccess::Start(RuntimeAccess::Bind(world.session), [&](QueryState& state, size_t) {
+  const auto query = Start(world.session, [&](QueryState& state, size_t) {
     has = state.budget()->state()->reservation.load();
     return InvokeResult::Finished;
-  }, kLimit, {}, 1, {}, false, {}, SIZE_MAX, nullptr, 0, false, {}, true, small);
+  }, kLimit, false, small);
   while (!small->runs) std::this_thread::yield();
   large.clear();
   query->Wait();
@@ -336,8 +346,7 @@ void AQueryThatStillTriesCountsToo() {
   // These stay, so that the older one does not get its memory while it tries.
   auto last = std::make_unique<Holder>(world.session, 2 * kMiB);
   const auto small = std::make_shared<NeedsMore>();
-  const auto older = RuntimeAccess::Start(RuntimeAccess::Bind(world.session), [](QueryState&, size_t) { return InvokeResult::Finished; },
-                                          kAll - 256 * 1024, {}, 1, {}, false, {}, SIZE_MAX, nullptr, 0, false, {}, true, small);
+  const auto older = Start(world.session, [](QueryState&, size_t) { return InvokeResult::Finished; }, kAll - 256 * 1024, false, small);
   while (!small->runs) std::this_thread::yield();
   auto stream = world.session.Sql(kSomeRows).Stream();
   if (!stream.WaitFor(200ms)) stream.Close();  // As above.
@@ -376,7 +385,7 @@ void AnOlderOneThatTriesIsNotInTheWay() {
   CHECK(!RuntimeAccess::Ledger(RuntimeAccess::Bind(world.session))->observer.lock()->TryReserve(1024));  // Others outside of queries wait, too.
   Holder younger(world.session, kAll / 2);
   CHECK(younger.BeginsWithin(10s));
-  CHECK(Waits(older));
+  CHECK(StillWaits(older));
   older.Close();
 }
 
@@ -404,87 +413,238 @@ void AStreamGetsItsMemoryBack() {
   CHECK(in_time && rows == 3'000'000);
 }
 
-// Queries of any size come, try with a small part or not, and end or are cancelled. After each step exactly those have all of their memory
-// that would have it if there were no small parts: in the order in which they came, each that fits beside those that have it already.
-struct Comer {
-  const uint64_t bytes;
-  const bool tries;
-  std::atomic<bool> has_all{false}, ends{false};
-  std::shared_ptr<QueryState> query;
-  struct Tries final : SmallBeginning {
-    Invocation Begin(Invocation whole, uint64_t) override {
-      return [whole = std::move(whole), again = false](QueryState& query, size_t context) mutable {
-        if (again) return whole(query, context);
-        if (!query.MustBeginAgain()) return InvokeResult::Waiting;
-        query.BeginAgain();
-        again = true;
-        return InvokeResult::Ready;
-      };
-    }
-  };
-  Comer(Session& session, uint64_t bytes, bool tries) : bytes(bytes), tries(tries) {
-    query = RuntimeAccess::Start(RuntimeAccess::Bind(session), [this](QueryState&, size_t) {
-      has_all = true;
-      return ends ? InvokeResult::Finished : InvokeResult::Waiting;
-    }, bytes, {}, 1, {}, false, {}, SIZE_MAX, nullptr, 0, false, {}, true, tries ? std::make_shared<Tries>() : nullptr);
-  }
-  ~Comer() {
-    ends = true;
-    if (!has_all) query->Cancel();
-    query->Wake();
-    try { query->Wait(); } catch (const EngineError&) {}
+// For a query that tries with a small part and never has enough.
+struct Tries final : SmallBeginning {
+  Invocation Begin(Invocation whole, uint64_t) override {
+    return [whole = std::move(whole), again = false](QueryState& query, size_t context) mutable {
+      if (again) return whole(query, context);
+      if (!query.MustBeginAgain()) return InvokeResult::Waiting;
+      query.BeginAgain();
+      again = true;
+      return InvokeResult::Ready;
+    };
   }
 };
-void SmallPartsDelayNobody(uint32_t seed) {
-  World world;
-  std::mt19937 random(seed);
-  std::vector<std::unique_ptr<Comer>> all;
-  std::vector<bool> expected;  // Whether each has its memory.
-  size_t tried = 0;
-  for (int step = 0; step < 400; ++step) {
-    if (all.empty() || (all.size() < 12 && random() % 5 < 3)) {
-      // Sizes that fill the memory exactly are the hard ones.
-      const uint64_t bytes = random() % 3 ? kAll / 8 * (1 + random() % 8) : kMiB * (2 + random() % 255);
-      const bool tries = random() % 3;
-      tried += tries;
-      all.push_back(std::make_unique<Comer>(world.session, bytes, tries));
-      expected.push_back(false);
-    } else {
-      const auto place = static_cast<std::ptrdiff_t>(random() % all.size());
-      all.erase(all.begin() + place);
-      expected.erase(expected.begin() + place);
-    }
-    uint64_t free = kAll;
-    for (size_t i = 0; i < all.size(); ++i) free -= expected[i] ? all[i]->bytes : 0;
-    for (size_t i = 0; i < all.size(); ++i)
-      if (!expected[i] && all[i]->bytes <= free) expected[i] = true, free -= all[i]->bytes;
-    for (const auto end = std::chrono::steady_clock::now() + 10s;; std::this_thread::yield()) {
-      size_t wrong = 0;
-      for (size_t i = 0; i < all.size(); ++i) wrong += all[i]->has_all != expected[i];
-      if (!wrong) break;
-      if (std::chrono::steady_clock::now() > end)
-        throw std::runtime_error("seed " + std::to_string(seed) + ", step " + std::to_string(step) + ": " + std::to_string(wrong) + " of " + std::to_string(all.size()) + " queries");
-    }
+
+// A runtime whose steps all run on the thread of the test, and queries of any size in it: some that only end, and streams whose reader
+// comes, goes, and comes back.
+class Crowd {
+ public:
+  // With `may_try`, they can begin with a small part.
+  explicit Crowd(bool may_try) : may_try_(may_try) {
+    std::tie(runtime_, order_) = ChosenOrder::Make({2, 1, kAll});
+    session_.emplace(runtime_, kAll);
   }
-  CHECK(tried > 50);
+  ~Crowd() { while (!all_.empty()) End(0); }
+
+  // The query uses `uses` of its `bytes` once it has them. Somebody waits for the first rows of a stream.
+  void Add(uint64_t bytes, uint64_t uses, bool stream, bool tries) {
+    auto& one = *all_.emplace_back(std::make_unique<One>());
+    one.stream = stream;
+    one.query = Start(*session_, [&one, uses](QueryState& query, size_t) {
+      if (one.ends) return InvokeResult::Finished;
+      if (!std::exchange(one.has_all, true)) one.used = MutableBuffer::Allocate(query.budget(), uses);
+      one.served = true;
+      return InvokeResult::Waiting;
+    }, bytes, stream, tries && may_try_ ? std::make_shared<Tries>() : nullptr);
+    if (stream) one.query->BeginRead();
+    Settle();
+  }
+  // Somebody wants more rows of a stream. That is so until they are there.
+  void Read(size_t place) {
+    auto& one = *all_[place];
+    if (!one.stream || !one.served) return;
+    one.served = one.taken = false;
+    one.query->BeginRead();
+    one.query->Wake();
+    Settle();
+  }
+  // The query ends, or nobody wants it any more.
+  void End(size_t place) {
+    auto& one = *all_[place];
+    one.ends = true;
+    one.has_all && !one.stream ? one.query->Wake() : one.query->Cancel();  // A stream can have lent its memory, and then it does not run.
+    order_->RunAll();
+    try { one.query->Wait(); } catch (const EngineError& error) { CHECK(error.code() == ErrorCode::Cancelled); }
+    all_.erase(all_.begin() + static_cast<std::ptrdiff_t>(place));
+    Settle();
+  }
+  size_t size() const { return all_.size(); }
+  bool IsStream(size_t place) const { return all_[place]->stream; }
+  // What each of them has got: S, a stream with the rows that its reader wants, s, one whose reader waits for more, -, one that has not
+  // begun, and Q and ., the same for other queries.
+  std::string State() const {
+    std::string out;
+    for (const auto& one : all_) out += one->stream ? one->served ? 'S' : one->has_all ? 's' : '-' : one->has_all ? 'Q' : '.';
+    return out;
+  }
+
+ private:
+  struct One {
+    bool stream = false, has_all = false, served = false, taken = false, ends = false;
+    MutableBuffer used;
+    std::shared_ptr<QueryState> query;
+  };
+  // Until nobody can go on. Whoever has got rows takes them, and then others can have what the stream does not use.
+  void Settle() {
+    for (bool news = true; news;) {
+      order_->RunAll();
+      news = false;
+      for (const auto& one : all_)
+        if (one->stream && one->served && !one->taken) one->query->EndRead(true), one->taken = news = true;
+      if (!all_.empty()) all_.front()->query->LookForMemory();
+    }
+    order_->RunAll();
+  }
+
+  const bool may_try_;
+  std::shared_ptr<Runtime> runtime_;
+  ChosenOrder* order_ = nullptr;
+  std::optional<Session> session_;
+  std::vector<std::unique_ptr<One>> all_;
+};
+
+// The same happens in two runtimes, and only in one of them queries may begin with a small part. After each step the same ones have got
+// their memory: whatever the small parts do, they are never in the way of anybody.
+//
+// Only when a stream ends, the two can differ, and then the history is over. Until the stream has let go of everything, a small query can
+// slip in before an older one that is larger. That does not need small parts, but they can make it another one.
+void SmallPartsDelayNobody(uint32_t seed) {
+  Crowd with(true), without(false);
+  std::mt19937 random(seed);
+  std::string history;
+  for (int step = 0; step < 100; ++step) {
+    const auto place = with.size() ? random() % with.size() : 0;
+    bool a_stream_ends = false;
+    if (!with.size() || (with.size() < 12 && random() % 2)) {
+      // Sizes that fill the memory exactly, or nearly so, are the hard ones. What they use is never such a sum: a small start has its
+      // contexts outside of its memory, and some hundred bytes more or less must not decide.
+      constexpr uint64_t kUnit = 64 << 10;
+      const uint64_t bytes = (random() % 3 ? kAll / 8 * (1 + random() % 7) : kMiB * (2 + random() % 250)) + (random() % 3 ? 0 : random() % 32 * kUnit);
+      const auto uses = bytes / 8 / kUnit * (random() % 8) * kUnit + (kUnit >> 4);
+      const bool stream = random() % 2, tries = random() % 3;
+      history += (stream ? "\nstream " : "\nquery ") + std::to_string(bytes) + " uses " + std::to_string(uses) + (tries ? " tries" : "");
+      for (auto* crowd : {&with, &without}) crowd->Add(bytes, uses, stream, tries);
+    } else if (random() % 2) {
+      history += "\nread " + std::to_string(place);
+      for (auto* crowd : {&with, &without}) crowd->Read(place);
+    } else {
+      history += "\nend " + std::to_string(place);
+      a_stream_ends = without.IsStream(place);
+      for (auto* crowd : {&with, &without}) crowd->End(place);
+    }
+    const auto has = with.State(), expected = without.State();
+    history += "   " + expected;
+    if (has == expected) continue;
+    if (a_stream_ends) return;
+    throw std::runtime_error("seed " + std::to_string(seed) + ", step " + std::to_string(step) + ": " + has + " with small parts, and without them" +
+                             history);
+  }
 }
 
-// The query gets all of its memory just when it begins to try. Its contexts are woken for that, and nobody may be left asleep.
+// A runtime in which the test runs the steps, with a query that has all memory but `left`.
+struct StepByStep {
+  explicit StepByStep(uint64_t left) {
+    std::tie(runtime, order) = ChosenOrder::Make({2, 1, kAll});
+    session.emplace(runtime, kLimit);
+    session->RegisterTable("t", World::Made().small);
+    session->RegisterTable("large", World::Made().large);
+    large = Start(*session, Waits, kAll - left - runtime->stats().held_bytes, false);
+    order->RunAll();
+  }
+  ~StepByStep() { End(); }
+  void End() {
+    large->Cancel();
+    order->RunAll();
+  }
+  std::shared_ptr<Runtime> runtime;
+  ChosenOrder* order = nullptr;
+  std::optional<Session> session;
+  std::shared_ptr<QueryState> large;
+};
+
+// Two streams have lent their memory and want it back, and there is enough for one. It goes to the one that got its memory first, and not to
+// the one that began first with a small part.
+void StreamsGoOnInTheOrderInWhichTheyBegan() {
+  StepByStep world(106 * kMiB);
+  const auto start = [&](uint64_t bytes, bool stream, bool tries) {
+    auto query = Start(*world.session, Waits, bytes, stream, tries ? std::make_shared<Tries>() : nullptr);
+    world.order->RunAll();
+    return query;
+  };
+  const auto reserved = [&] { return world.runtime->stats().active_reserved_bytes / kMiB; };
+  const auto tried = start(200 * kMiB, true, true), whole = start(100 * kMiB, true, false);
+  world.End();
+  CHECK(reserved() == 200);  // And the other one has lent its own.
+  const auto large = start(250 * kMiB, false, false);
+  CHECK(reserved() == 250);
+  for (const auto& stream : {tried, whole}) {
+    stream->BeginRead();
+    stream->Wake();
+  }
+  large->Cancel();
+  CHECK(reserved() == 100);
+  for (const auto& query : {tried, whole}) query->Cancel();
+  world.order->RunAll();
+}
+
+// The query gets all of its memory before its first step. All its contexts are woken for that. While one of them makes the small pipeline,
+// another one can come, find nothing, and sleep. It must be woken then, so here two threads run the steps.
 void TheMemoryComesAtOnce() {
-  World world(2, kAll / 2);
-  std::atomic<bool> ends{false};
-  for (int i = 0; i < 3000; ++i) {
-    ends = false;
-    const auto large = RuntimeAccess::Start(world.session, [&](QueryState&, size_t) { return ends ? InvokeResult::Finished : InvokeResult::Waiting; }, kAll - kMiB);
-    std::thread other([&] {
-      ends = true;
-      large->Wake();
-    });
-    auto lookup = QueryAccess::StartCollect(world.session.Sql(kLookup));
-    const bool in_time = lookup.WaitFor(10s);
-    other.join();
-    CHECK(in_time && lookup.Finish().num_rows() == 1);
-    large->Wait();
+  for (uint64_t seed = 0; seed < 500; ++seed) {
+    StepByStep world(8 * kMiB);
+    world.order->Seed(seed);
+    auto lookup = QueryAccess::StartCollect(world.session->Sql(kLookup));
+    world.large->Cancel();
+    CHECK(world.runtime->stats().active_reserved_bytes == kLimit);
+    world.order->RunAll(2);
+    CHECK(lookup.WaitFor(0ms) && lookup.Finish().num_rows() == 1);
+  }
+}
+
+// The rows of a result never count as free, also if its caller takes his time.
+void AResultCountsUntilTheCallerHasIt() {
+  StepByStep world(8 * kMiB);
+  const auto before = world.runtime->stats();
+  auto rows = QueryAccess::StartCollect(world.session->Sql(kSomeRows));
+  world.order->RunAll();
+  CHECK(rows.WaitFor(0ms));
+  const auto there = world.runtime->stats();
+  const auto table = rows.Finish();
+  const auto taken = world.runtime->stats();
+  const auto bytes = taken.held_bytes - before.held_bytes;
+  CHECK(bytes >= table.num_rows() * sizeof(int64_t));
+  CHECK(there.active_reserved_bytes - before.active_reserved_bytes >= bytes && there.held_bytes == before.held_bytes);
+  CHECK(taken.active_reserved_bytes == before.active_reserved_bytes);
+}
+
+// It comes to its end just when it has to stop for another query. A table goes to the caller, and then it is out of the way. The rows of
+// a stream could stay for ever, so it has to begin again.
+struct EndsLate final : SmallBeginning {
+  std::optional<bool> may_end;
+  Invocation Begin(Invocation whole, uint64_t) override {
+    return [this, whole = std::move(whole)](QueryState& query, size_t context) {
+      if (may_end) return *may_end ? InvokeResult::Finished : whole(query, context);
+      if (!query.MustBeginAgain()) return InvokeResult::Waiting;
+      if (!*(may_end = query.EndSmallStart())) query.BeginAgain();
+      return InvokeResult::Ready;
+    };
+  }
+};
+void AStreamThatHasToStopCannotEnd() {
+  for (const bool stream : {false, true}) {
+    StepByStep world(8 * kMiB);
+    const auto ends = std::make_shared<EndsLate>();
+    const auto small = Start(*world.session, Waits, kLimit, stream, ends);
+    world.order->RunAll();
+    CHECK(!ends->may_end);
+    // There is not enough for the whole of the small one, but for this one if the small part is free.
+    const auto other = Start(*world.session, Waits, 8 * kMiB, false);
+    world.order->RunAll();
+    CHECK(ends->may_end == !stream);
+    CHECK(world.runtime->stats().active_reserved_bytes == kAll - world.runtime->stats().held_bytes);  // The other one has its memory.
+    for (const auto& query : {small, other}) query->Cancel();
+    world.order->RunAll();
   }
 }
 
@@ -513,7 +673,7 @@ void SmallOnesAreNotInTheWayOfALargeOne() {
   auto large = world.Fill(8 * kMiB);
   Holder all(world.session, kAll - kMiB / 2 - world.runtime->stats().held_bytes);
   auto lookup = QueryAccess::StartCollect(world.session.Sql(kLookup));
-  CHECK(Waits(lookup) && !all.HasBegun());
+  CHECK(StillWaits(lookup) && !all.HasBegun());
   large.clear();
   CHECK(World::Sums(lookup.Finish()).SameRows(world.expected[0]));
   all.WaitUntilItBegins();
@@ -565,7 +725,7 @@ void SomeWaitForAllOfTheirMemory() {
   auto large = world.Fill(8 * kMiB);
   auto source = QueryAccess::StartCollect(world.session.Sql("SELECT v FROM once WHERE k = 500"));
   auto profile = QueryAccess::StartCollect(world.session.Sql(kLookup), {.profile = true});
-  CHECK(Waits(source) && Waits(profile));
+  CHECK(StillWaits(source) && StillWaits(profile));
   large.clear();
   CHECK(World::Sums(source.Finish()).SameRows(world.expected[0]));
   const auto profiled = profile.Finish();
@@ -607,8 +767,14 @@ void ManyThreads(size_t threads, uint64_t limit) {
 }
 }  // namespace
 
-int main() {
+// With two numbers, only the random histories with the seeds between them.
+int main(int argc, char** argv) {
   try {
+    if (argc == 3) {
+      IdleTimeSettings().look = 0;
+      for (auto seed = std::stoul(argv[1]); seed < std::stoul(argv[2]); ++seed) SmallPartsDelayNobody(static_cast<uint32_t>(seed));
+      return 0;
+    }
     RUN(ALookupRunsBesideLargeQueries());
     RUN(WhoNeedsMoreBeginsAgain());
     RUN(AnOpenSmallResultKeepsLittle());
@@ -623,8 +789,13 @@ int main() {
     RUN(AYoungerOneDoesNotOvertake());
     RUN(AnOlderOneThatTriesIsNotInTheWay());
     RUN(AStreamGetsItsMemoryBack());
-    for (const uint32_t seed : {1, 2, 3, 4}) RUN(SmallPartsDelayNobody(seed));
+    IdleTimeSettings().look = 0;
+    for (uint32_t seed = 0; seed < 300; ++seed) SmallPartsDelayNobody(seed);
+    IdleTimeSettings().look = 50'000'000;
+    RUN(StreamsGoOnInTheOrderInWhichTheyBegan());
     RUN(TheMemoryComesAtOnce());
+    RUN(AResultCountsUntilTheCallerHasIt());
+    RUN(AStreamThatHasToStopCannotEnd());
     RUN(ALongOneGetsAllOfItsMemory());
     RUN(SmallOnesAreNotInTheWayOfALargeOne());
     RUN(AnErrorComesAtOnce());

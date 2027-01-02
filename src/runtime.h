@@ -156,10 +156,11 @@ class QueryState {
   // Of a query that has begun with a small part of its memory, see SmallStart: whether that is not enough, or whether it has the whole
   // now. Then it stops, lets go of all that it has, and calls BeginAgain(). After that none of its contexts runs until it has the whole.
   // It waits for that at its old place in the queue, like a query that has not begun. If it comes to its end before, it calls
-  // EndSmallStart(), and others can have all but what its rows take.
+  // EndSmallStart(), and others can have all but what its rows take. That returns false if a stream has to stop for somebody: its rows
+  // could stay for ever, so it lets go of them and begins again.
   bool MustBeginAgain() const noexcept;
   void BeginAgain() noexcept;
-  void EndSmallStart() noexcept;
+  bool EndSmallStart() noexcept;
   bool WaitsToBeginAgain() const noexcept { return gave_back_.load(std::memory_order_acquire); }
   void SetExtra(std::size_t usual) noexcept { wanted_contexts_ = usual_contexts_ = std::min(usual, context_count_); }
   // `complete` becomes true when the caller can take the whole result. If the query has one context, that does not look
@@ -310,6 +311,7 @@ class QueryState {
   std::shared_ptr<SmallBeginning> small_start_;
   std::shared_ptr<BudgetState> small_state_;  // While its contexts run that. Changes under the lock when none of them does.
   bool begun_small_ = false;  // And has not got the whole. In RuntimeState::small_starts.
+  bool has_to_stop_ = false;  // While it tries: somebody needs its small part.
   bool begins_again_ = false;  // Waits for the whole since then. In RuntimeState::queued.
 };
 
