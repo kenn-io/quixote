@@ -3505,6 +3505,7 @@ Relation PlanSelectOnce(PlannerState& st, const SelectAst& sel, const std::vecto
       return reads_row && !groups;
     };
     const ExprAst* window = nullptr;
+    std::set<std::string> key_columns;
     for (const auto& it : items) {
       if (ContainsAggregate(it.expr)) continue;
       if (!HasColumnRef(it.expr) && !ContainsUnnest(it.expr)) {
@@ -3518,22 +3519,10 @@ Relation PlanSelectOnce(PlannerState& st, const SelectAst& sel, const std::vecto
       if (ContainsWindow(it.expr)) {
         Fail(it.expr.pos, "GROUP BY ALL cannot group on a window expression");
       }
-      const ColumnRef* it_col = GroupKeyColumn(rel, it.expr);
-      bool dup = false;
-      for (const auto& existing : resolved_group_by) {
-        if (AstStructurallyEqual(existing, it.expr)) {
-          dup = true;
-          break;
-        }
-        if (it_col) {
-          const ColumnRef* ex_col = GroupKeyColumn(rel, existing);
-          if (ex_col && ex_col->physical == it_col->physical) {
-            dup = true;
-            break;
-          }
-        }
-      }
-      if (!dup) resolved_group_by.push_back(it.expr);
+      const ColumnRef* column = GroupKeyColumn(rel, it.expr);
+      const bool there = column ? !key_columns.insert(column->physical).second
+                                : std::ranges::any_of(resolved_group_by, [&](const ExprAst& key) { return AstStructurallyEqual(key, it.expr); });
+      if (!there) resolved_group_by.push_back(it.expr);
     }
     if (window && resolved_group_by.empty()) Fail(window->pos, "GROUP BY ALL cannot group on a window expression");
   }
@@ -4254,6 +4243,7 @@ Relation PlanSelectOnce(PlannerState& st, const SelectAst& sel, const std::vecto
   std::vector<bool> untyped_items;
   std::vector<std::vector<size_t>> untyped_param_lists;
   std::vector<UnnestCall> unnest_calls;
+  const bool untyped_input = std::ranges::any_of(rel.columns, &ColumnRef::untyped_null);
   for (const auto& it : items) {
     auto bv = [&] {
       const UnnestScope scope(st, &unnest_calls);
@@ -4264,7 +4254,7 @@ Relation PlanSelectOnce(PlannerState& st, const SelectAst& sel, const std::vecto
     bool untyped = bv.is_untyped_null && (inferring_params || IsPureUntypedNullExpr(bv.expr));
     std::vector<size_t> item_untyped_params;
     if (bv.is_untyped_null) CollectUntypedParams(bv, item_untyped_params);
-    if (it.expr.kind == ExprKind::Column) {
+    if (untyped_input && it.expr.kind == ExprKind::Column) {
       for (const auto& c : rel.columns) {
         if (c.untyped_null && ((!it.expr.physical.empty() && c.physical == it.expr.physical) ||
                                (it.expr.physical.empty() &&
