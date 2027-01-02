@@ -226,7 +226,8 @@ enable them with `Session::SetRuntimeDiagnostics(true)`.
   `Session::SetRuntimeDiagnostics(true)`).
 - `quixote_queries()` returns one row per in-flight execution with
   `(execution_id, session_id, state, elapsed_ms, admission_wait_ms, memory_limit, reserved_bytes, tag)`,
-  where `state` is `queued`, `admitted`, or `stopping` and no SQL text is included.
+  where `state` is `queued`, `admitted`, or `stopping` and no SQL text is included
+  (non-UTF-8 bytes in a C++ tag are replaced with U+FFFD).
   By default, a session sees only its own in-flight executions (including the query
   reading `quixote_queries()` itself); with `Session::SetRuntimeDiagnostics(true)`,
   it sees all visible executions across the runtime. Entries in one snapshot are

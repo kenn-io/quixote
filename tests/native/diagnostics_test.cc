@@ -20,6 +20,7 @@
 #include "run_test.h"
 #include "test_platform.h"
 #include "utf8.h"
+#include "utf8_check.h"
 
 using namespace quixote;
 
@@ -510,23 +511,18 @@ void TestQueriesQueuedAndStoppingStates() {
     });
     gate_entered.wait();
 
-    std::thread waiter_thread([&] {
-      (void)waiter.Sql("SELECT 1").Collect({.memory_limit = 6ULL << 20, .tag = "queued_work"});
-    });
-    for (;;) {
-      bool saw = false;
-      for (const auto& info : rt->Executions()) {
-        if (info.tag == "queued_work" && info.state == ExecutionState::Queued) {
-          saw = true;
-          break;
-        }
-      }
-      if (saw) break;
-      std::this_thread::yield();
+    // Register the waiter synchronously via Stream() so it is immediately queued
+    // without polling, then release the gate and drain the waiter.
+    auto queued_stream =
+        waiter.Sql("SELECT 1").Stream({.memory_limit = 6ULL << 20, .tag = "queued_work"});
+    bool saw_queued = false;
+    for (const auto& info : rt->Executions()) {
+      if (info.tag == "queued_work" && info.state == ExecutionState::Queued) saw_queued = true;
     }
+    CHECK(saw_queued);
     gate_release.count_down();
     obs_thread.join();
-    waiter_thread.join();
+    while (queued_stream.Next()) {}
     CHECK(observed_queued.load(std::memory_order_acquire));
   }
 
@@ -567,6 +563,75 @@ void TestQueriesQueuedAndStoppingStates() {
   }
 }
 
+void TestQueriesInvalidUtf8TagAndBudgetedProjection() {
+  RuntimeOptions opts;
+  opts.cpu_threads = 2;
+  opts.io_threads = 1;
+  opts.memory_limit = 32ULL << 20;
+  opts.kept_memory_limit = 0;
+  auto rt = Runtime::Make(opts);
+  Session worker(rt, 8ULL << 20);
+  Session observer(rt, 8ULL << 20);
+  observer.SetRuntimeDiagnostics(true);
+
+  const Batch sample = SampleBatch(worker, "SELECT CAST(1 AS BIGINT) AS v");
+  std::latch entered_bad{1}, release_bad{1};
+  std::latch entered_big{1}, release_big{1};
+
+  // Non-UTF-8 bytes (invalid bytes, overlong C0 AF, UTF-16 surrogate ED A0 80) mixed with valid UTF-8.
+  const std::string bad_tag = "bad\xFF\xFE\xC0\xAF\xED\xA0\x80" "caf\xC3\xA9";
+  const std::string big_tag(2ULL << 20, 'x');
+
+  auto bad_stream = worker.FromSource(std::make_shared<GatedSource>(sample, entered_bad, release_bad))
+                        .Stream({.memory_limit = 4ULL << 20, .tag = bad_tag});
+  auto big_stream = worker.FromSource(std::make_shared<GatedSource>(sample, entered_big, release_big))
+                        .Stream({.memory_limit = 4ULL << 20, .tag = big_tag});
+  const int64_t bad_id = static_cast<int64_t>(bad_stream.execution_id());
+
+  std::thread bad_reader([&] { while (bad_stream.Next()) {} });
+  std::thread big_reader([&] { while (big_stream.Next()) {} });
+  entered_bad.wait();
+  entered_big.wait();
+
+  // Invalid UTF-8 bytes in a C++ tag are sanitized to valid UTF-8 (U+FFFD replacements).
+  {
+    const auto rows = ReadQueryRows(observer.Sql(
+        "SELECT execution_id, session_id, state, elapsed_ms, admission_wait_ms, "
+        "memory_limit, reserved_bytes, tag FROM quixote_queries() WHERE execution_id = " +
+        std::to_string(bad_id)).Collect());
+    CHECK(rows.size() == 1);
+    const std::string& got = rows[0].tag;
+    CHECK(detail::ValidUtf8(reinterpret_cast<const uint8_t*>(got.data()), got.size()));
+    const std::string expected =
+        std::string("bad") + "\xEF\xBF\xBD\xEF\xBF\xBD\xEF\xBF\xBD\xEF\xBF\xBD"
+        "\xEF\xBF\xBD\xEF\xBF\xBD\xEF\xBF\xBD" + "caf\xC3\xA9";
+    CHECK(got == expected);
+  }
+
+  // Projection that omits `tag` does not copy or charge the 2 MiB tag under a 1 MiB query budget.
+  {
+    const auto tbl = observer.Sql("SELECT count(*) FROM quixote_queries()")
+                         .Collect({.memory_limit = 1ULL << 20});
+    CHECK(FormatRows(tbl) == std::vector<std::string>{"3"});
+  }
+
+  // Projecting the 2 MiB tag charges the diagnostic query's budget and fails under a 1 MiB limit.
+  {
+    bool hit_limit = false;
+    try {
+      (void)observer.Sql("SELECT tag FROM quixote_queries()").Collect({.memory_limit = 1ULL << 20});
+    } catch (const EngineError& e) {
+      hit_limit = (e.code() == ErrorCode::ResourceLimit);
+    }
+    CHECK(hit_limit);
+  }
+
+  release_bad.count_down();
+  release_big.count_down();
+  bad_reader.join();
+  big_reader.join();
+}
+
 }  // namespace
 
 int main() {
@@ -576,4 +641,5 @@ int main() {
   RUN(TestAccountingReservedNamesAndClosedSession());
   RUN(TestQueriesSessionIsolationViewsAndRevocation());
   RUN(TestQueriesQueuedAndStoppingStates());
+  RUN(TestQueriesInvalidUtf8TagAndBudgetedProjection());
 }

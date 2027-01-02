@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <memory_resource>
 #include <optional>
 #include <span>
 #include <string>
@@ -20,6 +21,7 @@
 #include "quixote/error.h"
 #include "runtime.h"
 #include "scan.h"
+#include "utf8_check.h"
 
 namespace quixote::sql {
 namespace {
@@ -170,22 +172,63 @@ std::string_view SettingField(const SettingRow& row, size_t col) noexcept {
   }
 }
 
+std::string_view SanitizeUtf8(std::string_view input, std::pmr::string& out) {
+  const auto* data = reinterpret_cast<const uint8_t*>(input.data());
+  const size_t size = input.size();
+  if (detail::ValidUtf8(data, size)) return input;
+  out.clear();
+  out.reserve(size);
+  for (size_t i = 0; i < size;) {
+    const uint8_t first = data[i];
+    if (first < 0x80) {
+      out.push_back(static_cast<char>(first));
+      ++i;
+      continue;
+    }
+    const int more = first >= 0xc2 && first <= 0xdf ? 1
+                   : (first & 0xf0) == 0xe0 ? 2
+                   : first >= 0xf0 && first <= 0xf4 ? 3 : 0;
+    if (more && size - i > static_cast<size_t>(more)) {
+      const uint8_t low = first == 0xe0 ? 0xa0 : first == 0xf0 ? 0x90 : 0x80;
+      const uint8_t high = first == 0xed ? 0x9f : first == 0xf4 ? 0x8f : 0xbf;
+      bool ok = data[i + 1] >= low && data[i + 1] <= high;
+      for (int k = 2; ok && k <= more; ++k) ok = (data[i + k] & 0xc0) == 0x80;
+      if (ok) {
+        out.append(input.data() + i, static_cast<size_t>(more + 1));
+        i += static_cast<size_t>(more + 1);
+        continue;
+      }
+    }
+    out.append("\xEF\xBF\xBD", 3);
+    ++i;
+  }
+  return out;
+}
+
 class DiagnosticsScanState final : public detail::ScanState {
  public:
-  DiagnosticsScanState(DiagnosticsKind kind, detail::DiagnosticsSnapshot snapshot,
-                       std::vector<ExecutionInfo> queries,
+  DiagnosticsScanState(DiagnosticsKind kind, const detail::SessionBinding& binding,
+                       detail::DiagnosticsSnapshot snapshot,
                        std::shared_ptr<detail::QueryBudget> budget,
                        detail::ScanProjection projection, std::size_t contexts)
       : kind_(kind),
         snapshot_(std::move(snapshot)),
-        settings_(kind == DiagnosticsKind::Settings ? BuildSettingRows(snapshot_) : std::vector<SettingRow>{}),
-        queries_(std::move(queries)),
-        total_rows_(kind == DiagnosticsKind::Settings
-                        ? settings_.size()
-                        : (kind == DiagnosticsKind::Queries ? queries_.size() : 1)),
         budget_(std::move(budget)),
+        resource_(budget_),
+        settings_(kind == DiagnosticsKind::Settings ? BuildSettingRows(snapshot_) : std::vector<SettingRow>{}),
+        queries_(&resource_),
         projection_(std::move(projection)),
-        slots_(std::max<std::size_t>(1, contexts)) {}
+        slots_(std::max<std::size_t>(1, contexts)) {
+    if (kind_ == DiagnosticsKind::Queries) {
+      const bool include_tag =
+          std::ranges::find(projection_.outputs, size_t{7}) != projection_.outputs.end() ||
+          std::ranges::find(projection_.filters, size_t{7}) != projection_.filters.end();
+      detail::RuntimeAccess::SnapshotExecutions(binding, queries_, include_tag);
+      total_rows_ = queries_.size();
+    } else {
+      total_rows_ = kind_ == DiagnosticsKind::Settings ? settings_.size() : 1;
+    }
+  }
 
   detail::ScanResult Next(detail::QueryState&, std::size_t context, uint64_t max_rows,
                           detail::ScanWork&) override {
@@ -243,7 +286,7 @@ class DiagnosticsScanState final : public detail::ScanState {
     std::vector<detail::Column> hydrated;
   };
 
-  detail::Column BuildColumn(size_t col, std::span<const size_t> row_indices) const {
+  detail::Column BuildColumn(size_t col, std::span<const size_t> row_indices) {
     const auto& field = SchemaFor(kind_).fields[col];
     if (kind_ == DiagnosticsKind::Memory) {
       const int64_t val = MemoryField(snapshot_.memory, col);
@@ -256,6 +299,14 @@ class DiagnosticsScanState final : public detail::ScanState {
                                [val](size_t) { return Int64Cell(val); });
     }
     if (kind_ == DiagnosticsKind::Queries) {
+      if (col == 7) {
+        std::pmr::string scratch(&resource_);
+        return detail::PackCells(budget_, field.type, row_indices.size(), [&](size_t i) {
+          const auto& q = queries_[row_indices[i]];
+          const std::string_view raw = q.tag ? std::string_view(*q.tag) : std::string_view{};
+          return TextCell(SanitizeUtf8(raw, scratch));
+        });
+      }
       return detail::PackCells(budget_, field.type, row_indices.size(), [&](size_t i) {
         const auto& q = queries_[row_indices[i]];
         switch (col) {
@@ -266,7 +317,6 @@ class DiagnosticsScanState final : public detail::ScanState {
           case 4: return Float64Cell(static_cast<double>(q.admission_wait_ns) / 1e6);
           case 5: return Int64Cell(ClampInt64(q.memory_limit));
           case 6: return Int64Cell(ClampInt64(q.reserved_bytes));
-          case 7: return TextCell(q.tag);
           default: return detail::CellValue{};
         }
       });
@@ -278,10 +328,11 @@ class DiagnosticsScanState final : public detail::ScanState {
 
   DiagnosticsKind kind_;
   detail::DiagnosticsSnapshot snapshot_;
-  std::vector<SettingRow> settings_;
-  std::vector<ExecutionInfo> queries_;
-  uint64_t total_rows_;
   std::shared_ptr<detail::QueryBudget> budget_;
+  detail::BudgetResource resource_;
+  std::vector<SettingRow> settings_;
+  std::pmr::vector<detail::ExecutionSnapshotRow> queries_;
+  uint64_t total_rows_ = 0;
   detail::ScanProjection projection_;
   std::vector<ContextSlot> slots_;
   std::atomic<uint64_t> next_row_{0};
@@ -302,8 +353,7 @@ class DiagnosticsScanPlan final : public detail::ScanPlan {
                                           std::size_t contexts,
                                           std::span<const detail::ScanKeyFilter>) const override {
     if (kind_ == DiagnosticsKind::Queries) {
-      auto queries = detail::RuntimeAccess::SnapshotExecutions(binding_);
-      return std::make_unique<DiagnosticsScanState>(kind_, detail::DiagnosticsSnapshot{}, std::move(queries),
+      return std::make_unique<DiagnosticsScanState>(kind_, binding_, detail::DiagnosticsSnapshot{},
                                                     std::move(budget), projection, contexts);
     }
     auto snap = detail::RuntimeAccess::SnapshotDiagnostics(binding_);
@@ -313,7 +363,7 @@ class DiagnosticsScanPlan final : public detail::ScanPlan {
                             "() requires runtime diagnostics permission on this session; "
                             "call Session::SetRuntimeDiagnostics(true)");
     }
-    return std::make_unique<DiagnosticsScanState>(kind_, std::move(snap), std::vector<ExecutionInfo>{},
+    return std::make_unique<DiagnosticsScanState>(kind_, binding_, std::move(snap),
                                                   std::move(budget), projection, contexts);
   }
 
