@@ -56,5 +56,6 @@ struct TableFunction {
   // reading the rows; the source hears of a cancel through ScanRequest::cancel or
   // BatchSource::RequestCancel().
   std::function<Query(const BindContext&, const TableFunctionCall&)> bind;
+  FunctionMetadata metadata{};
 };
 }  // namespace quixote

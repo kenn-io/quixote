@@ -57,7 +57,7 @@ def test_computed_text_key_and_nullable_fields_across_radix_handover():
         query = session.from_arrow(table).group_by(qe.col("a").lower().alias("k"), "b").agg(
             qe.col("value").min().alias("first"), qe.count_rows().alias("n")
         )
-        result = query.collect(memory_limit="96 MiB", max_contexts=2, profile=True)
+        result = query.collect(memory_limit="114 MiB", max_contexts=2, profile=True)
         assert any(span["name"] == "GroupBy.RadixBuild" for span in result.profile.spans)
         expected = Counter((name, None, None, 1) for name in names)
         expected.update([

@@ -11,6 +11,7 @@
 #include <thread>
 #include <vector>
 
+#include "grouping.h"
 #include "array_fixture.h"
 #include "check.h"
 #include "chosen_order.h"
@@ -1279,6 +1280,7 @@ void LongTextsWaitForRoom() {
 }  // namespace
 
 int main() {
+  quixote::detail::PrepareMergeHooks().all_begin = true;  // These tests say which context gets which rows, or count on tables in all of them.
   const std::pair<const char*, void (*)()> tests[]{
       {"SharedRowsAreTaken", [] {
         for (const auto contexts : {size_t{1}, size_t{2}, size_t{5}, size_t{32}}) SharedRowsAreTaken(contexts);

@@ -1031,7 +1031,6 @@ class Parser {
     return star;
   }
 
-  // TABLE name is SELECT * FROM name.
   QueryAst ParseSummarize() {
     const Position p = Peek().pos;
     Advance();
@@ -1050,6 +1049,7 @@ class Parser {
     return SelectAll(std::move(summary), depth, p);
   }
 
+  // TABLE name is SELECT * FROM name.
   QueryAst ParseTableStatement() {
     SelectAst sel;
     sel.pos = Advance().pos;

@@ -122,6 +122,8 @@ Do not rely on it for anything else, even where it works:
 - a condition beside one that reads another table or has a subquery
 - what a subquery computes, if only a join, `IN` or `EXISTS` outside of it drops the row
 - a row or a group that only `HAVING` or `LIMIT` leaves out
+- a date or time plus an interval that leaves its type, such as one past the year 294,247 in microseconds
+  or 2262 in nanoseconds. If a join drops that row, there can be an error or none
 - a value that nobody reads, if it is that of a scalar subquery that reads the outer row, of a
   `sum(DISTINCT x)` without other aggregates, or of an aggregate beside one that you registered
 
@@ -847,10 +849,10 @@ floating-point sum or average can depend on the order of the left rows and on ho
 are divided into batches.
 
 **With few left rows, a long table on the right costs little.** Up to about a million of them, the join reads the left side
-first. Of the right one it then takes only the times and keys that these rows need. Of a file that says which times each of
-its row groups has, it reads only those row groups. The same holds for `asof_join()`, and most of all with `within`: without
-that, the match can be as old as you like, so only the later rows are left out. `valid_at_start=True` and `time_mean()` also
-need an older row.
+first. Of the right one it then keeps only what these rows need: the times around them and, where the match can be as old as
+you like, the last row of each series before. That holds for `asof_join()`, `valid_at_start=True` and `time_mean()`, too. Of a
+file that says which times each of its row groups has, the join reads only those that it needs. A limit on the age, such as
+`within`, lets it leave out the older row groups as well.
 
 **`valid_at_start=True` also takes the row that was still valid when the range begins:** the last one before the
 start, unless one lies exactly there. A quote holds until the next one comes, so a range in which

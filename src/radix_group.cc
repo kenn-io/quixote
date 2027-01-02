@@ -280,15 +280,19 @@ std::atomic<size_t>& DirectDictSpillSliceRows() {
   return rows;
 }
 
-double ExpectedGroups(double groups, double seen, double rows) {
-  if (groups >= seen) return rows;  // No key came twice, so there could be any number of them.
+double ExpectedKeys(double groups, double seen) {
+  if (groups >= seen) return std::numeric_limits<double>::infinity();
   double low = groups, high = seen * seen;
   for (int i = 0; i < 50; ++i) {
     const auto keys = std::sqrt(low * high);
     (keys * -std::expm1(-seen / keys) < groups ? low : high) = keys;
   }
-  return low * -std::expm1(-rows / low);
+  return low;
 }
+
+double GroupsOfKeys(double keys, double rows) { return std::isinf(keys) ? rows : keys * -std::expm1(-rows / keys); }
+
+double ExpectedGroups(double groups, double seen, double rows) { return GroupsOfKeys(ExpectedKeys(groups, seen), rows); }
 
 void GroupCensus::Add(GroupContext& context) {
   const auto& state = *context.state;

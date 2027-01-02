@@ -98,11 +98,12 @@ endif()
 # compiled for size. A file belongs here if simple queries never reach it, and if it has no loop over rows and uses no inline
 # function of ours that such loops elsewhere use. The linker keeps only one copy of that for all, and it could be the slow one.
 set(quixote_compiled_for_size
-  src/composed_reductions.cc src/struct_fields.cc src/late_overflow.cc src/semi_joins.cc src/join_conditions.cc
+  src/composed_reductions.cc src/struct_fields.cc src/entry_values.cc src/late_overflow.cc src/semi_joins.cc src/join_conditions.cc
   src/distinct_steps.cc src/distinct_join.cc src/profile_export.cc
   src/sql/merge.cc src/sql/unnest.cc src/sql/unnest_calls.cc src/sql/host_calls.cc
   src/sql/host_write.cc src/sql/lateral_conditions.cc src/sql/math_functions.cc
-  src/sql/date_functions.cc src/sql/text_functions.cc src/sql/interval.cc src/sql/source_text.cc src/sql/information_schema.cc
+  src/sql/date_functions.cc src/sql/text_functions.cc src/sql/interval.cc src/sql/source_text.cc
+  src/sql/functions_catalog.cc src/sql/information_schema.cc
   src/sancho/syntax.cc src/sancho/values.cc src/sancho/functions.cc src/sancho/days.cc src/sancho/known.cc
   src/sancho/check.cc src/sancho/plan.cc src/sancho/session.cc)
 add_library(quixote_core STATIC src/error.cc src/value.cc src/stack_guard.cc src/publish_file.cc src/memory.cc src/batch.cc src/list_column.cc src/nested.cc src/nested_key.cc src/nested_copy.cc src/decimal.cc src/host_defaults.cc src/runtime.cc
@@ -1296,6 +1297,12 @@ if(BUILD_TESTING)
   target_link_libraries(small_batches_test PRIVATE Quixote::interchange)
   add_test(NAME small_batches COMMAND small_batches_test)
   set_tests_properties(small_batches PROPERTIES LABELS interchange TIMEOUT 60)
+  add_executable(entry_values_test tests/native/entry_values_test.cc)
+  target_include_directories(entry_values_test PRIVATE src tests/support third_party/nanoarrow/include)
+  target_compile_definitions(entry_values_test PRIVATE NANOARROW_DLL=)
+  target_link_libraries(entry_values_test PRIVATE Quixote::interchange)
+  add_test(NAME entry_values COMMAND entry_values_test)
+  set_tests_properties(entry_values PROPERTIES LABELS interchange TIMEOUT 60)
   add_executable(dictionary_rows_test tests/native/dictionary_rows_test.cc)
   target_include_directories(dictionary_rows_test PRIVATE src tests/support third_party/nanoarrow/include)
   target_compile_definitions(dictionary_rows_test PRIVATE NANOARROW_DLL=)
@@ -1432,6 +1439,10 @@ if(BUILD_TESTING)
   target_include_directories(catalog_function_test PRIVATE src tests/support)
   target_link_libraries(catalog_function_test PRIVATE Quixote::core)
   add_test(NAME catalog_function COMMAND catalog_function_test)
+  add_executable(function_signatures_test tests/native/function_signatures_test.cc)
+  target_include_directories(function_signatures_test PRIVATE src tests/support)
+  target_link_libraries(function_signatures_test PRIVATE Quixote::core)
+  add_test(NAME function_signatures COMMAND function_signatures_test "${CMAKE_CURRENT_SOURCE_DIR}/src/sql")
   set_tests_properties(catalog_function PROPERTIES LABELS core TIMEOUT 20)
   add_executable(cancel_token_test tests/native/cancel_token_test.cc tests/support/failing_new.cc)
   target_include_directories(cancel_token_test PRIVATE src tests/support)
@@ -1542,6 +1553,15 @@ if(BUILD_TESTING)
   target_link_libraries(query_alone_test PRIVATE Quixote::core)
   add_test(NAME query_alone COMMAND query_alone_test)
   set_tests_properties(query_alone PROPERTIES LABELS core TIMEOUT 120)
+  add_executable(few_tables_test tests/native/few_tables_test.cc)
+  target_include_directories(few_tables_test PRIVATE src tests/support)
+  target_link_libraries(few_tables_test PRIVATE Quixote::core)
+  if(QUIXOTE_BUILD_PARQUET)
+    target_link_libraries(few_tables_test PRIVATE Quixote::parquet)
+    target_compile_definitions(few_tables_test PRIVATE QUIXOTE_TEST_PARQUET=1)
+  endif()
+  add_test(NAME few_tables COMMAND few_tables_test)
+  set_tests_properties(few_tables PROPERTIES LABELS core)
   add_executable(growing_groups_test tests/native/growing_groups_test.cc)
   target_include_directories(growing_groups_test PRIVATE src tests/support)
   target_link_libraries(growing_groups_test PRIVATE Quixote::core)
