@@ -4,6 +4,7 @@
 #include "string_ops_view.h"
 #include "table_input.h"
 #include "text_hash.h"
+#include "text_numbers.h"
 #include "utf8.h"
 #include "vendor/arrow/bit_util.h"
 
@@ -621,6 +622,9 @@ struct BatchData {
   Schema schema;
   uint64_t rows;
   std::pmr::vector<Column> columns;
+  // One for each column, once a query has made numbers for one of them.
+  mutable std::atomic<NumberedPiece*> pieces{nullptr};
+  ~BatchData() { delete[] pieces.load(std::memory_order_acquire); }
 };
 
 struct BatchAccess {
@@ -628,6 +632,18 @@ struct BatchAccess {
   static const BatchData& Get(const Batch& batch) { return *batch.data_; }
   static bool Shared(const Batch& batch) { return batch.data_.use_count() > 1; }
 };
+NumberedPiece* FindPieceOf(const Batch& batch, size_t column) {
+  auto* const pieces = BatchAccess::Get(batch).pieces.load(std::memory_order_acquire);
+  return pieces ? pieces + column : nullptr;
+}
+NumberedPiece& PieceOf(const Batch& batch, size_t column) {
+  if (auto* const piece = FindPieceOf(batch, column)) return *piece;
+  const auto& data = BatchAccess::Get(batch);
+  auto made = std::make_unique<NumberedPiece[]>(data.columns.size());
+  NumberedPiece* first = nullptr;
+  if (data.pieces.compare_exchange_strong(first, made.get(), std::memory_order_acq_rel, std::memory_order_acquire)) first = made.release();
+  return first[column];
+}
 
 struct TableData {
   TableData(std::shared_ptr<BudgetResource> resource, Schema schema,
@@ -1128,8 +1144,31 @@ Batch StoreTexts(const std::shared_ptr<QueryBudget>& budget, const Batch& batch,
   });
 }
 
+namespace {
+// Sets bits from `to` on, where they are zero. They are those of `from` from `offset` on, or all ones if it has no bits.
+void AppendBits(std::byte* bits, uint64_t to, const Buffer& from, uint64_t offset, uint64_t count) {
+  for (uint64_t done = 0, taken = 0; done < count; done += taken) {
+    const auto shift = (to + done) % 8, place = offset + done, skip = place % 8;
+    taken = std::min(8 - shift, count - done);
+    unsigned next = 0xFF;
+    if (from.size()) {
+      next = std::to_integer<unsigned>(from.data()[place / 8]) >> skip;
+      if (skip + taken > 8) next |= std::to_integer<unsigned>(from.data()[place / 8 + 1]) << (8 - skip);
+    }
+    bits[(to + done) / 8] |= static_cast<std::byte>((next & ((1U << taken) - 1)) << shift);
+  }
+}
+
+MutableBuffer ZeroBits(const std::shared_ptr<QueryBudget>& budget, uint64_t count) {
+  auto bits = MutableBuffer::Allocate(budget, (count + 7) / 8);
+  std::fill_n(bits.data(), bits.size(), std::byte{});
+  return bits;
+}
+}  // namespace
+
 Batch ImportBatch(const std::shared_ptr<QueryBudget>& budget, BudgetResource* scratch,
-                  const Batch& input, bool check, std::span<const Needed> needed, size_t threads) {
+                  const Batch& input, bool check, std::span<const Needed> needed, size_t threads,
+                  std::span<const std::unique_ptr<ColumnNumbers>> numbers, size_t context) {
   RequireCanonicalBatch(input);
   std::pmr::unordered_map<const void*, Buffer> owners(scratch);
 
@@ -1159,6 +1198,20 @@ Batch ImportBatch(const std::shared_ptr<QueryBudget>& budget, BudgetResource* sc
       data->columns.push_back(Numbers(budget, column, column.validity.ImportInto(budget->state()->ledger, owners), input.num_rows()));
       continue;
     }
+    if (!needed.empty() && needed[i] == Needed::AsNumbers && i < numbers.size() && numbers[i]) {
+      if (auto numbered = numbers[i]->Read(input, context)) {
+        const auto& texts = Columns(input)[i];
+        if (texts.validity.size() && !texts.offset) {
+          numbered->validity = texts.validity.ImportInto(budget->state()->ledger, owners);
+        } else if (texts.validity.size()) {
+          auto validity = ZeroBits(budget, input.num_rows());
+          AppendBits(validity.data(), 0, texts.validity, texts.offset, input.num_rows());
+          numbered->validity = std::move(validity).Freeze();
+        }
+        data->columns.push_back(std::move(*numbered));
+        continue;
+      }
+    }
     auto column = import(import, Columns(input)[i]);
     if (check) ValidateColumn(schema.fields[i], input.num_rows(), column, false);
     if (!needed.empty() && needed[i] == Needed::AsStored)
@@ -1172,28 +1225,6 @@ Batch ImportBatch(const std::shared_ptr<QueryBudget>& budget, BudgetResource* sc
   }
   return BatchAccess::Make(std::move(data));
 }
-
-namespace {
-// Sets bits from `to` on, where they are zero. They are those of `from` from `offset` on, or all ones if it has no bits.
-void AppendBits(std::byte* bits, uint64_t to, const Buffer& from, uint64_t offset, uint64_t count) {
-  for (uint64_t done = 0, taken = 0; done < count; done += taken) {
-    const auto shift = (to + done) % 8, place = offset + done, skip = place % 8;
-    taken = std::min(8 - shift, count - done);
-    unsigned next = 0xFF;
-    if (from.size()) {
-      next = std::to_integer<unsigned>(from.data()[place / 8]) >> skip;
-      if (skip + taken > 8) next |= std::to_integer<unsigned>(from.data()[place / 8 + 1]) << (8 - skip);
-    }
-    bits[(to + done) / 8] |= static_cast<std::byte>((next & ((1U << taken) - 1)) << shift);
-  }
-}
-
-MutableBuffer ZeroBits(const std::shared_ptr<QueryBudget>& budget, uint64_t count) {
-  auto bits = MutableBuffer::Allocate(budget, (count + 7) / 8);
-  std::fill_n(bits.data(), bits.size(), std::byte{});
-  return bits;
-}
-}  // namespace
 
 bool CopiesFit(const BudgetState& budget, uint64_t tables, uint64_t rows, double row_bytes) {
   return static_cast<double>(rows) * (row_bytes + 64) <= static_cast<double>(std::max(budget.limit.load(std::memory_order_relaxed), budget.most)) / 4 / static_cast<double>(tables);

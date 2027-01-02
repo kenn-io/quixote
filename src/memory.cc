@@ -101,6 +101,26 @@ uint64_t CurrentForkEpoch() noexcept {
 #endif
 }
 
+void Leftovers::Add(void* owner, void (*give_back)(void* owner) noexcept) {
+  std::lock_guard lock(mutex_);
+  owners_.push_back({owner, give_back});
+}
+void Leftovers::Remove(void* owner) noexcept {
+  std::lock_guard lock(mutex_);
+  std::erase_if(owners_, [&](const Owner& known) { return known.owner == owner; });
+}
+void Leftovers::GiveBack() noexcept {
+  std::lock_guard lock(mutex_);
+  for (const auto& known : owners_) known.give_back(known.owner);
+}
+
+bool MemoryLedger::TakeLeftovers(uint64_t bytes, uint64_t part) const noexcept {
+  const auto all = leftovers.Take(bytes);
+  if (!memory_limit || (all <= memory_limit / part && working_announced.load(std::memory_order_seq_cst) + held.load(std::memory_order_seq_cst) + all <= memory_limit)) return true;
+  leftovers.Return(bytes);
+  return false;
+}
+
 MemoryStats MemoryLedger::stats() const {
   std::lock_guard lock(mutex);
   auto result = counters;
@@ -108,7 +128,7 @@ MemoryStats MemoryLedger::stats() const {
   result.peak_working_bytes = std::max(result.working_live_bytes, peak_working.load(std::memory_order_relaxed));
   result.metadata_logical_bytes = metadata_logical.load(std::memory_order_relaxed);
   result.held_bytes = held.load(std::memory_order_relaxed);
-  result.kept_bytes = pages ? pages->kept() : 0;
+  result.kept_bytes = (pages ? pages->kept() : 0) + leftovers.bytes();
   return result;
 }
 

@@ -264,8 +264,11 @@ uint64_t ExportTableBuffers(const Table& table);
 // comes as these if it has them and that is the shorter way when so many `threads` divide the table: see Dictionary in utf8.h. No other
 // column of the new batch has TextEntries, except for the rows of another stored table, which keep theirs (AsStored).
 enum class Needed : uint8_t { No, AsText, AsNumbers, AsStored };
+// Or as those of `numbers`, one for each column or null, which `context` reads or makes.
+class ColumnNumbers;
 Batch ImportBatch(const std::shared_ptr<QueryBudget>& budget, BudgetResource* scratch,
-                  const Batch& input, bool check = true, std::span<const Needed> needed = {}, size_t threads = 1);
+                  const Batch& input, bool check = true, std::span<const Needed> needed = {}, size_t threads = 1,
+                  std::span<const std::unique_ptr<ColumnNumbers>> numbers = {}, size_t context = 0);
 // Each batch that goes from one stage to the next costs a few microseconds and wakes threads. That is more than it takes to copy a small
 // one. So if a table has at least kManyBatches with at most SmallBytes() on average, a step copies some of them into one. Only the
 // columns count that the query reads. Batches of 128 KiB gained from it with sorts and joins, and some of 200 KiB lost.

@@ -50,6 +50,7 @@
 #include <shared_mutex>
 #include <variant>
 #include "batch.h"
+#include "text_numbers.h"
 #include "iterate.h"
 #include "quixote/error.h"
 
@@ -882,7 +883,15 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       };
       reads_numbers_ = has_numbers(Needed::AsNumbers);
       // A joined batch has the texts alone. The numbers save more than that.
-      if (HandsOn() && !reads_numbers_ && !has_numbers(Needed::AsStored)) ChooseJoins();
+      numbered_.resize(needed_columns_.size());
+      bool numbered = false;
+      // A filter can leave few rows. Then it is faster to read only their texts.
+      for (size_t c = 0; c < numbered_.size(); ++c)
+        if (needed_columns_[c] == Needed::AsNumbers && (numbered_[c] = ColumnNumbers::Of(*input_->table, c, budget_, contexts, plan_->predicates.empty() && !filters)))
+          numbered = numbered || numbered_[c]->AreThere();
+      if (HandsOn() && !reads_numbers_ && !numbered && !has_numbers(Needed::AsStored)) ChooseJoins();
+      if (joined_rows_) numbered_.clear();
+      reads_numbers_ = reads_numbers_ || std::ranges::any_of(numbered_, [](const auto& column) { return column != nullptr; });
     }
     if (input_->source && !input_->source_replay && !filters && plan->aggregate)
       for (const auto c : TextsAsNumbers(*plan, input_->schema.fields.size())) source_keys_.push_back({c});
@@ -1756,7 +1765,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     }
     if (keeps_rows) return MakeTexts(query, index);
     if (work && work->joined && !Join(*work)) LeaveApart(*work, index, slot);
-    if (work && work->unbound) Bind(*work);
+    if (work && work->unbound) Bind(*work, index);
 
     std::optional<ProfileScope> work_phase;
     if (output_->op && (!scan_ || (spillable && spill_->tails[index].rows)))
@@ -2138,7 +2147,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
         }
       }
       rows_added += selection ? selection->size() : count;
-    } while (work && NextOfTable(*work, selection));
+    } while (work && NextOfTable(index, *work, selection));
     if (texts_ && scan_) NoteScanned(scan_work, filter_input, index, local, result ? &*result : nullptr);
     else if (texts_) NoteStep(index, local);
     if (held_) {
@@ -2449,7 +2458,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
         if (output_->op) work_phase.emplace(output_->op);
         // The batch is read where it is, unless a text has numbers that are enough here.
         std::optional<Batch> bound;
-        if (reads_numbers_ && count == batch.num_rows()) bound = ImportBatch(budget_, resource_.get(), batch, false, needed_columns_, locals_.size());
+        if (reads_numbers_ && count == batch.num_rows()) bound = ImportBatch(budget_, resource_.get(), batch, false, needed_columns_, locals_.size(), numbered_, index);
         const auto columns = Columns(bound ? *bound : batch);
         local.scratch.place = 0;
         if (output_->scan_op) {
@@ -2829,7 +2838,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     for (uint32_t i = 0; i < slice.batch_count; ++i) {
       Work work{batches[slice.batch + i], i ? 0 : slice.begin, i ? batches[slice.batch + i].num_rows() : slice.count};
       if (!work.count) continue;
-      Bind(work);
+      Bind(work, index);
       std::optional<ProfileScope> work_phase;
       if (output_->op) work_phase.emplace(output_->op);
       const auto columns = Columns(work.input);
@@ -3315,9 +3324,9 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
 
   // Binds what this step has taken of a table to the query, but only the columns that the plan names, as a scan would
   // deliver them. The others are empty. Called without mutex_.
-  void Bind(Work& work) {
+  void Bind(Work& work, size_t index) {
     ProfileScope acquire(output_->scan_op);
-    work.input = ImportBatch(budget_, resource_.get(), work.input, false, needed_columns_, locals_.size());
+    work.input = ImportBatch(budget_, resource_.get(), work.input, false, needed_columns_, locals_.size(), numbered_, index);
     CountBound();
   }
   static void CountBound() {
@@ -3361,11 +3370,11 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
   }
 
   // Goes on with the next batch that the step has taken, if there is one. So a step holds one bound batch at a time.
-  bool NextOfTable(Work& work, Selection& selection) {
+  bool NextOfTable(size_t index, Work& work, Selection& selection) {
     if (!work.unbound || work.following.empty()) return false;
     const auto& next = work.following.front();
     work = Work{next, 0, next.num_rows(), work.place + work.count, work.following.subspan(1), true};
-    Bind(work);
+    Bind(work, index);
     selection.reset();
     return true;
   }
@@ -3559,7 +3568,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     if (unbound_ && (!whole || KeepsRows() || !GathersFreely())) {
       // A stage that makes texts looks at the length of those that it reads, for each step.
       const auto needed = texts_ && !output_->stored ? std::span<const Needed>() : std::span<const Needed>(needed_columns_);
-      current_ = ImportBatch(budget_, resource_.get(), *current_, false, needed, locals_.size());
+      current_ = ImportBatch(budget_, resource_.get(), *current_, false, needed, locals_.size(), numbered_, index);
       unbound_ = false;
     }
     Work work{*current_, position_, count, place_, {}, unbound_};
@@ -6785,7 +6794,8 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
   // In a stage that makes texts, a shared batch keeps all columns as texts, because their length counts before each step.
   bool unbound_ = false;
   std::pmr::vector<Needed> needed_columns_{resource_.get()};
-  bool reads_numbers_ = false;  // whether the table has any for the columns that need no more
+  bool reads_numbers_ = false;  // whether the table has any for the columns that need no more, or gets them now
+  std::vector<std::unique_ptr<ColumnNumbers>> numbered_;  // one for each column, or none
   std::pmr::vector<SourceKey> source_keys_{resource_.get()};
   // What a source of the application has given and the steps have not used yet.
   struct SourceRows {

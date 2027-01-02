@@ -33,6 +33,28 @@ struct MemoryObserver {
 struct ProfileSlot;
 class SpillDirectory;
 struct BudgetState;
+// What queries leave for later ones and the runtime can do without, such as numbers for the texts of a table. No budget counts it, as with the
+// pages that the heap keeps, and it goes back when used and held memory need the room.
+class Leftovers {
+ public:
+  uint64_t bytes() const noexcept { return bytes_.load(std::memory_order_seq_cst); }
+  // Returns how many there are then.
+  uint64_t Take(uint64_t bytes) noexcept { return bytes_.fetch_add(bytes, std::memory_order_seq_cst) + bytes; }
+  void Return(uint64_t bytes) noexcept { bytes_.fetch_sub(bytes, std::memory_order_seq_cst); }
+  // `give_back(owner)` returns all that nobody reads at the moment, on any thread. It must not ask for memory of a query.
+  void Add(void* owner, void (*give_back)(void* owner) noexcept);
+  void Remove(void* owner) noexcept;
+  void GiveBack() noexcept;
+
+ private:
+  struct Owner {
+    void* owner;
+    void (*give_back)(void* owner) noexcept;
+  };
+  std::atomic<uint64_t> bytes_{0};
+  std::mutex mutex_;
+  std::vector<Owner> owners_;
+};
 struct MemoryLedger {
   uint64_t owner_fork_epoch = CurrentForkEpoch();
   // Only the ledger of a runtime has one. Every allocation and every free reads this pointer
@@ -42,8 +64,13 @@ struct MemoryLedger {
   // pages go back first, and whoever has freed a block of the heap calls it after that.
   // `working` is what its own query uses after the change, and what the others have announced.
   void MakeRoom(uint64_t working) const noexcept {
-    if (pages) pages->MakeRoom(working + held.load(std::memory_order_seq_cst));
+    const auto others = working + held.load(std::memory_order_seq_cst), left = leftovers.bytes();
+    if (pages) pages->MakeRoom(others + left);
+    if (left && memory_limit && others + left > memory_limit) leftovers.GiveBack();
   }
+  mutable Leftovers leftovers;
+  // Whether so many more bytes can stay, with all others at most the `part`th part of the memory. They count from then on.
+  bool TakeLeftovers(uint64_t bytes, uint64_t part) const noexcept;
   bool IsForkedChild() const noexcept {
     return owner_fork_epoch != CurrentForkEpoch();
   }
