@@ -688,12 +688,14 @@ bool SameKind(const Type& to, const Type& from, bool names = true) {
 
 // For two types of the same kind: whether their columns have the same buffers.
 bool SameOffsets(const Type& to, const Type& from) {
+  CheckStack();
   return to == from || (to.offset_width() == from.offset_width() &&
       std::ranges::equal(to.fields(), from.fields(), [](const Field& a, const Field& b) { return SameOffsets(a.type, b.type); }));
 }
 
 // Whether the offsets of `type` can count what these rows of a column of type `from` have.
 bool OffsetsReach(const Type& type, const Type& from, const Column& column, uint64_t first, uint64_t rows) {
+  CheckStack();
   if (!rows || SameOffsets(type, from)) return true;
   auto begin = column.offset + first;
   if (type.has_byte_offsets() || type.has_list_offsets()) {
@@ -740,6 +742,7 @@ Buffer BitsFrom(const std::shared_ptr<QueryBudget>& budget, const Buffer& bits, 
 // These rows of a column of type `from`, with the offsets of `type`.
 Column WithOffsets(const std::shared_ptr<QueryBudget>& budget, const Column& column, const Type& from, const Type& type,
                    uint64_t first, uint64_t rows) {
+  CheckStack();
   if (SameOffsets(type, from)) {
     auto result = Retyped(budget, column, type);
     result.offset += first;

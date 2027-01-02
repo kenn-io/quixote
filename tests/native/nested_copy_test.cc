@@ -320,7 +320,7 @@ int main() {
     CopiesAListLongerThanARun();
     HidesWhatANullStructHas();
     TakesTheSchemaOfATable();
-  DividesWhatOffsetsOf32BitsCannotCount();
+    DividesWhatOffsetsOf32BitsCannotCount();
     FindsEachNullOfARequiredColumn();
     StopsAtTheLimits();
     StopsWithItsQuery();
