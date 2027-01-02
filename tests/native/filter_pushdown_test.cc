@@ -145,6 +145,10 @@ const std::vector<Case> kCases = {
     {"SELECT * FROM (SELECT day, price FROM sales QUALIFY row_number() OVER (PARTITION BY day ORDER BY price) = 1) WHERE day = 5", {{5, 5}}, {8}},
     // The keys can be computed, and the rows can come from a join, a union or a grouping.
     {"SELECT max(place) FROM (SELECT day // 7 AS week, row_number() OVER (PARTITION BY day // 7 ORDER BY price) AS place FROM sales) WHERE week = 1", {{56}}, {56, 56}},
+    {"SELECT max(a + b) FROM (SELECT day // 7 AS week, row_number() OVER (PARTITION BY day // 7 ORDER BY price) AS a,"
+     " row_number() OVER (PARTITION BY day // 7 ORDER BY price DESC) AS b FROM sales) WHERE week = 1", {{57}}, {56, 56, 56}},
+    {"SELECT max(place) FROM (SELECT CAST(day AS VARCHAR) AS name, rank() OVER (PARTITION BY CAST(day AS VARCHAR) ORDER BY price) AS place FROM sales) WHERE name = '5'",
+     {{8}}, {8, 8}},
     {"SELECT max(place) FROM (SELECT week, row_number() OVER (PARTITION BY week ORDER BY price) AS place FROM sales JOIN days USING (day)) WHERE week = 0", {{56}}, {56, 56}},
     {"SELECT day, place FROM (SELECT day, rank() OVER (PARTITION BY day ORDER BY shop) AS place FROM"
      " (SELECT day, shop FROM sales UNION ALL SELECT day, 9 FROM days)) WHERE day = 5 AND place > 8", {{5, 9}}, {9}},

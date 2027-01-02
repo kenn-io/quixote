@@ -586,51 +586,15 @@ class Pusher {
     return columns[c]->column;
   }
 
-  // The column of the rows before a window that it hands on as this one, or none if it computes it. It can leave out the last ones of them.
-  static std::optional<size_t> PassedOn(const BoundPlan& stage, size_t c) {
+  // The column of the rows before a window that it hands on as this one, or none if rows of a partition can differ in it. A window can leave
+  // out the last columns of its input.
+  static std::optional<size_t> PartitionKey(const BoundPlan& stage, size_t c, bool compares) {
     const auto& window = *stage.window;
     if (c >= stage.schema.fields.size() - window.functions.size()) return {};
-    return window.pass_through.empty() ? c : window.pass_through[c];
-  }
-
-  // The same, but none as well if rows of a partition can differ in it.
-  static std::optional<size_t> PartitionKey(const BoundPlan& stage, size_t c, bool compares) {
-    const auto below = PassedOn(stage, c);
-    const auto keys = std::span(stage.window->keys).first(stage.window->partition_keys);
-    if (!below || std::ranges::find(keys, *below, &BoundPlan::OrderKey::column) == keys.end() || !SameInGroup(stage.schema.fields[c].type, compares)) return {};
+    const auto below = window.pass_through.empty() ? c : window.pass_through[c];
+    const auto keys = std::span(window.keys).first(window.partition_keys);
+    if (std::ranges::find(keys, below, &BoundPlan::OrderKey::column) == keys.end() || !SameInGroup(stage.schema.fields[c].type, compares)) return {};
     return below;
-  }
-
-  // The condition with a partition key wherever it computes the same. SELECT date_trunc('day', t) AS day, ... OVER (PARTITION BY
-  // date_trunc('day', t)) does it once below the window and once above.
-  static ExprPtr WithPartitionKeys(const BoundPlan& stage, const ExprPtr& condition) {
-    const auto& window = *stage.window;
-    const auto* from = stage.upstream.get();
-    while (from && !from->order.empty()) from = from->upstream.get();
-    if (!from || !window.pass_through.empty() || from->aggregate || from->distinct != BoundPlan::Distinct::None || from->ExtendsRows() || from->single_row)
-      return condition;
-    std::vector<size_t> keys;
-    for (const auto& key : std::span(window.keys).first(window.partition_keys))
-      if (key.column < stage.schema.fields.size() - window.functions.size() && from->values[key.column]->op != Op::Column) keys.push_back(key.column);
-    bool all = !keys.empty();
-    VisitColumnRefs(*condition, [&](size_t c) { all = all && PassedOn(stage, c); });
-    if (!all) return condition;
-    ExprCopies copies;
-    const auto replace = [&](const auto& self, const ExprPtr& expr, const ExprPtr& written_out) -> ExprPtr {
-      CheckStack();
-      if (!expr) return expr;
-      for (const auto key : keys)
-        if (BoundExprEqual(written_out, from->values[key]))
-          return std::make_shared<const BoundExpr>(BoundExpr{Op::Column, written_out->type, from->values[key]->nullable, key});
-      if (expr->op == Op::Column) return expr;
-      auto copy = std::make_shared<BoundExpr>(*expr);
-      copy->left = self(self, expr->left, written_out->left);
-      copy->right = self(self, expr->right, written_out->right);
-      copy->otherwise = self(self, expr->otherwise, written_out->otherwise);
-      for (size_t i = 0; i < copy->fields.size(); ++i) copy->fields[i] = self(self, expr->fields[i], written_out->fields[i]);
-      return copy;
-    };
-    return replace(replace, condition, ReplaceColumns(condition, from->values, false, copies));
   }
 
   static bool IsGrouping(const BoundPlan& stage) { return stage.aggregate || stage.distinct != BoundPlan::Distinct::None; }
@@ -640,8 +604,7 @@ class Pusher {
     if (!stage.order.empty()) return condition;
     if (stage.window) {
       bool exact = condition.exact;
-      const auto with_keys = WithPartitionKeys(stage, condition.expr);
-      auto expr = Over(with_keys, [&, compares = OnlyCompares(*with_keys)](size_t c) {
+      auto expr = Over(condition.expr, [&, compares = OnlyCompares(*condition.expr)](size_t c) {
         return c >= WaitingConditions::kFirstValue ? std::optional(c) : PartitionKey(stage, c, compares);
       }, &exact);
       if (!expr) return {};
