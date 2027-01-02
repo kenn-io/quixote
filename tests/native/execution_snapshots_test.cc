@@ -400,7 +400,8 @@ void ConcurrentBudgetGrowthReportsConsistentPair() {
           return detail::InvokeResult::Finished;
         },
         kInitialLimit, {}, /*contexts=*/1, /*reservation=*/std::nullopt, /*serial_start=*/false,
-        /*profiler=*/{}, /*usual_contexts=*/1, /*complete=*/nullptr, /*most=*/kMaxLimit, "grow");
+        /*profiler=*/{}, /*usual_contexts=*/1, /*complete=*/nullptr, /*most=*/kMaxLimit,
+        /*has_reader=*/false, "grow");
     query->Wait();
   }
   stop.store(true, std::memory_order_release);
@@ -408,6 +409,60 @@ void ConcurrentBudgetGrowthReportsConsistentPair() {
 
   CHECK(!mismatch.load(std::memory_order_acquire));
   CHECK(max_limit_seen.load(std::memory_order_acquire) > kInitialLimit);
+  CHECK(runtime->Executions().empty());
+}
+
+void IdleStreamGiveBackUpdatesReservedBytesAndStaysAdmitted() {
+  constexpr uint64_t kRuntimeMemory = 8ULL << 20;
+  constexpr uint64_t kQueryMemory = 6ULL << 20;
+  auto runtime = Runtime::Make({1, 1, kRuntimeMemory});
+  Session session(runtime, kQueryMemory);
+
+  ExecutionOptions opts;
+  opts.memory_limit = kQueryMemory;
+  opts.max_contexts = 1;
+  opts.tag = "open-stream";
+
+  // Open a multi-batch stream and read one batch so it sits idle with an open reservation.
+  auto stream = session.Sql("SELECT i FROM range(200000) AS t(i)").Stream(opts);
+  const auto first = stream.Next();
+  CHECK(first.has_value());
+
+  const auto find_stream = [&]() -> ExecutionInfo {
+    const auto list = runtime->Executions();
+    for (const auto& info : list) {
+      if (info.execution_id == stream.execution_id()) return info;
+    }
+    throw std::runtime_error("open stream missing from Executions()");
+  };
+
+  const auto before = find_stream();
+  CHECK(before.state == ExecutionState::Admitted);
+  CHECK(before.reserved_bytes == kQueryMemory);
+
+  // Starting another query on the same thread that needs memory forces the unread stream to give
+  // unused memory back immediately.
+  ExecutionOptions other_opts;
+  other_opts.memory_limit = kQueryMemory;
+  other_opts.max_contexts = 1;
+  CHECK(session.Sql("SELECT 1").Collect(other_opts).num_rows() == 1);
+
+  const auto after_give_back = find_stream();
+  CHECK(after_give_back.state == ExecutionState::Admitted);
+  CHECK(after_give_back.reserved_bytes < before.reserved_bytes);
+  CHECK(after_give_back.admission_wait_ns == before.admission_wait_ns);
+
+  // Resuming the stream takes its reservation back before running contexts again.
+  uint64_t max_after_resume = after_give_back.reserved_bytes;
+  while (auto batch = stream.Next()) {
+    for (const auto& info : runtime->Executions()) {
+      if (info.execution_id == stream.execution_id()) {
+        max_after_resume = std::max(max_after_resume, info.reserved_bytes);
+      }
+    }
+  }
+  CHECK(max_after_resume > after_give_back.reserved_bytes);
+  stream.Close();
   CHECK(runtime->Executions().empty());
 }
 
@@ -420,5 +475,6 @@ int main() {
   RUN(ExecuteCollectAndInternalShareVisibility());
   RUN(QueuedExecutionCancelledBeforeAdmission());
   RUN(ConcurrentBudgetGrowthReportsConsistentPair());
+  RUN(IdleStreamGiveBackUpdatesReservedBytesAndStaysAdmitted());
   return 0;
 }

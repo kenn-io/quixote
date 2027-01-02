@@ -182,12 +182,12 @@ and Python producer tests; it is not installed in the wheel. The wheel tag
 describes the local OS/CPython ABI. These builds do not establish manylinux,
 abi3, universal macOS binaries or support for older macOS releases.
 
-The Linux wheels of a release have their functions in another order than this
-build. `scripts/build_wheels.py` sets `QUIXOTE_START_TOGETHER=ON`. Then
-`scripts/link_start_first.py` links `_native` twice and runs a few queries in
-between, with a breakpoint on each function. The second link puts the functions
-that ran side by side. So the first start after a boot, or in a new container,
-reads less of the library from the disk.
+The Linux wheels of a release, and its program `quixote` for Linux, have their
+functions in another order than this build. They are built with
+`QUIXOTE_START_TOGETHER=ON`. Then `scripts/link_start_first.py` links `_native`
+or the program twice and runs a few queries in between, with a breakpoint on
+each function. The second link puts the functions that ran side by side. So the
+first start after a boot, or in a new container, reads less from the disk.
 
 Install native artifacts into a local prefix and use `find_package(Quixote
 CONFIG REQUIRED)` with `Quixote::core` or `Quixote::interchange`. The package
@@ -292,6 +292,11 @@ at its original path to inspect `cpu.prof` again.
 On macOS, install Xcode and select it with `xcode-select`. The runner takes a
 separate whole-process Time Profiler recording, including Python startup, and
 writes `xctrace_top.txt`. Use a counter-only run for wall-time comparisons.
+
+To measure how fast files are read, keep them on a disk, with their pages in
+memory. A file system in memory (tmpfs) is no replacement: Linux cannot say there
+which pages are in memory, so the scan reads in another way, and that took up to
+twice as long.
 
 ## See what makes the library large
 

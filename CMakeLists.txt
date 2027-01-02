@@ -24,7 +24,7 @@ include(CTest)
 find_package(Threads REQUIRED)
 
 option(QUIXOTE_BUILD_PYTHON "Build the Python extension" OFF)
-option(QUIXOTE_START_TOGETHER "Lay the functions that a start of the Python package runs side by side, as the Linux wheels do" OFF)
+option(QUIXOTE_START_TOGETHER "Lay the functions that a start of the Python package or the program runs side by side, as the releases for Linux do" OFF)
 option(QUIXOTE_BUILD_ARROW_ADAPTER "Build the optional official Arrow C++ adapter" OFF)
 option(QUIXOTE_BUILD_TBB "Build the optional shared-oneTBB CPU executor" OFF)
 option(QUIXOTE_BUILD_PARQUET "Build the optional scheduled Parquet scan" OFF)
@@ -110,7 +110,7 @@ add_library(quixote_core STATIC src/error.cc src/value.cc src/stack_guard.cc src
   src/time_format.cc src/needed_parts.cc
   src/kernels.cc src/kernels_project.cc src/kernels_aggregate.cc src/kernels_group.cc src/key_runs.cc src/small_keys.cc src/stored_rows.cc
   src/timeseries/asof_spill.cc src/kernels_ext.cc src/number_ops.cc src/expr_ops.cc src/expression_reuse.cc src/regex_engine.cc src/string_ops.cc src/utf8_check.cc src/grouping.cc src/distinct_group.cc src/distinct_parts.cc src/group_hash.cc src/group_choice.cc src/radix_group.cc
-  src/digest.cc src/one_row.cc
+  src/digest.cc src/one_row.cc src/build_range.cc
   src/iterate.cc src/date_ops.cc src/time_zone.cc src/date_lanes.cc src/format_ops.cc src/text_lengths.cc src/math_ops.cc src/range_selection.cc src/simd_filter.cc src/selection.cc src/decimal_reduce.cc src/decimal_lanes.cc
   src/cast_text.cc src/host_aggregate.cc src/host_function.cc src/flat_lists.cc src/list_apply.cc src/list_join.cc src/list_order.cc src/list_reduce.cc src/list_search.cc src/list_series.cc src/list_unnest.cc src/map_pack.cc src/active_statement.cc src/cancel_token.cc
   src/conditional_ops.cc src/filtered_collect.cc src/page_heap.cc src/masked_projection.cc src/masked_reduce.cc
@@ -528,7 +528,7 @@ if(QUIXOTE_BUILD_PARQUET)
     set_tests_properties(parquet_write_choices PROPERTIES LABELS parquet TIMEOUT 120 PROCESSORS 2)
     add_executable(parquet_write_groups_test tests/native/parquet_write_groups_test.cc)
     target_include_directories(parquet_write_groups_test PRIVATE src tests/support)
-    target_link_libraries(parquet_write_groups_test PRIVATE Quixote::parquet)
+    target_link_libraries(parquet_write_groups_test PRIVATE Quixote::parquet ${CMAKE_DL_LIBS})
     add_test(NAME parquet_write_groups COMMAND parquet_write_groups_test)
     set_tests_properties(parquet_write_groups PROPERTIES LABELS parquet TIMEOUT 120)
     add_executable(parquet_write_publish_test tests/native/parquet_write_publish_test.cc)
@@ -697,6 +697,17 @@ if(QUIXOTE_BUILD_VORTEX)
   include(cmake/Vortex.cmake)
 endif()
 
+# Links the target twice. In between it runs a few queries with it, to see which functions they need. `package` is the folder of the Python
+# files, or - for a program.
+function(quixote_start_together target package)
+  if(QUIXOTE_START_TOGETHER)
+    find_package(Python 3.11 REQUIRED COMPONENTS Interpreter)
+    set(script "${CMAKE_CURRENT_SOURCE_DIR}/scripts/link_start_first.py")
+    set_property(TARGET ${target} PROPERTY CXX_LINKER_LAUNCHER "${Python_EXECUTABLE}" "${script}" "${CMAKE_OBJCOPY}" "${CMAKE_OBJDUMP}" "${package}")
+    set_property(TARGET ${target} APPEND PROPERTY LINK_DEPENDS "${script}")
+  endif()
+endfunction()
+
 # What the program quixote does, for the program itself and for the Python module, whose command runs the same code.
 function(quixote_add_command target)
   target_sources(${target} PRIVATE src/command/command.cc src/command/cells.cc src/command/interrupt.cc src/command/print.cc)
@@ -723,6 +734,7 @@ if(QUIXOTE_BUILD_COMMAND)
   elseif(NOT APPLE AND NOT CMAKE_CXX_FLAGS MATCHES "-fsanitize")
     # A small container can lack the C++ library of GCC. And the names of its functions are a sixth of the program.
     target_link_options(quixote_command PRIVATE -static-libstdc++ -static-libgcc "LINKER:$<IF:$<CONFIG:Release>,--strip-all,--as-needed>")
+    quixote_start_together(quixote_command -)
   endif()
 endif()
 
@@ -910,13 +922,7 @@ if(QUIXOTE_BUILD_PYTHON)
     target_compile_definitions(_native PRIVATE QUIXOTE_WITH_TBB=1)
   endif()
   target_compile_definitions(_native PRIVATE QUIXOTE_VERSION="${quixote_python_version}")
-  if(QUIXOTE_START_TOGETHER)
-    # This links twice. In between it runs a few queries with the library, to see which functions they need.
-    set(quixote_start_first "${CMAKE_CURRENT_SOURCE_DIR}/scripts/link_start_first.py")
-    set_property(TARGET _native PROPERTY CXX_LINKER_LAUNCHER "${Python_EXECUTABLE}" "${quixote_start_first}"
-      "${CMAKE_OBJCOPY}" "${CMAKE_OBJDUMP}" "${CMAKE_CURRENT_SOURCE_DIR}/python/quixote")
-    set_property(TARGET _native APPEND PROPERTY LINK_DEPENDS "${quixote_start_first}")
-  endif()
+  quixote_start_together(_native "${CMAKE_CURRENT_SOURCE_DIR}/python/quixote")
   if(BUILD_TESTING)
     # The same domain as _native, which translates the engine's errors for it.
     nanobind_add_module(_quixote_test NB_STATIC NB_DOMAIN quixote tests/support/python_test_bindings.cc)
@@ -1508,6 +1514,11 @@ if(BUILD_TESTING)
   target_link_libraries(sort_many_batches_test PRIVATE Quixote::core)
   add_test(NAME sort_many_batches COMMAND sort_many_batches_test)
   set_tests_properties(sort_many_batches PROPERTIES LABELS core)
+  add_executable(open_results_test tests/native/open_results_test.cc)
+  target_include_directories(open_results_test PRIVATE src tests/support)
+  target_link_libraries(open_results_test PRIVATE Quixote::core)
+  add_test(NAME open_results COMMAND open_results_test)
+  set_tests_properties(open_results PROPERTIES LABELS core TIMEOUT 60 PROCESSORS 4)
   add_executable(query_alone_test tests/native/query_alone_test.cc)
   target_include_directories(query_alone_test PRIVATE src tests/support)
   target_link_libraries(query_alone_test PRIVATE Quixote::core)

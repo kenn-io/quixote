@@ -218,8 +218,9 @@ struct OutputState {
   std::atomic<bool> complete{false};
   // Fixed before execution; private sink storage is never handed to a caller.
   bool internal_sink = false;
-  // Set during planning. The rows go on to the caller, and all steps on the way hand them on as they come.
-  bool for_caller = false;
+  // Set during planning. Rows can wait here for those before them, also if the query has little memory: all steps hand them on as they
+  // come until the caller takes them, or a join that keeps them all.
+  bool can_wait = false;
   // The next stage keeps all batches, in the memory of the query `kept_for`. `uncounted` is set for good once a batch
   // comes that does not count against its limit. Then the batches cannot wait here until memory is short, since nothing
   // would show that. OwnIfRoom copies them where that is possible. It counts in `copying` the bytes that contexts copy now.

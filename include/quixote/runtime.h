@@ -71,8 +71,12 @@ struct RuntimeOptions {
 };
 
 enum class ExecutionState : uint8_t {
-  Queued,    // Waiting for memory before starting work.
-  Admitted,  // Has memory and is running.
+  Queued,    // Waiting for initial memory admission before starting work.
+  // Admitted to run. An unread open result stream that gave unused memory back,
+  // including while waiting to get memory back to resume, stays Admitted rather
+  // than returning to Queued even though its contexts do not run until memory
+  // is restored.
+  Admitted,
   Stopping,  // Cancelled, failed, or finishing cleanup.
 };
 
@@ -85,14 +89,17 @@ struct ExecutionInfo {
   ExecutionState state = ExecutionState::Queued;
   // Wall-clock nanoseconds since the runtime registered this execution.
   uint64_t elapsed_ns = 0;
-  // Wall-clock nanoseconds spent waiting for memory before starting work; stops counting
-  // once admitted or once the execution stops waiting.
+  // Wall-clock nanoseconds spent waiting for initial memory admission before starting work;
+  // stops counting once admitted or once the execution stops waiting (does not include
+  // later waits by an unread stream to get returned memory back).
   uint64_t admission_wait_ns = 0;
   // Current working-memory budget of this execution in bytes (may grow while running when
   // no explicit per-query limit was set).
   uint64_t memory_limit = 0;
-  // Working-memory bytes reserved for this execution in the runtime's admission ledger
-  // (0 while Queued or once the reservation has been released during cleanup).
+  // Working-memory bytes currently reserved for this execution in the runtime's admission
+  // ledger (0 while Queued or once the reservation has been released during cleanup).
+  // For an open stream that gives unused memory back while nobody reads it, this drops to
+  // what the open result still holds and rises again when memory is restored.
   uint64_t reserved_bytes = 0;
   // Caller-supplied label from ExecutionOptions::tag (empty if unset).
   std::string tag{};
