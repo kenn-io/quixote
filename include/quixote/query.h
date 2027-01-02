@@ -115,6 +115,8 @@ struct ExecutionOptions {
   std::optional<uint64_t> memory_limit;
   std::optional<std::size_t> max_contexts;
   bool profile = false;
+  // Optional caller-supplied label reported in ExecutionInfo::tag while the query runs.
+  std::string tag{};
 };
 enum class JoinType : uint8_t { Inner, Left, LeftSemi, LeftAnti, Cross, Right, Full, RightSemi, RightAnti };
 // One end of a window frame, counted from the current row: a negative offset lies
@@ -193,6 +195,9 @@ class QUIXOTE_EXPORT ResultStream {
   std::optional<Batch> Next();
   bool WaitFor(std::chrono::milliseconds duration);
   void Close();
+  // Unique identifier of this execution within its runtime (starts at 1; 0 if moved-from).
+  // Remains valid after EOF or Close().
+  uint64_t execution_id() const noexcept;
   std::optional<QueryProfile> profile() const;
  private:
   friend class Query;

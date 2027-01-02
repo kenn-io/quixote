@@ -6066,7 +6066,7 @@ static PreparedInsert RowsForNewTable(PlannerState& st, const HostWrite& host, c
 // CREATE TABLE in a catalog of the host, or nothing if the name is not in one. Returns the number of rows. With a
 // query, this is an INSERT into a table that is only staged, in the same transaction.
 template <class Plan>
-static std::optional<int64_t> CreateInHost(const CreateTableAsAst& create, const Plan& plan, ExecutionOptions options,
+static std::optional<int64_t> CreateInHost(const CreateTableAsAst& create, const Plan& plan, const ExecutionOptions& options,
                                            const std::function<bool()>& cancelled, bool& error_stands) {
   if (create.catalog.empty()) return {};
   std::unique_ptr<HostWrite> write;  // rolls back if anything fails
@@ -6103,7 +6103,7 @@ static std::optional<int64_t> CreateInHost(const CreateTableAsAst& create, const
 
 // `cancelled` also covers the statement itself, so a cancel between planning, running and publishing counts.
 static SqlExecutionResult ExecuteAs(const detail::ActiveStatement& active, Session& session, const StatementAst& stmt,
-                                    const std::map<std::string, Query>& tables, ExecutionOptions options,
+                                    const std::map<std::string, Query>& tables, const ExecutionOptions& options,
                                     const std::vector<BoundParam>& params, const std::function<bool()>& cancelled,
                                     const TableResolver& resolver, std::optional<int64_t> statement_time_us,
                                     bool& error_stands) {
@@ -6119,7 +6119,7 @@ static SqlExecutionResult ExecuteAs(const detail::ActiveStatement& active, Sessi
     out.profile = false;  // A statement that returns no rows has no place for one, and it would take memory beside the limit.
     return out;
   };
-  auto collect = [&](const Query& q, ExecutionOptions opts, bool stored = false) -> Table {
+  auto collect = [&](const Query& q, const ExecutionOptions& opts, bool stored = false) -> Table {
     check_cancelled();
     auto running = detail::QueryAccess::StartCollect(q, opts, stored);
     error_stands = true;
@@ -6162,7 +6162,8 @@ static SqlExecutionResult ExecuteAs(const detail::ActiveStatement& active, Sessi
             for (const auto& batch : job->batches) job->handed_over += query.TransferOutput(*batch);
           return detail::InvokeResult::Ready;
         }, detail::RuntimeAccess::MemoryLimit(binding, rest().memory_limit), {},
-        std::max<size_t>(1, std::min({count, threads, options.max_contexts.value_or(threads)})));
+        std::max<size_t>(1, std::min({count, threads, options.max_contexts.value_or(threads)})),
+        {}, false, {}, SIZE_MAX, nullptr, 0, false, options.tag);
     // `make` can use what is on the stack of the caller, so nothing may still run after an exception.
     struct Drain {
       detail::QueryState& query;
@@ -6416,7 +6417,7 @@ static SqlExecutionResult ExecuteAs(const detail::ActiveStatement& active, Sessi
 }
 
 static SqlExecutionResult ExecuteOne(const detail::ActiveStatement* script, Session& session, const StatementAst& stmt,
-                                     const std::map<std::string, Query>& tables, ExecutionOptions options,
+                                     const std::map<std::string, Query>& tables, const ExecutionOptions& options,
                                      const std::vector<BoundParam>& params, const std::function<bool()>& cancelled,
                                      const TableResolver& resolver, std::optional<int64_t> statement_time_us) {
   detail::ActiveStatement statement(session, script);
@@ -6440,7 +6441,7 @@ static SqlExecutionResult ExecuteOne(const detail::ActiveStatement* script, Sess
 
 SqlExecutionResult ExecuteStatement(Session& session, const StatementAst& stmt,
                                     const std::map<std::string, Query>& tables,
-                                    ExecutionOptions options,
+                                    const ExecutionOptions& options,
                                     const std::vector<BoundParam>& params,
                                     const std::function<bool()>& cancelled,
                                     const TableResolver& resolver,
@@ -6449,7 +6450,7 @@ SqlExecutionResult ExecuteStatement(Session& session, const StatementAst& stmt,
 }
 
 SqlExecutionResult ExecuteScript(Session& session, std::string_view text, const std::map<std::string, Query>& tables,
-                                 ExecutionOptions options, const TableResolver& resolver, const ParamValues& params) {
+                                 const ExecutionOptions& options, const TableResolver& resolver, const ParamValues& params) {
   // Each statement is one of its own. This one stands for all from the start, so that a cancel before the first
   // one or between two of them counts.
   const detail::ActiveStatement script(session);
