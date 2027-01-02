@@ -161,16 +161,16 @@ def test_decimal_and_date_key_payloads_and_arrow_metadata():
 @pytest.mark.parametrize("tables", ["a LEFT JOIN b ON a.k = b.k", "b RIGHT JOIN a ON a.k = b.k", "a LEFT JOIN b USING (k)", "b RIGHT JOIN a USING (k)"])
 def test_columns_of_rows_without_a_match_keep_their_metadata(tables):
     """Such a join is planned as an anti join, and the columns of b are NULLs from nowhere then."""
-    here = pa.schema([pa.field("k", pa.int64(), nullable=False, metadata={"id": "left"}), pa.field("x", pa.float64(), metadata={"unit": "m"})])
+    here = pa.schema([pa.field("k", pa.int64(), nullable=False, metadata={"id": "left"}), pa.field("x", pa.float64(), metadata={"unit": "m"})], metadata={"table": "a"})
     there = pa.schema([
         pa.field("k", pa.int64(), nullable=False, metadata={"id": "right"}),
         pa.field("y", pa.int32(), nullable=False, metadata={"unit": "s"}),
         pa.field("plain", pa.string()),
         pa.field("s", pa.struct([pa.field("f", pa.int64(), metadata={"unit": "kg"})]), metadata={"note": "struct"}),
-    ])
+    ], metadata={"table": "b"})
     with make_runtime(cpu_threads=1) as runtime, qe.Session(runtime) as session:
         session.register("a", pa.table([[1, 2], [0.5, 1.5]], schema=here))
-        session.register("b", pa.table([[1], [7], ["t"], [{"f": 3}]], schema=there))
+        session.register("b", pa.table([[1, 3], [7, 8], ["t", "u"], [{"f": 3}, {"f": 4}]], schema=there))
         query = session.sql(f"SELECT * FROM {tables} WHERE b.k IS NULL")
         assert "anti join" in query.explain()
         alone = pa.table(query.collect())
