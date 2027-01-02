@@ -43,7 +43,7 @@ using ListedViewResolver = std::function<Schema(
 // information_schema.* reference so external catalogs are queried selectively.
 struct InformationSchemaHint {
   // If set, only catalogs matching one of these names can contribute rows.
-  // Exact match unless `fold_catalogs` is true (ASCII case-folded match).
+  // Exact match unless `fold_catalogs` is true (Unicode lower(catalog) match).
   std::optional<std::vector<std::string>> catalogs;
   bool fold_catalogs = false;
   // Exact-match schema and table filters extracted from WHERE / ON.
@@ -59,6 +59,11 @@ struct InformationSchemaHint {
 // catalog transaction and cycle guards. Empty when external catalogs must not
 // be contacted (persistent views, only_listed snapshots, or parameter type inference).
 struct HostCatalogLister {
+  // Visits each effective opted-in host catalog matching `matches_name(display_name)`,
+  // resolving statement-retained transactional catalogs before checking SupportsListing().
+  std::function<void(const std::function<bool(std::string_view)>& matches_name,
+                     const std::function<bool(std::string_view, const std::shared_ptr<Catalog>&)>& visit)>
+      for_each_catalog;
   std::function<void(const std::shared_ptr<Catalog>& catalog, std::string_view display_name,
                      const std::function<void(const BindContext&, CatalogTransaction*)>& fn)>
       with_catalog;

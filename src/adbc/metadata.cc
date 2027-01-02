@@ -353,7 +353,26 @@ void ExportCount(std::optional<int64_t> count, ArrowArrayStream* out) {
 
 void GetObjects(const Session& session, const ObjectFilter& filter, ArrowArrayStream* out,
                 const std::function<bool()>& cancelled) {
-  detail::ActiveStatement::Plan(session, [&](const detail::ActiveStatement& active) {
+  struct StreamOwner {
+    ArrowArrayStream value{};
+    StreamOwner() = default;
+    StreamOwner(StreamOwner&& other) noexcept : value(other.value) { other.value.release = nullptr; }
+    StreamOwner& operator=(StreamOwner&& other) noexcept {
+      if (this != &other) {
+        if (value.release) value.release(&value);
+        value = other.value;
+        other.value.release = nullptr;
+      }
+      return *this;
+    }
+    ~StreamOwner() {
+      if (value.release) value.release(&value);
+    }
+    StreamOwner(const StreamOwner&) = delete;
+    StreamOwner& operator=(const StreamOwner&) = delete;
+  };
+
+  auto built = detail::ActiveStatement::Plan(session, [&](const detail::ActiveStatement& active) {
     auto check_cancel = [&] {
       if (cancelled && cancelled()) detail::ThrowCancelled();
       active.Check();
@@ -409,19 +428,47 @@ void GetObjects(const Session& session, const ObjectFilter& filter, ArrowArraySt
     }
 
     // 2. Opted-in external catalogs
-    if (snapshot.hosts) {
+    const bool has_hosts = snapshot.hosts != nullptr || (active.Reads() != nullptr && !active.Reads()->hosts.empty());
+    if (has_hosts) {
       const int64_t now_us = std::chrono::duration_cast<std::chrono::microseconds>(
                                  std::chrono::system_clock::now().time_since_epoch())
                                  .count();
-      detail::StatementReads reads{now_us};
-      reads.hosts.push_back(snapshot.hosts);
+      detail::StatementReads own_reads{now_us};
+      detail::StatementReads* const reads = active.Reads() ? active.Reads() : &own_reads;
+      reads->hosts.push_back(snapshot.hosts);
       struct ReadsScope {
         const detail::ActiveStatement& active;
+        detail::StatementReads* reads;
         detail::StatementReads* previous;
         ReadsScope(const detail::ActiveStatement& a, detail::StatementReads* r)
-            : active(a), previous(a.SetReads(r)) {}
-        ~ReadsScope() { active.SetReads(previous); }
-      } const reads_scope(active, &reads);
+            : active(a), reads(r), previous(a.SetReads(r)) {}
+        ~ReadsScope() {
+          active.SetReads(previous);
+          reads->hosts.pop_back();
+        }
+      } const reads_scope(active, reads);
+
+      auto acquire_read = [&](const std::shared_ptr<Catalog>& catalog,
+                              const std::string& shown) -> detail::CatalogRead& {
+        auto& list = reads->catalogs;
+        if (const auto known = std::ranges::find(list, catalog, &detail::CatalogRead::catalog);
+            known != list.end()) {
+          if (known->beginning) {
+            throw EngineError(ErrorCode::Invalid, "cyclic catalog lookup: " + shown);
+          }
+          return *known;
+        }
+        const auto read = list.insert(list.end(), {catalog});
+        detail::WithCleanup(
+            [&] {
+              read->transaction = active.AskHost([&](const BindContext& ctx) {
+                return catalog->BeginStatement(ctx);
+              });
+            },
+            [&] { list.erase(read); });
+        read->beginning = false;
+        return *read;
+      };
 
       const auto exact_schema = ExactPattern(filter.db_schema);
       const auto exact_table =
@@ -429,25 +476,61 @@ void GetObjects(const Session& session, const ObjectFilter& filter, ArrowArraySt
               ? ExactPattern(filter.table_name)
               : std::nullopt;
 
-      for (const auto& [_, entry] : *snapshot.hosts) {
-        if (!entry || !entry->catalog) continue;
-        if (!entry->catalog->SupportsListing()) continue;
-        if (!Matches(filter.catalog, entry->name)) continue;
+      std::map<std::string, std::shared_ptr<const detail::RegisteredCatalog>> candidates;
+      if (snapshot.hosts) {
+        for (const auto& [folded, entry] : *snapshot.hosts) {
+          if (entry && entry->catalog) candidates.emplace(folded, entry);
+        }
+      }
+      if (reads->hosts.size() > 1) {
+        for (const auto& hosts : reads->hosts) {
+          if (!hosts) continue;
+          for (const auto& [folded, entry] : *hosts) {
+            if (entry && entry->catalog) candidates.emplace(folded, entry);
+          }
+        }
+      }
+
+      for (const auto& [_, candidate] : candidates) {
+        std::shared_ptr<const detail::RegisteredCatalog> effective_entry =
+            snapshot.FindHostEntry(candidate->name);
+        if (reads->hosts.size() > 1) {
+          const auto now_cat = effective_entry ? effective_entry->catalog : nullptr;
+          const bool differs = std::ranges::any_of(reads->hosts, [&](const auto& hosts) {
+            auto before = detail::FindHost(hosts, candidate->name);
+            return before && before != now_cat;
+          });
+          if (differs) {
+            bool any_name_matches = effective_entry && Matches(filter.catalog, effective_entry->name);
+            for (const auto& hosts : reads->hosts) {
+              if (auto e = detail::FindHostEntry(hosts, candidate->name); e && Matches(filter.catalog, e->name)) {
+                any_name_matches = true;
+                break;
+              }
+            }
+            if (!any_name_matches) continue;
+            for (const auto& hosts : reads->hosts) {
+              if (auto before = detail::FindHostEntry(hosts, candidate->name);
+                  before && before->catalog && acquire_read(before->catalog, before->name).transaction) {
+                effective_entry = before;
+                break;
+              }
+            }
+          }
+        }
+        if (!effective_entry || !effective_entry->catalog) continue;
+        if (!Matches(filter.catalog, effective_entry->name)) continue;
+        if (!effective_entry->catalog->SupportsListing()) continue;
         check_cancel();
-        CheckUtf8(entry->name, "catalog name");
-        auto& db_schemas = catalogs[entry->name];
+        CheckUtf8(effective_entry->name, "catalog name");
+        auto& db_schemas = catalogs[effective_entry->name];
         if (filter.depth == ADBC_OBJECT_DEPTH_CATALOGS) continue;
 
-        auto read_it = reads.catalogs.insert(reads.catalogs.end(), {entry->catalog});
-        detail::WithCleanup(
-            [&] {
-              read_it->transaction = active.AskHost([&](const BindContext& ctx) {
-                return entry->catalog->BeginStatement(ctx);
-              });
-            },
-            [&] { reads.catalogs.erase(read_it); });
-        read_it->beginning = false;
-        CatalogTransaction* const tx = read_it->transaction.get();
+        auto& read = acquire_read(effective_entry->catalog, effective_entry->name);
+        if (read.listing) {
+          throw EngineError(ErrorCode::Invalid, "cyclic catalog listing: " + effective_entry->name);
+        }
+        CatalogTransaction* const tx = read.transaction.get();
 
         auto run_listing = [&](const auto& fn) {
           struct ListingGuard {
@@ -456,7 +539,7 @@ void GetObjects(const Session& session, const ObjectFilter& filter, ArrowArraySt
             ~ListingGuard() { flag = false; }
           };
           active.AskHost([&](const BindContext& ctx) {
-            const ListingGuard guard(read_it->listing);
+            const ListingGuard guard(read.listing);
             fn(ctx);
             return 0;
           });
@@ -474,7 +557,7 @@ void GetObjects(const Session& session, const ObjectFilter& filter, ArrowArraySt
             return true;
           };
           if (tx) tx->ListSchemas(ctx, schema_filter, emit);
-          else entry->catalog->ListSchemas(ctx, schema_filter, emit);
+          else effective_entry->catalog->ListSchemas(ctx, schema_filter, emit);
         });
 
         if (filter.depth == ADBC_OBJECT_DEPTH_TABLES) {
@@ -494,7 +577,7 @@ void GetObjects(const Session& session, const ObjectFilter& filter, ArrowArraySt
               return true;
             };
             if (tx) tx->ListTables(ctx, table_filter, emit);
-            else entry->catalog->ListTables(ctx, table_filter, emit);
+            else effective_entry->catalog->ListTables(ctx, table_filter, emit);
           });
         } else if (filter.depth == ADBC_OBJECT_DEPTH_ALL) {
           CatalogListFilter col_filter{exact_schema, exact_table};
@@ -517,7 +600,7 @@ void GetObjects(const Session& session, const ObjectFilter& filter, ArrowArraySt
               return true;
             };
             if (tx) tx->ListColumns(ctx, col_filter, emit);
-            else entry->catalog->ListColumns(ctx, col_filter, emit);
+            else effective_entry->catalog->ListColumns(ctx, col_filter, emit);
           });
         }
 
@@ -535,6 +618,7 @@ void GetObjects(const Session& session, const ObjectFilter& filter, ArrowArraySt
     StartArray(schema, array);
     auto* root = &array.value;
     for (const auto& [catalog, db_schemas] : catalogs) {
+      check_cancel();
       AppendString(root->children[0], catalog);
       auto* schema_list = root->children[1];
       if (filter.depth == ADBC_OBJECT_DEPTH_CATALOGS) {
@@ -544,6 +628,7 @@ void GetObjects(const Session& session, const ObjectFilter& filter, ArrowArraySt
       }
       auto* schema_item = schema_list->children[0];
       for (const auto& [db_schema, tables] : db_schemas) {
+        check_cancel();
         if (!Matches(filter.db_schema, db_schema)) continue;
         AppendString(schema_item->children[0], db_schema);
         auto* table_list = schema_item->children[1];
@@ -553,6 +638,7 @@ void GetObjects(const Session& session, const ObjectFilter& filter, ArrowArraySt
           continue;
         }
         for (const auto& item : tables) {
+          check_cancel();
           AppendTable(table_list->children[0], item.name, item.kind, item.schema, filter);
         }
         Finish(table_list);
@@ -561,9 +647,12 @@ void GetObjects(const Session& session, const ObjectFilter& filter, ArrowArraySt
       Finish(schema_list);
       Finish(root);
     }
-    Publish(schema, array, out);
-    return 0;
+    StreamOwner stream;
+    Publish(schema, array, &stream.value);
+    return stream;
   });
+  *out = built.value;
+  built.value.release = nullptr;
 }
 
 }  // namespace quixote::adbc

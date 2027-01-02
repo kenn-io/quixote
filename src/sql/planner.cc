@@ -13,6 +13,7 @@
 #include "scan.h"
 #include "scan_predicate.h"
 #include "shared_subplan.h"
+#include "string_ops.h"
 #include "table_function.h"
 #include "utf8_check.h"
 #include "value.h"
@@ -826,27 +827,83 @@ detail::CatalogRead& ReadOf(PlannerState& st, const std::shared_ptr<Catalog>& ca
 // The registered catalog of this name, or null. If the host plans this statement to find an answer for another one, it
 // can have registered catalogs meanwhile. One that gives transactions stays the same for a statement that knew it and for
 // all inside of it, because their tables are from one moment. For any other, the host's change counts at once.
+std::shared_ptr<const detail::RegisteredCatalog> HostEntryOfName(PlannerState& st, std::string_view catalog_name,
+                                                                 const std::string& shown, Position pos) {
+  auto now = st.catalog.FindHostEntry(catalog_name);
+  const auto now_cat = now ? now->catalog : nullptr;
+  const auto& around = st.statement.reads->hosts;
+  const auto known = [&](const auto& hosts) { return detail::FindHostEntry(hosts, catalog_name); };
+  if (std::ranges::all_of(around, [&](const auto& hosts) {
+        auto entry = known(hosts);
+        return !entry || entry->catalog == now_cat;
+      })) {
+    return now;
+  }
+  for (const auto& hosts : around) {
+    if (auto before = known(hosts); before && before->catalog && ReadOf(st, before->catalog, shown, pos).transaction) {
+      return before;
+    }
+  }
+  return now;
+}
+
 std::shared_ptr<Catalog> HostOfName(PlannerState& st, std::string_view catalog_name, const std::string& shown,
                                     Position pos) {
-  auto now = st.catalog.FindHost(catalog_name);
-  const auto& around = st.statement.reads->hosts;
-  const auto known = [&](const auto& hosts) { return detail::FindHost(hosts, catalog_name); };
-  if (std::ranges::all_of(around, [&](const auto& hosts) { return !known(hosts) || known(hosts) == now; })) return now;
-  for (const auto& hosts : around)
-    if (auto before = known(hosts); before && ReadOf(st, before, shown, pos).transaction) return before;
-  return now;
+  auto entry = HostEntryOfName(st, catalog_name, shown, pos);
+  return entry ? entry->catalog : nullptr;
 }
 
 std::shared_ptr<Catalog> HostOf(PlannerState& st, const TableRefAst& ref) {
   return HostOfName(st, ref.catalog, ref.catalog + "." + ref.schema + "." + ref.name, ref.pos);
 }
 
+void ForEachEffectiveHostCatalog(
+    PlannerState& st, Position pos, const std::function<bool(std::string_view)>& matches_name,
+    const std::function<bool(std::string_view, const std::shared_ptr<Catalog>&)>& visit) {
+  const auto& around = st.statement.reads->hosts;
+  if (around.size() <= 1) {
+    if (!st.catalog.hosts) return;
+    for (const auto& [_, entry] : *st.catalog.hosts) {
+      if (!entry || !entry->catalog) continue;
+      if (!matches_name(entry->name)) continue;
+      if (!entry->catalog->SupportsListing()) continue;
+      if (!visit(entry->name, entry->catalog)) break;
+    }
+    return;
+  }
+  std::map<std::string, std::shared_ptr<const detail::RegisteredCatalog>> candidates;
+  if (st.catalog.hosts) {
+    for (const auto& [folded, entry] : *st.catalog.hosts) {
+      if (entry && entry->catalog) candidates.emplace(folded, entry);
+    }
+  }
+  for (const auto& hosts : around) {
+    if (!hosts) continue;
+    for (const auto& [folded, entry] : *hosts) {
+      if (entry && entry->catalog) candidates.emplace(folded, entry);
+    }
+  }
+  for (const auto& [_, candidate] : candidates) {
+    bool any_name_matches = false;
+    for (const auto& hosts : around) {
+      if (auto entry = detail::FindHostEntry(hosts, candidate->name); entry && matches_name(entry->name)) {
+        any_name_matches = true;
+        break;
+      }
+    }
+    if (!any_name_matches) continue;
+    auto effective = HostEntryOfName(st, candidate->name, candidate->name, pos);
+    if (!effective || !effective->catalog) continue;
+    if (!matches_name(effective->name)) continue;
+    if (!effective->catalog->SupportsListing()) continue;
+    if (!visit(effective->name, effective->catalog)) break;
+  }
+}
+
 void WithHostListing(PlannerState& st, const std::shared_ptr<Catalog>& catalog, std::string_view display_name,
                      Position pos, const std::function<void(const BindContext&, CatalogTransaction*)>& fn) {
   const std::string shown(display_name);
-  auto effective = HostOfName(st, display_name, shown, pos);
-  if (!effective) effective = catalog;
-  auto& read = ReadOf(st, effective, shown, pos);
+  auto& read = ReadOf(st, catalog, shown, pos);
   if (read.listing) Fail(pos, "cyclic catalog listing: " + shown);
   struct ListingGuard {
     bool& flag;
@@ -1061,7 +1118,12 @@ Relation ResolveNamedTable(PlannerState& st, const TableRefAst& ref) {
       hint = it->second;
     }
     HostCatalogLister host_lister;
-    if (!st.inferred_params && !st.catalog.only_listed && st.allow_temp_in_view) {
+    if (!st.inferring_types && !st.catalog.only_listed && st.allow_temp_in_view) {
+      host_lister.for_each_catalog =
+          [&](const std::function<bool(std::string_view)>& matches_name,
+              const std::function<bool(std::string_view, const std::shared_ptr<Catalog>&)>& visit) {
+            ForEachEffectiveHostCatalog(st, ref.pos, matches_name, visit);
+          };
       host_lister.with_catalog = [&](const std::shared_ptr<Catalog>& catalog, std::string_view display_name,
                                      const std::function<void(const BindContext&, CatalogTransaction*)>& fn) {
         WithHostListing(st, catalog, display_name, ref.pos, fn);
@@ -3597,11 +3659,14 @@ bool IsNullLiteralOrParam(const PlannerState& st, const ExprAst& expr) {
   return false;
 }
 
+std::string LowerUtf8Hint(std::string_view text) {
+  std::string out(detail::LetterCaseRoom(text.size()), '\0');
+  out.resize(detail::ChangeLetterCase(text, out.data(), true));
+  return out;
+}
+
 void IntersectCatalogHint(InformationSchemaHint& hint, std::vector<std::string> values, bool folded) {
   if (hint.unsatisfiable) return;
-  if (folded) {
-    for (auto& v : values) v = detail::FoldAscii(v);
-  }
   std::sort(values.begin(), values.end());
   values.erase(std::unique(values.begin(), values.end()), values.end());
   if (values.empty()) {
@@ -3621,11 +3686,11 @@ void IntersectCatalogHint(InformationSchemaHint& hint, std::vector<std::string> 
     }
   } else if (!hint.fold_catalogs && folded) {
     for (const auto& existing : *hint.catalogs) {
-      if (std::ranges::binary_search(values, detail::FoldAscii(existing))) out.push_back(existing);
+      if (std::ranges::binary_search(values, LowerUtf8Hint(existing))) out.push_back(existing);
     }
   } else if (hint.fold_catalogs && !folded) {
     for (const auto& incoming : values) {
-      if (std::ranges::binary_search(*hint.catalogs, detail::FoldAscii(incoming))) out.push_back(incoming);
+      if (std::ranges::binary_search(*hint.catalogs, LowerUtf8Hint(incoming))) out.push_back(incoming);
     }
     hint.fold_catalogs = false;
   } else {
@@ -3668,11 +3733,12 @@ struct InfoSchemaHintsScope {
   InfoSchemaHintsScope(PlannerState& s, const SelectAst& sel, const std::vector<OrderAst>& order_by,
                        std::optional<uint64_t> limit, uint64_t offset)
       : st(s) {
-    if (!sel.from || st.inferred_params || st.catalog.only_listed || !st.allow_temp_in_view) return;
+    if (!sel.from || st.inferring_types || st.catalog.only_listed || !st.allow_temp_in_view) return;
     struct Leaf {
       const TableRefAst* ref = nullptr;
       std::string folded_qual;
       bool is_info = false;
+      bool in_where_scope = false;
       bool receives_where = false;
       std::unordered_map<std::string, InfoSchemaCol> col_map;
     };
@@ -3681,7 +3747,7 @@ struct InfoSchemaHintsScope {
       const TableRefAst* left_root = nullptr;
       const TableRefAst* right_root = nullptr;
       JoinType join_type = JoinType::Inner;
-      bool receives_where = false;
+      bool asof = false;
     };
     std::vector<Leaf> leaves;
     std::vector<OnClause> on_clauses;
@@ -3689,30 +3755,39 @@ struct InfoSchemaHintsScope {
     {
       struct Frame {
         const TableRefAst* node;
+        bool in_where_scope;
         bool receives_where;
       };
       std::vector<Frame> stack;
-      stack.push_back({sel.from.get(), true});
+      stack.push_back({sel.from.get(), true, true});
       while (!stack.empty()) {
         const Frame frame = stack.back();
         stack.pop_back();
         const TableRefAst* node = frame.node;
         if (!node) continue;
         if (node->kind == TableRefKind::Join) {
-          const bool inner = node->join_type == JoinType::Inner || node->join_type == JoinType::Cross;
-          const bool left_where = frame.receives_where && (inner || node->join_type == JoinType::Left);
-          const bool right_where = frame.receives_where && (inner || node->join_type == JoinType::Right);
-          if (node->on && frame.receives_where &&
-              (inner || node->join_type == JoinType::Left || node->join_type == JoinType::Right)) {
-            on_clauses.push_back({&*node->on, node->left.get(), node->right.get(), node->join_type, frame.receives_where});
+          const bool left_semi_anti =
+              node->join_type == JoinType::LeftSemi || node->join_type == JoinType::LeftAnti;
+          const bool right_semi_anti =
+              node->join_type == JoinType::RightSemi || node->join_type == JoinType::RightAnti;
+          const bool left_scope = frame.in_where_scope && !right_semi_anti;
+          const bool right_scope = frame.in_where_scope && !left_semi_anti;
+          // Null-rejecting WHERE predicates (= and positive IN) safely prune nullable outer-join
+          // inputs and returned semi/anti inputs, but never the right side of an ASOF join
+          // because removing candidates before nearest-match selection can change which row wins.
+          const bool left_where = frame.receives_where && !right_semi_anti;
+          const bool right_where = frame.receives_where && !left_semi_anti && !node->asof;
+          if (node->on) {
+            on_clauses.push_back({&*node->on, node->left.get(), node->right.get(), node->join_type, node->asof});
           }
-          if (node->right) stack.push_back({node->right.get(), right_where});
-          if (node->left) stack.push_back({node->left.get(), left_where});
+          if (node->right) stack.push_back({node->right.get(), right_scope, right_where});
+          if (node->left) stack.push_back({node->left.get(), left_scope, left_where});
           continue;
         }
         Leaf leaf;
         leaf.ref = node;
         leaf.folded_qual = detail::FoldAscii(node->alias.empty() ? node->name : node->alias);
+        leaf.in_where_scope = frame.in_where_scope;
         leaf.receives_where = frame.receives_where;
         if (IsEnumerableInfoSchemaRef(st, *node)) {
           leaf.is_info = true;
@@ -3738,8 +3813,8 @@ struct InfoSchemaHintsScope {
     }
     if (!any_info) return;
 
-    // Collect which leaves lie inside a subtree for directional LEFT/RIGHT ON propagation.
-    auto collect_subtree = [](const TableRefAst* root) {
+    // Collect leaves whose columns are visible from `root` (skipping non-returned semi/anti sides).
+    auto collect_visible_subtree = [](const TableRefAst* root) {
       std::unordered_set<const TableRefAst*> set;
       std::vector<const TableRefAst*> stk;
       if (root) stk.push_back(root);
@@ -3747,8 +3822,12 @@ struct InfoSchemaHintsScope {
         const TableRefAst* cur = stk.back();
         stk.pop_back();
         if (cur->kind == TableRefKind::Join) {
-          if (cur->left) stk.push_back(cur->left.get());
-          if (cur->right) stk.push_back(cur->right.get());
+          const bool left_semi_anti =
+              cur->join_type == JoinType::LeftSemi || cur->join_type == JoinType::LeftAnti;
+          const bool right_semi_anti =
+              cur->join_type == JoinType::RightSemi || cur->join_type == JoinType::RightAnti;
+          if (cur->left && !right_semi_anti) stk.push_back(cur->left.get());
+          if (cur->right && !left_semi_anti) stk.push_back(cur->right.get());
         } else {
           set.insert(cur);
         }
@@ -3761,7 +3840,9 @@ struct InfoSchemaHintsScope {
       InfoSchemaCol col = InfoSchemaCol::Catalog;
       bool lowered = false;
     };
-    auto match_col = [&](const ExprAst& expr) -> std::optional<MatchedCol> {
+    auto match_col = [&](const ExprAst& expr, const std::unordered_set<const TableRefAst*>* left_set,
+                         const std::unordered_set<const TableRefAst*>* right_set,
+                         bool is_where) -> std::optional<MatchedCol> {
       const ExprAst* col_expr = &expr;
       bool lowered = false;
       if (expr.kind == ExprKind::Call && expr.args.size() == 1 &&
@@ -3770,24 +3851,33 @@ struct InfoSchemaHintsScope {
         lowered = true;
       }
       if (col_expr->kind != ExprKind::Column) return std::nullopt;
+      auto in_scope = [&](size_t i) -> bool {
+        if (is_where) return leaves[i].in_where_scope;
+        return (left_set && left_set->contains(leaves[i].ref)) ||
+               (right_set && right_set->contains(leaves[i].ref));
+      };
+      const auto fc = detail::FoldAscii(col_expr->text);
       size_t found = leaves.size();
       if (!col_expr->qualifier.empty()) {
         const auto fq = detail::FoldAscii(col_expr->qualifier);
         size_t hits = 0;
         for (size_t i = 0; i < leaves.size(); ++i) {
-          if (leaves[i].folded_qual == fq) {
+          if (in_scope(i) && leaves[i].folded_qual == fq) {
             found = i;
             ++hits;
           }
         }
-        if (hits != 1) return std::nullopt;
-      } else if (leaves.size() == 1) {
-        found = 0;
+        if (hits != 1 || !leaves[found].is_info) return std::nullopt;
       } else {
-        return std::nullopt;
+        size_t info_hits = 0;
+        for (size_t i = 0; i < leaves.size(); ++i) {
+          if (in_scope(i) && leaves[i].is_info && leaves[i].col_map.contains(fc)) {
+            found = i;
+            ++info_hits;
+          }
+        }
+        if (info_hits != 1) return std::nullopt;
       }
-      if (!leaves[found].is_info) return std::nullopt;
-      const auto fc = detail::FoldAscii(col_expr->text);
       const auto it = leaves[found].col_map.find(fc);
       if (it == leaves[found].col_map.end()) return std::nullopt;
       if (lowered && it->second != InfoSchemaCol::Catalog) return std::nullopt;
@@ -3795,6 +3885,7 @@ struct InfoSchemaHintsScope {
     };
 
     std::vector<InformationSchemaHint> hints(leaves.size());
+    std::vector<bool> where_null_rejected(leaves.size(), false);
     struct EqEdge {
       size_t from_leaf;
       size_t to_leaf;
@@ -3804,19 +3895,39 @@ struct InfoSchemaHintsScope {
 
     // Returns true only when `conj` is completely satisfied by exact pushed catalog/schema/table
     // predicates (used to decide whether LIMIT early-stop `max_rows` is sound).
-    auto process_conjunct = [&](const ExprAst& conj, bool require_where_target,
+    auto process_conjunct = [&](const ExprAst& conj, bool is_where,
                                 const std::unordered_set<const TableRefAst*>* left_set,
                                 const std::unordered_set<const TableRefAst*>* right_set,
-                                JoinType on_join_type) -> bool {
+                                JoinType on_join_type, bool on_asof) -> bool {
+      auto allow_on_const = [&](size_t leaf_idx) -> bool {
+        if (is_where) return leaves[leaf_idx].receives_where;
+        const bool in_left = left_set && left_set->contains(leaves[leaf_idx].ref);
+        const bool in_right = right_set && right_set->contains(leaves[leaf_idx].ref);
+        switch (on_join_type) {
+          case JoinType::Inner:
+          case JoinType::Cross:
+          case JoinType::LeftSemi:
+          case JoinType::RightSemi:
+            return in_left || in_right;
+          case JoinType::Left:
+          case JoinType::LeftAnti:
+            return in_right;
+          case JoinType::Right:
+          case JoinType::RightAnti:
+            return in_left;
+          case JoinType::Full:
+            return false;
+        }
+        return false;
+      };
       if (conj.kind == ExprKind::Binary && conj.text == "=" && conj.args.size() == 2) {
-        const auto lhs = match_col(conj.args[0]);
-        const auto rhs = match_col(conj.args[1]);
+        const auto lhs = match_col(conj.args[0], left_set, right_set, is_where);
+        const auto rhs = match_col(conj.args[1], left_set, right_set, is_where);
         const auto lhs_text = ExtractConstText(st, conj.args[0]);
         const auto rhs_text = ExtractConstText(st, conj.args[1]);
         auto apply_const = [&](const MatchedCol& mc, const std::string& val) -> bool {
-          if (require_where_target && !leaves[mc.leaf_idx].receives_where) return false;
-          if (on_join_type == JoinType::Left && left_set && left_set->contains(leaves[mc.leaf_idx].ref)) return false;
-          if (on_join_type == JoinType::Right && right_set && right_set->contains(leaves[mc.leaf_idx].ref)) return false;
+          if (is_where && leaves[mc.leaf_idx].receives_where) where_null_rejected[mc.leaf_idx] = true;
+          if (!allow_on_const(mc.leaf_idx)) return false;
           auto& h = hints[mc.leaf_idx];
           if (mc.col == InfoSchemaCol::Catalog) {
             IntersectCatalogHint(h, {val}, mc.lowered);
@@ -3832,33 +3943,80 @@ struct InfoSchemaHintsScope {
         if (lhs && rhs_text) return apply_const(*lhs, *rhs_text);
         if (rhs && lhs_text) return apply_const(*rhs, *lhs_text);
         if (lhs && rhs && !lhs->lowered && !rhs->lowered && lhs->col == rhs->col && lhs->leaf_idx != rhs->leaf_idx) {
-          if (on_join_type == JoinType::Left && left_set && right_set) {
+          if (is_where) {
+            if (leaves[lhs->leaf_idx].receives_where && leaves[rhs->leaf_idx].receives_where) {
+              where_null_rejected[lhs->leaf_idx] = true;
+              where_null_rejected[rhs->leaf_idx] = true;
+            }
+            if (leaves[rhs->leaf_idx].receives_where) eq_edges.push_back({lhs->leaf_idx, rhs->leaf_idx, lhs->col});
+            if (leaves[lhs->leaf_idx].receives_where) eq_edges.push_back({rhs->leaf_idx, lhs->leaf_idx, lhs->col});
+          } else if (left_set && right_set) {
             const bool l_in_left = left_set->contains(leaves[lhs->leaf_idx].ref);
             const bool r_in_right = right_set->contains(leaves[rhs->leaf_idx].ref);
             const bool r_in_left = left_set->contains(leaves[rhs->leaf_idx].ref);
             const bool l_in_right = right_set->contains(leaves[lhs->leaf_idx].ref);
-            if (l_in_left && r_in_right) eq_edges.push_back({lhs->leaf_idx, rhs->leaf_idx, lhs->col});
-            else if (r_in_left && l_in_right) eq_edges.push_back({rhs->leaf_idx, lhs->leaf_idx, lhs->col});
-          } else if (on_join_type == JoinType::Right && left_set && right_set) {
-            const bool l_in_left = left_set->contains(leaves[lhs->leaf_idx].ref);
-            const bool r_in_right = right_set->contains(leaves[rhs->leaf_idx].ref);
-            const bool r_in_left = left_set->contains(leaves[rhs->leaf_idx].ref);
-            const bool l_in_right = right_set->contains(leaves[lhs->leaf_idx].ref);
-            if (r_in_right && l_in_left) eq_edges.push_back({rhs->leaf_idx, lhs->leaf_idx, lhs->col});
-            else if (l_in_right && r_in_left) eq_edges.push_back({lhs->leaf_idx, rhs->leaf_idx, lhs->col});
-          } else {
-            eq_edges.push_back({lhs->leaf_idx, rhs->leaf_idx, lhs->col});
-            eq_edges.push_back({rhs->leaf_idx, lhs->leaf_idx, lhs->col});
+            const bool cross = (l_in_left && r_in_right) || (r_in_left && l_in_right);
+            if (!cross) {
+              if (allow_on_const(rhs->leaf_idx)) eq_edges.push_back({lhs->leaf_idx, rhs->leaf_idx, lhs->col});
+              if (allow_on_const(lhs->leaf_idx)) eq_edges.push_back({rhs->leaf_idx, lhs->leaf_idx, lhs->col});
+              return false;
+            }
+            const size_t left_leaf = l_in_left ? lhs->leaf_idx : rhs->leaf_idx;
+            const size_t right_leaf = l_in_left ? rhs->leaf_idx : lhs->leaf_idx;
+            auto any_where_rejected = [&](const std::unordered_set<const TableRefAst*>& set) {
+              for (size_t i = 0; i < leaves.size(); ++i) {
+                if (where_null_rejected[i] && set.contains(leaves[i].ref)) return true;
+              }
+              return false;
+            };
+            const bool left_rejected = any_where_rejected(*left_set);
+            const bool right_rejected = any_where_rejected(*right_set);
+            bool prop_l_to_r = false;
+            bool prop_r_to_l = false;
+            switch (on_join_type) {
+              case JoinType::Inner:
+              case JoinType::Cross:
+                prop_l_to_r = true;
+                prop_r_to_l = !on_asof;
+                break;
+              case JoinType::Left:
+                prop_l_to_r = true;
+                prop_r_to_l = !on_asof && right_rejected;
+                break;
+              case JoinType::Right:
+                prop_r_to_l = true;
+                prop_l_to_r = left_rejected;
+                break;
+              case JoinType::Full:
+                prop_l_to_r = left_rejected;
+                prop_r_to_l = right_rejected;
+                break;
+              case JoinType::LeftSemi:
+                prop_l_to_r = true;
+                prop_r_to_l = !on_asof;
+                break;
+              case JoinType::LeftAnti:
+                prop_l_to_r = true;
+                break;
+              case JoinType::RightSemi:
+                prop_r_to_l = true;
+                prop_l_to_r = true;
+                break;
+              case JoinType::RightAnti:
+                prop_r_to_l = true;
+                break;
+            }
+            if (prop_l_to_r) eq_edges.push_back({left_leaf, right_leaf, lhs->col});
+            if (prop_r_to_l) eq_edges.push_back({right_leaf, left_leaf, lhs->col});
           }
         }
         return false;
       }
       if (conj.kind == ExprKind::InList && !conj.flag && !conj.args.empty()) {
-        const auto lhs = match_col(conj.args[0]);
+        const auto lhs = match_col(conj.args[0], left_set, right_set, is_where);
         if (!lhs || lhs->col != InfoSchemaCol::Catalog) return false;
-        if (require_where_target && !leaves[lhs->leaf_idx].receives_where) return false;
-        if (on_join_type == JoinType::Left && left_set && left_set->contains(leaves[lhs->leaf_idx].ref)) return false;
-        if (on_join_type == JoinType::Right && right_set && right_set->contains(leaves[lhs->leaf_idx].ref)) return false;
+        if (is_where && leaves[lhs->leaf_idx].receives_where) where_null_rejected[lhs->leaf_idx] = true;
+        if (!allow_on_const(lhs->leaf_idx)) return false;
         std::vector<std::string> vals;
         for (size_t i = 1; i < conj.args.size(); ++i) {
           if (IsNullLiteralOrParam(st, conj.args[i])) continue;
@@ -3877,25 +4035,18 @@ struct InfoSchemaHintsScope {
       std::vector<const ExprAst*> wcs;
       SplitConjuncts(*sel.where, wcs);
       for (const ExprAst* c : wcs) {
-        if (!process_conjunct(*c, /*require_where_target=*/true, nullptr, nullptr, JoinType::Inner)) {
+        if (!process_conjunct(*c, /*is_where=*/true, nullptr, nullptr, JoinType::Inner, false)) {
           all_where_exact = false;
         }
       }
     }
     for (const auto& oc : on_clauses) {
-      const auto left_set = (oc.join_type == JoinType::Left || oc.join_type == JoinType::Right)
-                                ? collect_subtree(oc.left_root)
-                                : std::unordered_set<const TableRefAst*>{};
-      const auto right_set = (oc.join_type == JoinType::Left || oc.join_type == JoinType::Right)
-                                 ? collect_subtree(oc.right_root)
-                                 : std::unordered_set<const TableRefAst*>{};
+      const auto left_set = collect_visible_subtree(oc.left_root);
+      const auto right_set = collect_visible_subtree(oc.right_root);
       std::vector<const ExprAst*> ocs;
       SplitConjuncts(*oc.expr, ocs);
       for (const ExprAst* c : ocs) {
-        (void)process_conjunct(*c, /*require_where_target=*/false,
-                               left_set.empty() ? nullptr : &left_set,
-                               right_set.empty() ? nullptr : &right_set,
-                               oc.join_type);
+        (void)process_conjunct(*c, /*is_where=*/false, &left_set, &right_set, oc.join_type, oc.asof);
       }
     }
 
@@ -5867,7 +6018,7 @@ Table BuildShowTables(PlannerState& st, const ShowTablesAst& show) {
   if (!show.scope_second.empty()) {
     if (folded_first == folded_default) return format_local(show.scope_second);
     if (!st.catalog.only_listed) {
-      if (auto entry = st.catalog.FindHostEntry(show.scope_first)) {
+      if (auto entry = HostEntryOfName(st, show.scope_first, show.scope_first, show.pos); entry && entry->catalog) {
         return list_host(entry, show.scope_second);
       }
     }
@@ -5876,7 +6027,7 @@ Table BuildShowTables(PlannerState& st, const ShowTablesAst& show) {
 
   if (folded_first == folded_default) return format_local(std::nullopt);
   if (!st.catalog.only_listed) {
-    if (auto entry = st.catalog.FindHostEntry(show.scope_first)) {
+    if (auto entry = HostEntryOfName(st, show.scope_first, show.scope_first, show.pos); entry && entry->catalog) {
       return list_host(entry, std::nullopt);
     }
   }
@@ -7138,6 +7289,7 @@ InferencePassResult RunInferencePass(StatementState& statement, const Session& s
   out.candidates.resize(stmt.param_count);
   PlannerState st{session, statement, tables, params};
   st.ends_at_unknown = true;
+  st.inferring_types = true;
   st.table_resolver = resolver;
   if (params.empty()) {
     st.inferred_params = &out.candidates;

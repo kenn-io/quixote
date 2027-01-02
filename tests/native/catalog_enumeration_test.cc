@@ -57,6 +57,7 @@ class EnumerableCatalog : public Catalog {
   std::atomic<int> emitted_batches = 0;
   size_t batch_size = 2;
   bool use_transactions = true;
+  bool allow_resolve = false;
   std::function<void(const BindContext&, const std::string&)> on_list;
   std::function<void()> after_list_tables;
 
@@ -129,8 +130,9 @@ class EnumerableCatalog : public Catalog {
                std::vector<TableDef> tables)
         : owner_(owner), version_(version), schemas_(std::move(schemas)), tables_(std::move(tables)) {}
 
-    std::optional<Query> ResolveTable(const BindContext&, const TableName&) override {
+    std::optional<Query> ResolveTable(const BindContext& ctx, const TableName&) override {
       ++owner_.resolve_calls;
+      if (owner_.allow_resolve) return ctx.session().Sql("SELECT 1 AS x");
       throw EngineError(ErrorCode::Internal, "ResolveTable must not be called during metadata discovery");
     }
     void ListSchemas(const BindContext& ctx, const CatalogListFilter& filter,
@@ -382,6 +384,7 @@ void FilterRoutingAndOfflineIsolation() {
 
   // 5. Bound parameter routing ($1 = 'lake', $2 = 'sales') and type inference without calling failing.
   {
+    const int begins_before = lake->begin_calls.load();
     auto parsed = sql::ParseStatement(
         "SELECT table_name FROM information_schema.tables WHERE table_catalog = $1 AND table_schema = $2");
     std::vector<sql::BoundParam> inferred(2);
@@ -389,7 +392,17 @@ void FilterRoutingAndOfflineIsolation() {
     CHECK(inferred[0].type == Type::Utf8);
     CHECK(inferred[1].type == Type::Utf8);
     CHECK(failing->calls == 0);
-    CHECK(lake->begin_calls == 0 || lake->TakeCalls().empty());
+    CHECK(lake->begin_calls.load() == begins_before);
+    CHECK(lake->TakeCalls().empty());
+
+    // Stopped inference retry on invalid SQL must also never contact external catalogs.
+    auto bad_parsed = sql::ParseStatement(
+        "SELECT no_such_col FROM information_schema.tables WHERE table_catalog = $1");
+    std::vector<sql::BoundParam> bad_inferred(1);
+    sql::InferNullTypes(session, bad_parsed, {true}, bad_inferred);
+    CHECK(failing->calls == 0);
+    CHECK(lake->begin_calls.load() == begins_before);
+    CHECK(lake->TakeCalls().empty());
 
     auto tbl = session.Execute(
         "SELECT table_name FROM information_schema.tables "
@@ -714,6 +727,218 @@ void RejectInvalidUtf8AndCycles() {
   CHECK(msg.find("cyclic catalog listing") != std::string::npos);
 }
 
+void UnicodeCaseAndJoinRoutingEdgeCases() {
+  auto rt = MakeTestRuntime({2, 2, 64 << 20});
+  Session session(rt, 16 << 20);
+  auto ecole = std::make_shared<EnumerableCatalog>();
+  Schema one_col{{{"c1", Type::Int64, false, {}}}, {}};
+  Schema two_cols{{{"c1", Type::Int64, false, {}}, {"c2", Type::Int64, false, {}}}, {}};
+  ecole->SetSnapshot(
+      1, {"Sales", "sales"},
+      {
+          {"Sales", "A", CatalogObjectKind::Table, false, std::nullopt, one_col},
+          {"sales", "B", CatalogObjectKind::Table, false, std::nullopt, two_cols},
+      });
+  auto failing = std::make_shared<FailingCatalog>();
+  session.RegisterCatalog("École", ecole);
+  session.RegisterCatalog("Ä", ecole);
+  session.RegisterCatalog("failing", failing);
+
+  // 1. Unicode lower(table_catalog) equality and IN routing find 'École' and 'Ä' without calling failing.
+  {
+    auto t1 = session.Execute(
+        "SELECT table_name FROM information_schema.tables "
+        "WHERE lower(table_catalog) = 'école' ORDER BY table_name").table.value();
+    CHECK(Strings(t1, 0) == (std::vector<std::string>{"A", "B"}));
+    auto t1_umlaut = session.Execute(
+        "SELECT table_name FROM information_schema.tables "
+        "WHERE lower(table_catalog) = 'ä' ORDER BY table_name").table.value();
+    CHECK(Strings(t1_umlaut, 0) == (std::vector<std::string>{"A", "B"}));
+    auto t2 = session.Execute(
+        "SELECT table_name FROM information_schema.tables "
+        "WHERE lower(table_catalog) IN ('école', 'ä') ORDER BY table_catalog, table_name").table.value();
+    CHECK(Strings(t2, 0) == (std::vector<std::string>{"A", "B", "A", "B"}));
+    auto t3 = session.Execute(
+        "SELECT table_name FROM information_schema.tables "
+        "WHERE lower(table_catalog) = 'ÉCOLE'").table.value();
+    CHECK(t3.num_rows() == 0);
+    CHECK(failing->calls == 0);
+  }
+
+  // 2. Unfiltered schemata preserves external schemas differing only in case ('Sales' and 'sales').
+  {
+    auto sch = session.Execute(
+        "SELECT schema_name FROM information_schema.schemata "
+        "WHERE catalog_name = 'École' ORDER BY schema_name").table.value();
+    CHECK(Strings(sch, 0) == (std::vector<std::string>{"Sales", "sales"}));
+    CHECK(failing->calls == 0);
+  }
+
+  // 3. ASOF JOIN must not push WHERE filter on the right-hand table before nearest-match selection.
+  {
+    // A has ordinal 1, B has ordinals 1 and 2. For left ordinal 2, B (ordinal 2) is nearest and
+    // must be rejected by WHERE c.table_name = 'A', yielding 0 rows (not falling back to A).
+    auto res = session.Execute(
+        "SELECT c.table_name, c.ordinal_position "
+        "FROM (VALUES ('École', 2)) AS l(cat, ord) "
+        "ASOF JOIN information_schema.columns c "
+        "  ON l.cat = c.table_catalog AND c.table_catalog = 'École' AND l.ord >= c.ordinal_position "
+        "WHERE c.table_name = 'A'").table.value();
+    CHECK(res.num_rows() == 0);
+    // Propagating l.table_catalog = 'École' across ON skips failing while still not pushing WHERE c.table_name = 'A'.
+    auto res2 = session.Execute(
+        "SELECT c.table_name, c.ordinal_position "
+        "FROM information_schema.columns l "
+        "ASOF JOIN information_schema.columns c "
+        "  ON l.table_catalog = c.table_catalog AND l.ordinal_position + 1 >= c.ordinal_position "
+        "WHERE l.table_catalog = 'École' AND l.table_name = 'A' AND c.table_name = 'A'").table.value();
+    CHECK(res2.num_rows() == 0);
+    CHECK(failing->calls == 0);
+  }
+
+  // 4. Unqualified WHERE table_catalog in a multi-table join skips failing and preserves ambiguity errors.
+  {
+    session.Execute("CREATE TABLE tag_map(name VARCHAR, tag VARCHAR)");
+    session.Execute("INSERT INTO tag_map VALUES ('A', 'alpha'), ('B', 'beta')");
+    auto res = session.Execute(
+        "SELECT table_name, tag FROM information_schema.tables "
+        "JOIN tag_map ON table_name = name "
+        "WHERE table_catalog = 'École' ORDER BY table_name").table.value();
+    CHECK(Strings(res, 0) == (std::vector<std::string>{"A", "B"}));
+    CHECK(Strings(res, 1) == (std::vector<std::string>{"alpha", "beta"}));
+    CHECK(failing->calls == 0);
+
+    session.Execute("CREATE TABLE dup_cat(table_catalog VARCHAR)");
+    session.Execute("INSERT INTO dup_cat VALUES ('École')");
+    const auto ambig = ExpectError([&] {
+      (void)session.Execute(
+          "SELECT table_name FROM information_schema.tables "
+          "JOIN dup_cat ON true WHERE table_catalog = 'École'");
+    }, ErrorCode::Invalid);
+    CHECK(ambig.find("ambiguous") != std::string::npos);
+  }
+
+  // 5. Semi/anti joins and null-rejecting WHERE on nullable outer-join inputs skip failing.
+  {
+    auto semi = session.Execute(
+        "SELECT t.table_name FROM information_schema.tables t "
+        "LEFT SEMI JOIN information_schema.columns c "
+        "  ON t.table_catalog = c.table_catalog AND t.table_name = c.table_name "
+        "WHERE t.table_catalog = 'École' ORDER BY t.table_name").table.value();
+    CHECK(Strings(semi, 0) == (std::vector<std::string>{"A", "B"}));
+
+    auto anti = session.Execute(
+        "SELECT t.table_name FROM information_schema.tables t "
+        "LEFT ANTI JOIN information_schema.columns c "
+        "  ON t.table_catalog = c.table_catalog AND t.table_name = c.table_name AND c.ordinal_position = 2 "
+        "WHERE t.table_catalog = 'École' ORDER BY t.table_name").table.value();
+    CHECK(Strings(anti, 0) == (std::vector<std::string>{"A"}));
+
+    auto rsemi = session.Execute(
+        "SELECT c.table_name FROM information_schema.tables t "
+        "RIGHT SEMI JOIN information_schema.columns c "
+        "  ON t.table_catalog = c.table_catalog AND t.table_name = c.table_name "
+        "WHERE c.table_catalog = 'École' AND c.ordinal_position = 2").table.value();
+    CHECK(Strings(rsemi, 0) == (std::vector<std::string>{"B"}));
+
+    auto ljoin_null_rej = session.Execute(
+        "SELECT t.table_name, c.column_name FROM information_schema.tables t "
+        "LEFT JOIN information_schema.columns c "
+        "  ON t.table_catalog = c.table_catalog AND t.table_name = c.table_name "
+        "WHERE c.table_catalog = 'École' AND c.ordinal_position = 2").table.value();
+    CHECK(Strings(ljoin_null_rej, 0) == (std::vector<std::string>{"B"}));
+    CHECK(Strings(ljoin_null_rej, 1) == (std::vector<std::string>{"c2"}));
+
+    auto fjoin_null_rej = session.Execute(
+        "SELECT t.table_name FROM information_schema.tables t "
+        "FULL JOIN information_schema.columns c "
+        "  ON t.table_catalog = c.table_catalog AND t.table_name = c.table_name "
+        "WHERE t.table_catalog = 'École' AND c.ordinal_position = 2").table.value();
+    CHECK(Strings(fjoin_null_rej, 0) == (std::vector<std::string>{"B"}));
+    CHECK(failing->calls == 0);
+  }
+}
+
+void NestedRetainedCatalogReplacement() {
+  auto rt = MakeTestRuntime({2, 2, 64 << 20});
+  Session session(rt, 16 << 20);
+
+  // Case A: Transactional listing catalog replaced by a non-listing catalog during ResolveTable.
+  // Nested information_schema.tables and SHOW TABLES must still see the retained transactional catalog.
+  auto retained = std::make_shared<EnumerableCatalog>();
+  retained->allow_resolve = true;
+  retained->SetSnapshot(1, {"sales"}, SampleLakeTables());
+  auto replacement = std::make_shared<OfflineCatalog>();
+  struct TriggerCatalog : Catalog {
+    Session* session = nullptr;
+    std::shared_ptr<Catalog> replacement;
+    std::vector<std::string> nested_info_tables;
+    std::vector<std::string> nested_show_tables;
+    std::optional<Query> ResolveTable(const BindContext& ctx, const TableName&) override {
+      session->RegisterCatalog("lake", replacement);
+      auto t1 = ctx.session().Sql(
+          "SELECT table_name FROM information_schema.tables "
+          "WHERE table_catalog = 'lake' AND table_schema = 'sales' ORDER BY table_name").Collect();
+      nested_info_tables = Strings(t1, 0);
+      auto t2 = ctx.session().Sql("SHOW TABLES FROM lake.sales").Collect();
+      nested_show_tables = Strings(t2, 2);
+      return ctx.session().Sql("SELECT 1 AS x");
+    }
+  };
+  auto trigger = std::make_shared<TriggerCatalog>();
+  trigger->session = &session;
+  trigger->replacement = replacement;
+  session.RegisterCatalog("lake", retained);
+  session.RegisterCatalog("trig", trigger);
+
+  // Reference lake.sales.orders first so the statement retains `retained`'s transaction,
+  // then resolve trig.main.go which replaces `lake` with a non-listing OfflineCatalog.
+  auto q = session.Execute("SELECT count(*) FROM lake.sales.orders, trig.main.go").table.value();
+  CHECK(q.num_rows() == 1);
+  CHECK(trigger->nested_info_tables == (std::vector<std::string>{"orders", "summary"}));
+  CHECK(trigger->nested_show_tables == (std::vector<std::string>{"orders", "summary"}));
+  CHECK(replacement->calls == 0);
+
+  // Case B: Non-listing transactional catalog replaced by a listing catalog during ResolveTable.
+  // Nested information_schema.tables must NOT call listing on the retained non-listing transaction.
+  struct NonListingTxCatalog : Catalog {
+    struct Tx : CatalogTransaction {
+      std::optional<Query> ResolveTable(const BindContext& ctx, const TableName&) override {
+        return ctx.session().Sql("SELECT 1 AS x");
+      }
+    };
+    std::shared_ptr<CatalogTransaction> BeginStatement(const BindContext&) override {
+      return std::make_shared<Tx>();
+    }
+    std::optional<Query> ResolveTable(const BindContext& ctx, const TableName&) override {
+      return ctx.session().Sql("SELECT 1 AS x");
+    }
+  };
+  auto non_listing = std::make_shared<NonListingTxCatalog>();
+  auto new_listing = std::make_shared<EnumerableCatalog>();
+  new_listing->SetSnapshot(1, {"sales"}, SampleLakeTables());
+  struct TriggerB : Catalog {
+    Session* session = nullptr;
+    std::shared_ptr<Catalog> replacement;
+    int64_t nested_rows = -1;
+    std::optional<Query> ResolveTable(const BindContext& ctx, const TableName&) override {
+      session->RegisterCatalog("nl", replacement);
+      auto t = ctx.session().Sql(
+          "SELECT table_name FROM information_schema.tables WHERE table_catalog = 'nl'").Collect();
+      nested_rows = t.num_rows();
+      return ctx.session().Sql("SELECT 1 AS x");
+    }
+  };
+  auto trig_b = std::make_shared<TriggerB>();
+  trig_b->session = &session;
+  trig_b->replacement = new_listing;
+  session.RegisterCatalog("nl", non_listing);
+  session.RegisterCatalog("trig_b", trig_b);
+  (void)session.Execute("SELECT count(*) FROM nl.main.t, trig_b.main.go");
+  CHECK(trig_b->nested_rows == 0);
+  CHECK(new_listing->begin_calls == 0);
+}
+
 #ifdef QUIXOTE_TEST_ADBC
 struct AdbcCol {
   std::string name;
@@ -913,6 +1138,52 @@ void AdbcGetObjectsDiscovery() {
     CHECK(calls[1].method == "columns" && calls[1].schema == std::optional<std::string>{"sales"} &&
           calls[1].table == std::optional<std::string>{"orders"});
   }
+
+  // 5. Catalog aliases share one BeginStatement snapshot in GetObjects and return consistent metadata.
+  {
+    auto shared = std::make_shared<EnumerableCatalog>();
+    shared->SetSnapshot(1, {"sales"}, SampleLakeTables());
+    bool mutated = false;
+    shared->on_list = [&](const BindContext&, const std::string& method) {
+      if (!mutated && method == "schemas") {
+        mutated = true;
+        shared->SetSnapshot(2, {"mutated"}, {});
+      }
+    };
+    Session alias_session(rt, 16 << 20);
+    alias_session.RegisterCatalog("alias_a", shared);
+    alias_session.RegisterCatalog("alias_b", shared);
+    adbc::ObjectFilter f;
+    f.depth = ADBC_OBJECT_DEPTH_TABLES;
+    f.catalog = "alias_%";
+    auto cats = RunGetObjects(alias_session, f);
+    CHECK(cats.size() == 2);
+    CHECK(cats[0].name == "alias_a" && cats[0].schemas.size() == 2 &&
+          cats[0].schemas[0].name == "archive" && cats[0].schemas[1].name == "sales");
+    CHECK(cats[1].name == "alias_b" && cats[1].schemas.size() == 2 &&
+          cats[1].schemas[0].name == "archive" && cats[1].schemas[1].name == "sales");
+    CHECK(shared->begin_calls == 1);
+  }
+
+  // 6. Cancelled GetObjects leaves output ArrowArrayStream untouched (release == nullptr).
+  {
+    ArrowArrayStream out{};
+    adbc::ObjectFilter f;
+    f.depth = ADBC_OBJECT_DEPTH_ALL;
+    f.catalog = "lake";
+    bool cancelled = false;
+    (void)ExpectError([&] {
+      adbc::GetObjects(session, f, &out, [&] {
+        // Trigger cancellation during listing/serialization.
+        if (!cancelled) {
+          cancelled = true;
+          return false;
+        }
+        return true;
+      });
+    }, ErrorCode::Cancelled);
+    CHECK(out.release == nullptr);
+  }
 }
 #endif
 
@@ -925,6 +1196,8 @@ int main() {
   ShowTablesScopingAndLocalPreservation();
   CancelPendingListing();
   RejectInvalidUtf8AndCycles();
+  UnicodeCaseAndJoinRoutingEdgeCases();
+  NestedRetainedCatalogReplacement();
 #ifdef QUIXOTE_TEST_ADBC
   AdbcGetObjectsDiscovery();
 #endif

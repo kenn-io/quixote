@@ -411,6 +411,8 @@ struct PlannerState {
   // Optional parameter type inference sink (non-null only during InferParameterTypes).
   // Records every distinct candidate constraint type seen for each parameter in encounter order.
   std::vector<std::vector<Type>>* inferred_params = nullptr;
+  // True across every pass of RunInferencePass, including bound-placeholder retries.
+  bool inferring_types = false;
   // Already-bound parameters supplied during partial inference (e.g. non-null columns
   // alongside Arrow NULL columns in ADBC, so bound read_parquet(?) paths can resolve schemas).
   const std::vector<std::optional<BoundParam>>* known_params = nullptr;
