@@ -101,6 +101,10 @@ def test_like_with_an_escape_character_and_a_constant_pattern(query):
 
     for pattern in ["h!%%", "h%", "%!_", "plain", "!!", "%" * 999 + "!_", "_%" * 499 + "!%", "%" * 1200 + "!_"]:
         assert rows(pattern) == rows(qe.lit(pattern).concat("")), pattern[:20]
+    # Patterns in one query are not taken for the same expression.
+    several = ["h!%%", "%o!%", "hello!%", "%l_"]
+    together = query.select(*(s.like(pattern, escape="!").alias(f"r{i}") for i, pattern in enumerate(several))).collect().rows()
+    assert together == list(zip(*([row[0] for row in rows(pattern)] for pattern in several)))
     for pattern in ("a!", qe.lit("a!").concat("")):
         with pytest.raises(ValueError, match="incomplete ESCAPE"):
             rows(pattern)

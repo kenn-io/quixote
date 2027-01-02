@@ -1349,8 +1349,8 @@ void UseConstantPattern(const ExprNode& node, BoundExpr& like) {
     SimplifyLike(like);
   } else {
     like.op = Op::RegexpLike;
-    like.text.clear();
-    like.regex = CompileRegex(LikeToRegex(pattern.name, node.name[0], false));
+    like.text = LikeToRegex(pattern.name, node.name[0], false);  // It also tells two patterns in one query apart.
+    like.regex = CompileRegex(like.text);
   }
 }
 
