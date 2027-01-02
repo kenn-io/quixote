@@ -1266,12 +1266,12 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
   }
 
   // The same for the sets of distinct aggregates. One of them comes back as a table with nothing else beside it.
-  void ChooseSetFiles() {
+  void ChooseSetFiles(const QueryState& query) {
     auto& spill = *spill_;
     const auto tuples = static_cast<double>(distinct_->WorkToFinish().tuples);
     const auto read = static_cast<double>(std::accumulate(spill.grouped_rows.begin(), spill.grouped_rows.end(), uint64_t{0}));
     if (tuples < 1 || read < 1 || !input_rows_known_) return;
-    const auto expected = ExpectedDifferent(distinct_->DifferentShare() * tuples / static_cast<double>(distinct_->num_operands()), read, static_cast<double>(input_rows_));
+    const auto expected = ExpectedDifferent(distinct_->DifferentShare([&] { return query.IsTerminal(); }) * tuples / static_cast<double>(distinct_->num_operands()), read, static_cast<double>(input_rows_));
     // A number has 24 bytes there with its slots, and a pair about as much, or twice that in a table that has just doubled. With texts
     // it is what they take now.
     const auto bytes = has_variable_groups_ ? static_cast<double>(spill.memory.size()) / tuples : 48.0;
@@ -1289,9 +1289,9 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
   // Before the first group goes to disk: into how many files. If the groups of a file do not fit into a table later, the
   // file is read, divided and written once more by a single context. The files are about as large as each other, so a
   // little less memory can be the difference between none of them and all.
-  void ChooseSpillFiles() {
+  void ChooseSpillFiles(const QueryState& query) {
     auto& spill = *spill_;
-    if (distinct_) ChooseSetFiles();
+    if (distinct_) ChooseSetFiles(query);
     // Without keys only the sets of distinct values go to disk. The numeric partitions have divided their groups already.
     if (groups_.empty() || !spill.numeric.empty()) return;
     auto& sample = spill.sample;
@@ -1423,7 +1423,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
         if (spill_->phase != GroupSpill::Phase::Input) {
           scan_work.read_bytes = 0;
           if (active_) return InvokeResult::Waiting;
-          if (!std::exchange(spill_->files_chosen, true)) ChooseSpillFiles();
+          if (!std::exchange(spill_->files_chosen, true)) ChooseSpillFiles(query);
           if (spill_->phase == GroupSpill::Phase::Flush && radix_)
             return RadixSpillStep(query, index, lock);
           if (spill_->phase == GroupSpill::Phase::Flush && spill_->parallel_flush &&

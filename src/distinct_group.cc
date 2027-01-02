@@ -2170,7 +2170,46 @@ uint64_t DistinctState::GroupCount(bool rough, const std::function<bool()>& stop
   return groups * each;
 }
 
-double DistinctState::DifferentShare() const {
+namespace {
+// Counts how many of some hashes are different. It takes all with the same first bits and leaves out the others, so that there are never too many.
+// Equal ones are then all among them, or none is.
+class DifferentHashes {
+ public:
+  explicit DifferentHashes(std::pmr::memory_resource* resource) : slots_(kSlots, resource), before_(kSlots, resource) {}
+  void Add(uint64_t hash) {
+    hash = MixDistinctHash64(hash);
+    Put(hash, 1);
+  }
+  double Share() const { return all_ ? static_cast<double>(different_) / static_cast<double>(all_) : 1; }
+
+ private:
+  static constexpr size_t kSlots = 4096;
+  struct Slot { uint64_t hash = 0, count = 0; };
+  void Put(uint64_t hash, uint64_t count) {
+    if (bits_ && hash >> (64 - bits_)) return;
+    auto at = hash & (kSlots - 1);
+    while (slots_[at].count && slots_[at].hash != hash) at = (at + 1) & (kSlots - 1);
+    const bool fresh = !slots_[at].count;
+    slots_[at].hash = hash;
+    slots_[at].count += count;
+    all_ += count;
+    if (!fresh || ++different_ <= kSlots / 2) return;
+    slots_.swap(before_);
+    std::ranges::fill(slots_, Slot{});
+    all_ = different_ = 0;
+    const auto stays = [&](const Slot& slot) { return slot.count && !(slot.hash >> (64 - bits_)); };
+    do ++bits_;
+    while (static_cast<size_t>(std::ranges::count_if(before_, stays)) > kSlots / 2);
+    for (const auto& slot : before_) if (stays(slot)) Put(slot.hash, slot.count);
+  }
+  std::pmr::vector<Slot> slots_, before_;
+  int bits_ = 0;
+  uint64_t all_ = 0, different_ = 0;
+};
+}  // namespace
+
+double DistinctState::DifferentShare(const std::function<bool()>& stop) const {
+  using Kind = DistinctParts::Kind;
   double sum = 0;
   for (size_t d = 0; d < operands_.size(); ++d) {
     const auto& op = operands_[d];
@@ -2178,31 +2217,40 @@ double DistinctState::DifferentShare() const {
       sum += 1;
       continue;
     }
-    uint64_t all = op.parts ? op.parts->RowCount() : 0;
-    for (const auto& w : workers_) if (const auto& local = w.ops[d].local) all += local->size();
-    // Equal tuples have equal hashes. So all of them are among those that count here, or none is.
-    constexpr uint64_t kMost = 4096;
-    const auto bits = std::bit_width(all / kMost);
-    std::vector<uint64_t> some;
-    const auto add = [&](uint64_t hash) {
-      hash = MixDistinctHash64(hash);
-      if (!bits || !(hash >> (64 - bits))) some.push_back(hash);
+    std::optional<DifferentHashes> hashes;
+    try {
+      hashes.emplace(table_resource_);
+    } catch (const EngineError& error) {
+      if (error.code() != ErrorCode::ResourceLimit) throw;
+      return 1;
+    }
+    const auto pair = [](bool has_key, int64_t key, int64_t value) {
+      return has_key ? MixDistinctHash64(static_cast<uint64_t>(key)) * 3 + static_cast<uint64_t>(value) : MixDistinctHash64(static_cast<uint64_t>(value)) * 5;
     };
-    const auto pair = [](int64_t key, int64_t value) { return MixDistinctHash64(static_cast<uint64_t>(key)) * 3 + static_cast<uint64_t>(value); };
-    const auto kind = *op.layout.kind;
-    for (const auto& w : workers_)
-      if (const auto& local = w.ops[d].local)
-        for (size_t i = 0; i < local->size(); ++i)
-          add(kind == DistinctParts::Kind::Text ? local->strings().HashOf(i) : kind == DistinctParts::Kind::Pair ? pair(local->KeyAt(2 * i), local->KeyAt(2 * i + 1)) : static_cast<uint64_t>(local->KeyAt(i)));
+    // The first partitions are enough once they have so many rows. Until then most are in the sets of the contexts.
+    constexpr uint64_t kEnough = 1 << 16, kFew = 4096;
+    uint64_t rows_there = 0;
+    size_t partitions = 0;
+    while (op.parts && partitions < op.parts->partitions_with_key() && rows_there < kEnough) rows_there += op.parts->KeptRows(partitions) + op.parts->WaitingRows(partitions), ++partitions;
+    if (op.parts && rows_there < kEnough) partitions = op.parts->partitions();
+    if (rows_there < kFew)
+      for (const auto& w : workers_)
+        if (const auto& local = w.ops[d].local) {
+          const auto tuples = local->From(0);
+          for (size_t i = 0; i < local->size(); ++i) {
+            if (i % kEnough == kEnough - 1 && stop()) return 1;
+            hashes->Add(*op.layout.kind == Kind::Text ? local->strings().HashOf(i) : *op.layout.kind == Kind::Pair ? pair(tuples.ValidAt(i, 0), local->KeyAt(2 * i), local->KeyAt(2 * i + 1)) : static_cast<uint64_t>(local->KeyAt(i)));
+          }
+        }
+    bool stopped = false;
     if (op.parts)
-      op.parts->EachRow([&](const DistinctParts::Rows& rows) {
+      op.parts->EachRow(partitions, [&](const DistinctParts::Rows& rows) {
+        if (stopped || (stopped = stop())) return;
         for (size_t i = 0; i < rows.count; ++i)
-          add(kind == DistinctParts::Kind::Text ? rows.texts()[i].hash : kind == DistinctParts::Kind::Pair ? pair(rows.words[2 * i], rows.words[2 * i + 1]) : static_cast<uint64_t>(rows.words[i]));
+          hashes->Add(*op.layout.kind == Kind::Text ? rows.texts()[i].hash : *op.layout.kind == Kind::Pair ? pair(!rows.without_key, rows.words[2 * i], rows.words[2 * i + 1]) : static_cast<uint64_t>(rows.words[i]));
       });
-    std::ranges::sort(some);
-    const auto count = some.size();
-    some.erase(std::ranges::unique(some).begin(), some.end());
-    sum += count ? static_cast<double>(some.size()) / static_cast<double>(count) : 1;
+    if (stopped) return 1;
+    sum += hashes->Share();
   }
   return sum / static_cast<double>(operands_.size());
 }

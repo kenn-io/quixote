@@ -590,6 +590,13 @@ void SetsThatRepeatNeedFewFiles() {
     CHECK(rows.WrittenBy("SELECT count(DISTINCT " + value + "), count(*), max(v) FROM t", limit));
     return files.load();
   };
+  // A value under a missing key is another pair than the same one under zero. So nothing repeats here.
+  const auto pairs = [&](const std::string& key) {
+    files = 0;
+    CHECK(rows.WrittenBy("SELECT sum(a), count(*), max(n) FROM (SELECT " + key + " AS k, count(DISTINCT v // 2) AS a, count(*) AS n FROM t GROUP BY k)", 3 << 20));
+    return files.load();
+  };
+  CHECK(pairs("CASE WHEN v % 2 = 1 THEN 0 END") >= pairs("v % 2"));
   const auto few = files_of("repeat('x', 200) || u * u % 1000003 % 20000", 8 << 20), many = files_of("u", 2 << 20);
   if (few != 16 || many <= 16) throw std::runtime_error(std::to_string(few) + " files for texts that repeat, and " + std::to_string(many) + " for numbers that do not");
 }
