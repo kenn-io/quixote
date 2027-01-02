@@ -4,6 +4,7 @@
 #include "array_fixture.h"
 #include "check.h"
 #include "chosen_order.h"
+#include "query.h"
 #include "quixote/query.h"
 #include "quixote/sql.h"
 #include "radix_group.h"
@@ -49,14 +50,31 @@ bool MadePartitions(const std::optional<QueryProfile>& profile) {
   return std::ranges::any_of(profile->spans, [](const TraceSpan& span) { return span.name == "GroupBy.RadixBuild"; });
 }
 
+// Four contexts take their steps in an order that the seed chooses. With threads that run at the same time, one could still look at the order
+// of the keys while the others read the last rows, and then partitions are no use any more.
+struct Steps {
+  Steps() : made(ChosenOrder::Make({4, 1, 512 << 20}, ChosenOrder::Calls::AreSteps)), session(made.first, 384 << 20) {}
+  Table Run(const std::string& sql) {
+    made.second->Seed(seed++);
+    auto query = QueryAccess::StartCollect(session.Sql(sql), {.max_contexts = 4, .profile = true});
+    made.second->RunAll();
+    auto result = query.Finish();
+    made.second->RunAll();
+    return result;
+  }
+  const std::pair<std::shared_ptr<Runtime>, ChosenOrder*> made;
+  Session session;
+  uint64_t seed = 0;
+};
+
 // Groups the first rows, checks each group, and returns whether the grouping made partitions.
-bool Partitions(Session& session, const std::string& from, const Keys& key, int64_t rows = kRows) {
+bool Partitions(Steps& steps, const std::string& from, const Keys& key, int64_t rows = kRows) {
   std::map<Cell, std::pair<int64_t, int64_t>> expected;
   for (int64_t row = 0; row < rows; ++row) {
     auto& [n, sum] = expected[key(row)];
     ++n, sum += row;
   }
-  const auto result = session.Sql("SELECT k, count(*) AS n, sum(v) AS s FROM " + from + " GROUP BY k").Collect({.max_contexts = 4, .profile = true});
+  const auto result = steps.Run("SELECT k, count(*) AS n, sum(v) AS s FROM " + from + " GROUP BY k");
   const auto keys = Values(result, 0), counts = Values(result, 1), sums = Values(result, 2);
   CHECK(keys.size() == expected.size());
   for (size_t i = 0; i < keys.size(); ++i) {
@@ -87,25 +105,26 @@ const std::vector<Case> kCases{
 
 void ATableShowsItsOrder() {
   const FewGroups few;
-  Session session(MakeTestRuntime({4, 1, 512 << 20}), 256 << 20);
+  Steps steps;
+  auto& session = steps.session;
   for (const auto& [name, key, partitions] : kCases)
     for (const auto type : {Type::Int64, Type::Int32}) {
       session.RegisterTable("t", Rows(key, type));
-      if (Partitions(session, "t", key) != partitions) throw std::runtime_error(std::string("a table, ") + name);
+      if (Partitions(steps, "t", key) != partitions) throw std::runtime_error(std::string("a table, ") + name);
     }
   // Of parts that each have all keys, a condition can leave one.
   const auto& each = kCases[4].key;
   session.RegisterTable("t", Rows(each, Type::Int64));
   for (const int64_t left : {1, 3})
-    CHECK(Partitions(session, "t WHERE v < " + std::to_string(left * kBatchRows), each, left * kBatchRows) == (left > 1));
+    CHECK(Partitions(steps, "t WHERE v < " + std::to_string(left * kBatchRows), each, left * kBatchRows) == (left > 1));
   // Without a key in a row nobody can tell anything from it, and the others still show it.
   const Keys with_null = [](int64_t r) { return r % 97 == 0 ? Cell() : Cell(r % (kRows / 2)); };
   session.RegisterTable("t", Rows(with_null, Type::Int64, 0, kRows, true));
-  Partitions(session, "t", with_null);
+  Partitions(steps, "t", with_null);
   // An expression over the key is not looked at, and has the right groups.
   const Keys again = [](int64_t r) { return Cell(r % (kRows / 2)); };
   session.RegisterTable("t", Rows([&](int64_t r) { return Cell(*again(r) - 1); }, Type::Int64));
-  Partitions(session, "(SELECT k + 1 AS k, v FROM t) AS q", again);
+  Partitions(steps, "(SELECT k + 1 AS k, v FROM t) AS q", again);
 }
 
 // 60,000 groups are enough here, so nobody gets to the last rows, on which the condition fails. A look at some rows must not get there either.
@@ -127,10 +146,11 @@ void ALookDoesNotFail() {
 // gets about 80,000 of the 131,072. Keys fall for the first time near the end, where the threads would keep what they have.
 void TheCountOfAllGroupsGoesByItToo() {
   constexpr int64_t rows = 4 * GroupCensus::kFewestContextRows;
-  Session session(MakeTestRuntime({4, 1, 512 << 20}), 384 << 20);
+  Steps steps;
   for (const int64_t groups : {rows, rows / 10 * 9}) {
-    session.Execute("CREATE OR REPLACE TABLE many AS SELECT range % " + std::to_string(groups) + " * 1000003 AS k FROM range(" + std::to_string(rows) + ")");
-    const auto result = session.Sql("SELECT k, count(*) AS n FROM many GROUP BY k").Collect({.max_contexts = 4, .profile = true});
+    Session maker(MakeTestRuntime({2, 1, 512 << 20}), 384 << 20);
+    steps.session.RegisterTable("many", InBatchesOf(kBatchRows, maker.Sql("SELECT range % " + std::to_string(groups) + " * 1000003 AS k FROM range(" + std::to_string(rows) + ")").Collect()));
+    const auto result = steps.Run("SELECT k, count(*) AS n FROM many GROUP BY k");
     CHECK(result.num_rows() == uint64_t(groups));
     const auto keys = Values(result, 0), counts = Values(result, 1);
     for (size_t i = 0; i < keys.size(); ++i) CHECK(*counts[i] == (*keys[i] / 1'000'003 < rows - groups ? 2 : 1));
@@ -143,22 +163,24 @@ void TheCountOfAllGroupsGoesByItToo() {
 void FilesShowTheirOrder() {
   const FewGroups few;
   const auto directory = MakeTestDirectory("quixote-keys-out-of-order");
-  Session session(MakeTestRuntime({4, 1, 512 << 20}), 256 << 20);
+  Steps steps;
+  auto& session = steps.session;
   EnableParquetSql(session);
+  Session writer(MakeTestRuntime({2, 1, 512 << 20}), 256 << 20);
   for (const auto& [name, key, partitions] : kCases)
     for (const int64_t files : {1, 2, 4}) {
       for (int64_t file = 0; file < files; ++file)
-        WriteParquet(session.FromTable(Rows(key, Type::Int64, file * kRows / files, kRows / files)), (directory / (std::to_string(file) + ".parquet")).string(), {.row_group_rows = 8'000, .page_rows = 8'000});
-      if (Partitions(session, "'" + (directory / "*.parquet").string() + "'", key) != partitions) throw std::runtime_error(std::to_string(files) + " files, " + name);
+        WriteParquet(writer.FromTable(Rows(key, Type::Int64, file * kRows / files, kRows / files)), (directory / (std::to_string(file) + ".parquet")).string(), {.row_group_rows = 8'000, .page_rows = 8'000});
+      if (Partitions(steps, "'" + (directory / "*.parquet").string() + "'", key) != partitions) throw std::runtime_error(std::to_string(files) + " files, " + name);
       for (int64_t file = 0; file < files; ++file) CHECK(std::filesystem::remove(directory / (std::to_string(file) + ".parquet")));
     }
   // Of files that each have all keys, a condition can leave one.
   const auto& each = kCases[4].key;
   for (int64_t file = 0; file < 4; ++file)
-    WriteParquet(session.FromTable(Rows(each, Type::Int64, file * kBatchRows, kBatchRows)), (directory / (std::to_string(file) + ".parquet")).string(), {.row_group_rows = 8'000, .page_rows = 8'000});
+    WriteParquet(writer.FromTable(Rows(each, Type::Int64, file * kBatchRows, kBatchRows)), (directory / (std::to_string(file) + ".parquet")).string(), {.row_group_rows = 8'000, .page_rows = 8'000});
   const auto files = "'" + (directory / "*.parquet").string() + "' ";
   for (const int64_t left : {1, 3})
-    CHECK(Partitions(session, files + "WHERE v < " + std::to_string(left * kBatchRows), each, left * kBatchRows) == (left > 1));
+    CHECK(Partitions(steps, files + "WHERE v < " + std::to_string(left * kBatchRows), each, left * kBatchRows) == (left > 1));
   for (int64_t file = 0; file < 4; ++file) CHECK(std::filesystem::remove(directory / (std::to_string(file) + ".parquet")));
   CHECK(std::filesystem::remove(directory));
 }
