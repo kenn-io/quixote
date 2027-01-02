@@ -1,7 +1,8 @@
-"""What scripts/release/daily_queries.py says about the runs of two releases."""
+"""What scripts/release/daily_queries.py says about the runs and the answers of two releases."""
 import importlib.util
 from pathlib import Path
 
+import pyarrow as pa
 import pytest
 
 SCRIPT = Path(__file__).resolve().parents[2] / "scripts/release/daily_queries.py"
@@ -10,34 +11,110 @@ daily_queries = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(daily_queries)
 
 FAILED = "ValueError: no such function"
+ROWS = {"k": [1, 2, 3, 3], "t": ["a", "b", "c", "c"], "x": [0.1, 0.2, None, 0.3]}
 
 
-def measure(old, new, answers=(7, 7)):
-    """With releases that take these times by the clock and the processor, one pair for each try."""
-    releases = object.__new__(daily_queries.Releases)
-    runs = iter([[(20, 20, answers[0]), (20, 20, answers[1])], *([(*a, None), (*b, None)] for a, b in zip(old, new, strict=True))])
-    releases.ask = lambda *case: next(runs)
-    return releases.measure("SELECT 1", "arrow", 1)
-
-
-@pytest.mark.parametrize(("old", "new", "both", "clock"), [
-    ([(20, 20)] * 3, [(30, 30)] * 3, True, True),
-    ([(20, 20)], [(21, 30)], False, False),
-    # One good try is enough, and then it stops.
-    ([(20, 20)] * 2, [(30, 30), (20, 20)], False, False),
-    # A query that waits takes no more processor time.
-    ([(20, 20)] * 3, [(60, 20)] * 3, False, True),
-    ([(20, 20)] * 3, [(60, 60), (60, 20), (60, 60)], False, True),
+@pytest.mark.parametrize(("change", "same"), [
+    ({}, True),
+    ({"k": [1, 2, 2, 3], "t": ["a", "b", "b", "c"], "x": [0.1, 0.2, 0.2, 0.3]}, False),
+    ({"t": ["b", "a", "c", "c"]}, False),
+    ({"t": ["a", "b", "c", "d"]}, False),
+    ({"x": [0.2, 0.1, None, 0.3]}, False),
+    ({"x": [0.1, 0.2, 0.3, 0.3]}, False),
+    # The order of the additions decides the last digits of a sum.
+    ({"x": [0.1, 0.2, None, 0.3 * (1 + 1e-13)]}, True),
+    ({"x": [0.1, 0.2, None, 0.3 * (1 + 1e-7)]}, False),
 ])
-def test_a_case_is_slower_only_in_each_try(old, new, both, clock):
-    times, *found, answers = measure(old, new)
-    assert found == [both, clock] and answers == [7, 7]
-    assert times == [[min(run[k] for run in runs) for k in (0, 1)] for runs in (old, new)]
+def test_rows_are_compared_as_a_whole(change, same):
+    assert daily_queries.same_rows(pa.table(ROWS), pa.table(ROWS | change), ordered=False) == same
 
 
-@pytest.mark.parametrize(("old", "new", "wrong"), [(7, 7, False), (7, 8, True), (FAILED, 7, False), (7, FAILED, True), (FAILED, FAILED, True)])
-def test_another_answer_or_an_error_of_the_new_release_is_wrong(old, new, wrong):
-    assert daily_queries.wrong(old, new) == wrong
+def test_the_order_counts_only_if_the_query_has_one():
+    old, new = pa.table(ROWS), pa.table(ROWS).take([3, 1, 0, 2])
+    assert daily_queries.same_rows(old, new, ordered=False) and not daily_queries.same_rows(old, new, ordered=True)
+
+
+def test_whole_numbers_and_types_are_exact():
+    old = pa.table({"k": [9007199254740993]})
+    assert not daily_queries.same_rows(old, pa.table({"k": [9007199254740992]}), ordered=True)
+    assert not daily_queries.same_rows(old, pa.table({"k": pa.array([9007199254740993], pa.decimal128(38, 0))}), ordered=True)
+    # A text is the same however it comes.
+    texts = pa.table({"t": ["a", "b"]})
+    assert daily_queries.same_rows(texts, pa.table({"t": texts["t"].dictionary_encode()}), ordered=True)
+
+
+class Made(daily_queries.Releases):
+    """Releases with made-up runs. Each is the time by the clock, the processor time, and the number of rows or an error, of both."""
+
+    def __init__(self, runs, same=()):
+        self.runs, self.answers = iter(runs), iter(same)
+
+    def ask(self, sql, source, threads, times):
+        return next(self.runs)
+
+    def same(self, ordered):
+        return next(self.answers, True)
+
+    def close(self):
+        pass
+
+
+def measure(runs, same=(), sql="SELECT k FROM t"):
+    return Made(runs, same).measure(sql, "arrow", 1)
+
+
+def tries(*new, old=(20, 20, 7)):
+    return [(old, (*times, 7)) for times in ((20, 20), *new)]
+
+
+@pytest.mark.parametrize(("new", "both", "clock"), [
+    ([(30, 30)] * 3, True, True),
+    ([(21, 30)], False, False),
+    # One good try is enough, and then it stops.
+    ([(30, 30), (20, 20)], False, False),
+    # A query that waits takes no more processor time.
+    ([(60, 20)] * 3, False, True),
+    ([(60, 60), (60, 20), (60, 60)], False, True),
+])
+def test_a_case_is_slower_only_in_each_try(new, both, clock):
+    times, *found = measure(tries(*new))
+    assert found == [both, clock, ""]
+    assert times == [[20, 20], [min(wall for wall, _ in new), min(cpu for _, cpu in new)]]
+
+
+@pytest.mark.parametrize(("runs", "same", "wrong"), [
+    ([((20, 20, 7), (20, 20, 8))], [], "7 and 8 rows"),
+    ([((20, 20, 7), (20, 20, 7))], [False], "other rows"),
+    ([((20, 20, 7), (0, 0, FAILED))], [], FAILED),
+    # An old release does not know all of SQL.
+    ([((0, 0, FAILED), (20, 20, 7))], [], ""),
+    # Later runs count as well, and then a release may not fail that could do it at first.
+    ([((20, 20, 7), (20, 20, 7))] * 2, [True, False], "other rows"),
+    ([((20, 20, 7), (20, 20, 7)), ((20, 20, 7), (0, 0, FAILED))], [], FAILED),
+    ([((20, 20, 7), (20, 20, 7)), ((0, 0, FAILED), (20, 20, 7))], [], FAILED),
+])
+def test_what_is_wrong_with_an_answer(runs, same, wrong):
+    assert measure(runs, same)[1:] == (False, False, wrong)
+
+
+def test_a_limit_without_an_order_can_give_any_rows():
+    run = [((20, 20, 7), (20, 20, 7))] * 2
+    assert measure(run, [False], "SELECT k FROM t LIMIT 7")[3] == ""
+    assert measure(run, [False], "SELECT k FROM t ORDER BY k LIMIT 7")[3] == "other rows"
+
+
+@pytest.mark.parametrize(("runs", "says", "status"), [
+    (tries((30, 30), (30, 30)), "1 of 1 cases are slower, and 0 wrong. 0 others", 1),
+    (tries((20, 20)), "0 of 1 cases are slower, and 0 wrong. 1 others", 0),
+    # What is left of it is a longer time by the clock alone.
+    (tries((60, 20), (60, 20)), "By the clock alone, the worst is\nx3.00", 0),
+    ([((20, 20, 7), (20, 20, 8))], "WRONG  a case: 7 and 8 rows", 1),
+])
+def test_new_processes_confirm_what_was_slower(runs, says, status, capsys):
+    case = {"name": "a case", "run": ("SELECT k FROM t", "arrow", 1), "times": [[20, 20], [60, 60]], "slower": True, "clock": True, "wrong": "", "again": True}
+    daily_queries.confirm(lambda: Made(runs), [case])
+    assert daily_queries.report([case], 1) == status
+    assert says in capsys.readouterr().out
 
 
 def test_each_case_has_a_name_of_its_own():

@@ -7,16 +7,21 @@ conditions, joins and windows. Each runs over 100,000 rows and over 1 or 5 milli
 
 Both releases run at the same time in processes of their own and take each case in turns, so that other work on the machine hits both. A case is
 slower if its best time and its processor time both are, in three tries. A process can have bad luck with where its memory lies, and keeps it. So
-at the end each of these cases is tried twice more in new processes, and counts only if it is slower there too. It ends with 1 then, or if the
-answers differ. A query that waits for something takes longer without more processor time. So the worst case by the clock alone is named as well.
+at the end each of these cases is tried twice more in new processes, and counts only if it is slower there too. It ends with 1 then, or if an
+answer differs. A query that waits for something takes longer without more processor time. So the worst case by the clock alone is named as well.
 
-What it cannot see: a loss of less than about a fifth in a single case, limits on memory, several files, and writing files.
+The rows of both answers are compared, in their order if the query has one, and a DOUBLE may differ in its last digits. That is done for the first
+run of each case, and for the last run of each try if it has at most 100,000 rows. Of a LIMIT without an order only the number of rows counts.
+
+What it cannot see: a loss of less than about a fifth in a single case, limits on memory, several files, writing files, and a wrong answer that
+both releases give.
 """
 from __future__ import annotations
 
 import argparse
 import json
 import math
+import os
 import pathlib
 import re
 import subprocess
@@ -30,6 +35,7 @@ SOURCES = ("arrow", "stored", "parquet")
 THREADS = (1, 4, 16)
 WORSE = 1.15
 CLOCK = 5  # So many of the cases that are slower only by the clock are tried again.
+FEW_ROWS = 100_000
 ENOUGH = 8.0  # ms. A shorter query runs several times for one measurement.
 
 
@@ -198,10 +204,47 @@ def make(folder: pathlib.Path) -> None:
         save(f"d{g}", {"k": keys, "p": keys * 1_000_003, "s": short(keys), "w": random.integers(0, 1000, g), "name": long(keys % 1000)})
 
 
-def work(folder: pathlib.Path) -> None:
-    """One release: takes a case from each line of the input and prints its best time, its processor time and its answer."""
+def same_rows(old, new, ordered: bool) -> bool:
+    """Whether two tables of PyArrow have the same rows, in the same order if that matters."""
     import pyarrow as pa
     import pyarrow.compute as pc
+
+    def plain(table: pa.Table) -> pa.Table:
+        columns = []
+        for column in table.columns:
+            kind = column.type.value_type if pa.types.is_dictionary(column.type) else column.type
+            if pa.types.is_string(kind) or pa.types.is_large_string(kind) or pa.types.is_string_view(kind):
+                column = column.cast(pa.large_string())
+            columns.append(column)
+        return pa.table(columns, names=[str(i) for i in range(len(columns))])
+
+    if old.num_rows != new.num_rows or old.column_names != new.column_names:
+        return False
+    old, new = plain(old), plain(new)
+    if old.schema.types != new.schema.types:
+        return False
+    real = [str(i) for i, kind in enumerate(old.schema.types) if pa.types.is_floating(kind)]
+    if not ordered and old.num_rows > 1:
+        # By the exact columns first, because the last digits of a DOUBLE must not decide about the order.
+        keys = [(name, "ascending") for name in [*(n for n in old.column_names if n not in real), *real]]
+        old, new = old.sort_by(keys), new.sort_by(keys)
+    for name in old.column_names:
+        a, b = old[name], new[name]
+        if name not in real:
+            if not a.equals(b):
+                return False
+            continue
+        if not pc.is_null(a).equals(pc.is_null(b)):
+            return False
+        most = pc.multiply(1e-9, pc.max_element_wise(pc.abs(a), pc.abs(b)))
+        if pc.all(pc.less_equal(pc.abs(pc.subtract(a, b)), most)).as_py() is False:
+            return False
+    return True
+
+
+def work(folder: pathlib.Path) -> None:
+    """One release: takes a case from each line of the input and prints its best time, its processor time, and how many rows it has or its error."""
+    import pyarrow as pa
     import quixote as qe
 
     print(json.dumps(qe.__version__), flush=True)
@@ -210,23 +253,8 @@ def work(folder: pathlib.Path) -> None:
     now = None
     there: set[str] = set()
 
-    def answer(result) -> list:
-        """What does not depend on the order of the rows. A sum of DOUBLE may differ in its last digits."""
-        table = result.to_arrow()
-        out = [table.num_rows]
-        for column in table.columns:
-            if pa.types.is_string(column.type) or pa.types.is_large_string(column.type) or pa.types.is_string_view(column.type):
-                column = pc.binary_length(column.cast(pa.large_string())) if not pa.types.is_string(column.type) else pc.binary_length(column)
-            elif pa.types.is_temporal(column.type):
-                column = column.cast(pa.date32()).cast(pa.int32())
-            elif pa.types.is_boolean(column.type):
-                column = column.cast(pa.int8())
-            total = pc.sum(column.cast(pa.float64())).as_py()
-            out.append(None if total is None else float(f"{total:.9g}"))
-        return out
-
     for line in sys.stdin:
-        sql, source, threads, times = json.loads(line)
+        sql, source, threads, times, answer = json.loads(line)
         if now != (source, threads):
             if session:
                 session.close()
@@ -248,7 +276,8 @@ def work(folder: pathlib.Path) -> None:
                 session.execute(f"CREATE TABLE {name} AS SELECT * FROM from_arrow")
         best = processor = float("inf")
         try:
-            run = (lambda: session.execute(sql)) if sql.startswith("CREATE") else (lambda: session.sql(sql).collect())
+            stores = sql.startswith("CREATE")
+            run = (lambda: session.execute(sql)) if stores else (lambda: session.sql(sql).collect())
             for _ in range(1 if not times else 3):
                 wall, cpu = time.perf_counter(), time.process_time()
                 for _ in range(times or 1):
@@ -256,11 +285,24 @@ def work(folder: pathlib.Path) -> None:
                 best, processor = min(best, time.perf_counter() - wall), min(processor, time.process_time() - cpu)
                 if best > 0.4:
                     break
-            found = None if times else 0 if sql.startswith("CREATE") else answer(result)
+            rows = (session.sql("SELECT * FROM stored_again").collect() if stores else result).to_arrow()
+            found: int | str = rows.num_rows
+            if not times or rows.num_rows <= FEW_ROWS:
+                with pa.OSFile(answer, "wb") as sink, pa.ipc.new_file(sink, rows.schema) as writer:
+                    writer.write_table(rows)
         except Exception as error:  # An old release does not know all of SQL.
             best = processor = 0.0
             found = f"{type(error).__name__}: {error}"[:160]
         print(json.dumps((best * 1000 / (times or 1), processor * 1000 / (times or 1), found)), flush=True)
+
+
+def judge() -> None:
+    """Takes the files with two answers and whether their order matters from each line of the input, and prints whether they are the same."""
+    import pyarrow as pa
+
+    for line in sys.stdin:
+        old, new, ordered = json.loads(line)
+        print(json.dumps(same_rows(*(pa.ipc.open_file(pa.memory_map(path)).read_all() for path in (old, new)), ordered)), flush=True)
 
 
 def main() -> int:
@@ -280,11 +322,6 @@ def main() -> int:
         return compare(folder, options)
 
 
-def wrong(old: object, new: object) -> bool:
-    """Whether the new release gives another answer. An old one does not know all of SQL, but an error of the new one is always wrong."""
-    return isinstance(new, str) or (not isinstance(old, str) and old != new)
-
-
 def slower(old: tuple, new: tuple) -> tuple[bool, bool]:
     """Whether the new release was slower in one try, by the clock and the processor, and by the clock alone."""
     clock = new[0] > WORSE * old[0]
@@ -292,57 +329,72 @@ def slower(old: tuple, new: tuple) -> tuple[bool, bool]:
 
 
 class Releases:
-    """A process for the old release and one for the new."""
+    """A process for the old release, one for the new, and one that compares their answers."""
 
-    def __init__(self, folder: pathlib.Path, pythons: list[str]) -> None:
-        self.sides = [subprocess.Popen([python, "-I", __file__, "work", folder], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) for python in pythons]
-        self.names = [json.loads(side.stdout.readline()) for side in self.sides]
+    def __init__(self, folder: pathlib.Path, options: argparse.Namespace) -> None:
+        def start(python: str, *what) -> subprocess.Popen:
+            return subprocess.Popen([python, "-I", __file__, *what], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+
+        self.sides = [start(python, "work", folder) for python in (options.old, options.new)]
+        self.judge = start(options.new, "judge")
+        self.answers = [str(folder / f"answer-{os.getpid()}-{name}.arrow") for name in ("old", "new")]
+        self.names = [self.hear(side) for side in self.sides]
         self.turn = 0
+
+    @staticmethod
+    def hear(side: subprocess.Popen) -> object:
+        return json.loads(side.stdout.readline())
 
     def ask(self, *case) -> list[tuple]:
         self.turn += 1
         out: list = [(), ()]
         for i in (0, 1) if self.turn % 2 else (1, 0):
-            print(json.dumps(case), file=self.sides[i].stdin, flush=True)
-            out[i] = tuple(json.loads(self.sides[i].stdout.readline()))
+            print(json.dumps((*case, self.answers[i])), file=self.sides[i].stdin, flush=True)
+            out[i] = tuple(self.hear(self.sides[i]))
         return out
 
-    def measure(self, *case, tries: int = 3) -> tuple[list, bool, bool, list]:
-        """The best times of both, whether the new one was slower in each try, whether it was so by the clock alone, and the answers."""
+    def same(self, ordered: bool) -> bool:
+        print(json.dumps((*self.answers, ordered)), file=self.judge.stdin, flush=True)
+        return bool(self.hear(self.judge))
+
+    def wrong(self, sql: str, times: int, old: int | str, new: int | str) -> str:
+        """What is wrong with the answer of the new release, if anything. An old one does not know all of SQL, but an error of the new one always is."""
+        if isinstance(new, str):
+            return new
+        if isinstance(old, str):
+            return ""
+        if old != new:
+            return f"{old:,} and {new:,} rows"
+        ordered = bool(re.search(r"ORDER BY [^()]*$", sql))
+        if (times and new > FEW_ROWS) or (not ordered and re.search(r" LIMIT \d+$", sql)):
+            return ""
+        return "" if self.same(ordered) else "other rows"
+
+    def measure(self, *case, tries: int = 3) -> tuple[list, bool, bool, str]:
+        """The best times of both, whether the new one was slower in each try, whether it was so by the clock alone, and what is wrong with its answers."""
         first = self.ask(*case, 0)
-        answers = [answer for *_, answer in first]
-        rows = []
-        both = clock = not any(isinstance(answer, str) for answer in answers)
+        nothing = [list(x[:2]) for x in first]
+        if (wrong := self.wrong(case[0], 0, first[0][2], first[1][2])) or isinstance(first[0][2], str):
+            return nothing, False, False, wrong
+        rows: list = []
+        both = clock = True
         times = min(50, max(1, math.ceil(ENOUGH / max(0.05, min(wall for wall, *_ in first)))))
         while clock and len(rows) < tries:
-            rows.append(self.ask(*case, times))
-            failed = [answer for *_, answer in rows[-1]]
-            if any(failed):  # It worked the first time.
-                return [list(x[:2]) for x in first], False, False, failed
-            both_now, clock = slower(*rows[-1])
+            old, new = self.ask(*case, times)
+            # It worked the first time, so no release may fail now.
+            if wrong := (old[2] if isinstance(old[2], str) else self.wrong(case[0], times, old[2], new[2])):
+                return nothing, False, False, wrong
+            rows.append((old, new))
+            both_now, clock = slower(old, new)
             both = both and both_now
-        return [[min(row[i][k] for row in rows or [first]) for k in (0, 1)] for i in (0, 1)], both, clock, answers
+        return [[min(row[i][k] for row in rows) for k in (0, 1)] for i in (0, 1)], both, clock, ""
 
     def close(self) -> None:
-        for side in self.sides:
+        for side in (*self.sides, self.judge):
             side.stdin.close()
             side.wait()
-
-
-def again(folder: pathlib.Path, pythons: list[str], found: list[dict], kind: str) -> list[dict]:
-    """Those of the cases that are still slower in two pairs of new processes, the worst first."""
-    left = []
-    for case in found:
-        for _ in range(2):
-            releases = Releases(folder, pythons)
-            times, both, clock, _ = releases.measure(*case["run"], tries=2)
-            releases.close()
-            case["times"] = [[min(a, b) for a, b in zip(x, y, strict=True)] for x, y in zip(case["times"], times, strict=True)]
-            if not (both if kind == "slower" else clock):
-                break
-        else:
-            left.append(case)
-    return sorted(left, key=ratio, reverse=True)
+        for answer in self.answers:
+            pathlib.Path(answer).unlink(missing_ok=True)
 
 
 def ratio(case: dict) -> float:
@@ -354,11 +406,43 @@ def line(case: dict) -> str:
     return f"x{wall_now / wall:.2f}  {case['name']}: {wall:.2f} and {wall_now:.2f} ms, processor {cpu:.2f} and {cpu_now:.2f}\n       {case['run'][0]}"
 
 
+def confirm(start, cases: list[dict]) -> None:
+    """Tries each case in two pairs of new processes, and keeps what is true in all of them. `start` begins a pair."""
+    for case in cases:
+        for _ in range(2):
+            releases = start()
+            times, both, clock, wrong = releases.measure(*case["run"], tries=2)
+            releases.close()
+            case["slower"] &= both
+            case["clock"] &= clock
+            case["wrong"] = case["wrong"] or wrong
+            if wrong or not clock:
+                break
+            case["times"] = [[min(a, b) for a, b in zip(x, y, strict=True)] for x, y in zip(case["times"], times, strict=True)]
+
+
+def report(cases: list[dict], first: int) -> int:
+    """Prints what is left of the cases, of which `first` were slower at first, and returns the exit status."""
+    bad = [case for case in cases if case["wrong"]]
+    worst = sorted((case for case in cases if case["slower"]), key=ratio, reverse=True)
+    waits = sorted((case for case in cases if case["clock"] and not case["slower"] and case.get("again")), key=ratio, reverse=True)
+    print(f"\n{len(worst)} of {len(cases)} cases are slower, and {len(bad)} wrong. {first - len(worst)} others were slower only in one process.")
+    for case in bad:
+        print(f"WRONG  {case['name']}: {case['wrong']}\n       {case['run'][0]}")
+    for case in worst:
+        print(line(case))
+    for case in waits[:1]:
+        print(f"By the clock alone, the worst is\n{line(case)}")
+    ratios = sorted(ratio(case) for case in cases if not case["wrong"] and case["times"][0][0])
+    if ratios:
+        print(f"The middle case takes {ratios[len(ratios) // 2]:.2f} times as long, one in ten less than {ratios[len(ratios) // 10]:.2f}, and one in ten more than {ratios[-1 - len(ratios) // 10]:.2f}.")
+    return int(bool(worst or bad))
+
+
 def compare(folder: pathlib.Path, options: argparse.Namespace) -> int:
-    pythons = [options.old, options.new]
-    releases = Releases(folder, pythons)
+    releases = Releases(folder, options)
     print(f"Everyday queries, {releases.names[0]} and {releases.names[1]}", flush=True)
-    cases, bad = [], 0
+    cases = []
     for source in SOURCES:
         for threads in THREADS:
             began, before = time.perf_counter(), len(cases)
@@ -370,32 +454,27 @@ def compare(folder: pathlib.Path, options: argparse.Namespace) -> int:
                     sql = statement
                     for word, table in (("FROM T", f"FROM {size} AS T"), ("JOIN U", f"JOIN {size}_other AS U"), ("FROM U", f"FROM {size}_other AS U"), (" D1", " d1"), (" D5", " d5")):
                         sql = sql.replace(word, table)
-                    times, both, clock, answers = releases.measure(sql, source, threads)
-                    cases.append({"name": title, "run": (sql, source, threads), "times": times, "slower": both, "clock": clock})
-                    if wrong(*answers):
-                        bad += 1
-                        print(f"WRONG  {title}: {answers[0]} and {answers[1]}\n       {sql}", flush=True)
+                    times, both, clock, wrong = releases.measure(sql, source, threads)
+                    cases.append({"name": title, "run": (sql, source, threads), "times": times, "slower": both, "clock": clock, "wrong": wrong})
+                    if wrong:
+                        print(f"WRONG  {title}: {wrong}", flush=True)
             print(f"{source}, {threads} threads: {len(cases) - before} cases in {time.perf_counter() - began:.0f} s", flush=True)
     releases.close()
     if options.save:
         options.save.write_text(json.dumps(cases))
     first = [case for case in cases if case["slower"]]
     waits = sorted((case for case in cases if case["clock"] and not case["slower"]), key=ratio, reverse=True)[:CLOCK]
-    worst = again(folder, pythons, first, "slower")
-    print(f"\n{len(worst)} of {len(cases)} cases are slower, and {bad} wrong. {len(first) - len(worst)} others were slower only in one process.")
-    for case in worst:
-        print(line(case))
-    for case in again(folder, pythons, waits, "clock")[:1]:
-        print(f"By the clock alone, the worst is\n{line(case)}")
-    ratios = sorted(ratio(case) for case in cases if all(wall for wall, _ in case["times"]))
-    if ratios:
-        print(f"The middle case takes {ratios[len(ratios) // 2]:.2f} times as long, one in ten less than {ratios[len(ratios) // 10]:.2f}, and one in ten more than {ratios[-1 - len(ratios) // 10]:.2f}.")
-    return int(bool(worst or bad))
+    for case in first + waits:
+        case["again"] = True
+    confirm(lambda: Releases(folder, options), first + waits)
+    return report(cases, len(first))
 
 
 if __name__ == "__main__":
     if sys.argv[1:2] == ["work"]:
         sys.exit(work(pathlib.Path(sys.argv[2])))
+    if sys.argv[1:] == ["judge"]:
+        sys.exit(judge())
     if sys.argv[1:2] == ["make"]:
         sys.exit(make(pathlib.Path(sys.argv[2])))
     sys.exit(main())
