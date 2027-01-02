@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 // A condition on the keys of a grouping runs below it, too, where that gives the same rows and is sure to save time. If a
 // value below it can fail, it runs there in any case, because such a value is no error in a row that the condition drops.
+// One on the keys by which a window divides its rows always runs below the window, and only there.
 #include "array_fixture.h"
 #include "check.h"
 #include "filter_pushdown.h"
@@ -30,11 +31,12 @@ const std::string kSales =
     " ELSE CAST(1 AS DECIMAL(38, 0)) END AS amount FROM range(0, 200)";
 const std::string kDaily = "(SELECT day, sum(price) AS total, count(*) AS n FROM sales GROUP BY day)";
 constexpr int64_t kTotal5 = 740;  // Of day 5.
+const std::string kLast = "(SELECT day, shop, price, row_number() OVER (PARTITION BY day ORDER BY price DESC) AS place FROM sales)";
 const std::string kTwoDays = "WITH daily AS " + kDaily + " SELECT a.n, b.n FROM daily a, daily b WHERE a.day = 5";
 
 struct Found {
   Rows rows;                      // sorted
-  std::vector<uint64_t> grouped;  // How many rows each grouping has read, sorted.
+  std::vector<uint64_t> grouped;  // How many rows each grouping or sort has read, sorted.
 };
 Found Run(Session& session, const std::string& sql) {
   const auto table = session.Sql(sql).Collect({.profile = true});
@@ -46,7 +48,7 @@ Found Run(Session& session, const std::string& sql) {
   std::ranges::sort(found.rows);
   const auto profile = *table.profile();
   for (const auto& op : profile.operators)
-    if (op.name == "GroupBy" || op.name == "Distinct") found.grouped.push_back(op.rows_in);
+    if (op.name == "GroupBy" || op.name == "Distinct" || op.name == "Sort") found.grouped.push_back(op.rows_in);
   std::ranges::sort(found.grouped);
   return found;
 }
@@ -133,10 +135,40 @@ const std::vector<Case> kCases = {
     {"SELECT n FROM (SELECT text, count(*) AS n FROM sales GROUP BY text) WHERE text LIKE '%x%'", {{8}}, {kRows}},
     {"SELECT n FROM (SELECT text, count(*) AS n FROM sales GROUP BY text) WHERE text = 'x'", {{8}}, {8}},
 
+    // A window has nothing to do for days that nobody wants.
+    {"SELECT day, price FROM " + kLast + " WHERE day = 5 AND place = 1", {{5, 180}}, {8}},
+    {"SELECT day, price FROM " + kLast + " WHERE place = 1 AND (day = 5 OR day IS NULL)", {{null, 199}, {5, 180}}, {16}},
+    // Also if that drops few rows, or takes longer than one comparison.
+    {"SELECT max(place) FROM " + kLast + " WHERE day >= 1", {{8}}, {184, 184}},
+    {"SELECT max(place) FROM " + kLast + " WHERE sin(day) = 0.0e0", {{8}}, {8, 8}},
+    {"SELECT max(place) FROM (SELECT text, rank() OVER (PARTITION BY text ORDER BY price) AS place FROM sales) WHERE text LIKE '%x%'", {{8}}, {8, 8}},
+    {"SELECT * FROM (SELECT day, price FROM sales QUALIFY row_number() OVER (PARTITION BY day ORDER BY price) = 1) WHERE day = 5", {{5, 5}}, {8}},
+    // The keys can be computed, and the rows can come from a join, a union or a grouping.
+    {"SELECT max(place) FROM (SELECT day // 7 AS week, row_number() OVER (PARTITION BY day // 7 ORDER BY price) AS place FROM sales) WHERE week = 1", {{56}}, {56, 56}},
+    {"SELECT max(place) FROM (SELECT week, row_number() OVER (PARTITION BY week ORDER BY price) AS place FROM sales JOIN days USING (day)) WHERE week = 0", {{56}}, {56, 56}},
+    {"SELECT day, place FROM (SELECT day, rank() OVER (PARTITION BY day ORDER BY shop) AS place FROM"
+     " (SELECT day, shop FROM sales UNION ALL SELECT day, 9 FROM days)) WHERE day = 5 AND place > 8", {{5, 9}}, {9}},
+    {"SELECT n, place FROM (SELECT day, n, rank() OVER (PARTITION BY day ORDER BY n) AS place FROM " + kDaily + ") WHERE day = 5", {{8, 1}}, {1, 8}},
+    {"SELECT day, place FROM (SELECT day, shop, rank() OVER (PARTITION BY day ORDER BY count(*), shop) AS place FROM sales GROUP BY day, shop) WHERE day = 5 AND place > 2",
+     {{5, 3}, {5, 4}}, {4, 8}},
+    {"SELECT shop, place FROM (SELECT day, shop, count(*) AS n, row_number() OVER (PARTITION BY count(*), day ORDER BY shop) AS place FROM sales GROUP BY day, shop) WHERE n = 2 AND day = 5 AND place > 2",
+     {{2, 3}, {3, 4}}, {4, 8}},
+    {"SELECT day, n FROM (SELECT day, n, rank() OVER (PARTITION BY n ORDER BY day) AS place FROM " + kDaily + ") WHERE n = 8 AND place < 3", {{0, 8}, {1, 8}}, {25, kRows}},
+    // It goes past several windows if all divide the rows by this key, and past a shared one for all readers together.
+    {"SELECT price FROM (SELECT day, price, row_number() OVER (PARTITION BY day ORDER BY price) AS a, row_number() OVER (PARTITION BY shop, day ORDER BY price DESC) AS b"
+     " FROM sales) WHERE day = 5 AND a = 1 AND b = 2", {{5}}, {8, 8}},
+    {"WITH last AS " + kLast + " SELECT a.price, b.price FROM last a, last b WHERE a.place = 1 AND b.place = 1 AND a.day = 5 AND b.day = 6", {{180, 181}}, {16}},
+    {"SELECT a.day, b.price FROM days a JOIN " + kLast + " b ON a.day = b.day WHERE a.day = 5 AND b.place = 1", {{5, 180}}, {8}},
+
     // Below, these would give other rows.
     {"SELECT day FROM (SELECT * FROM " + kDaily + " ORDER BY day LIMIT 3) WHERE day = 5", {}},
     {"SELECT place FROM (SELECT day, row_number() OVER (ORDER BY day) AS place FROM " + kDaily + ") WHERE day = 5", {{6}}},
     {"SELECT day FROM " + kDaily + " WHERE total = 740", {{5}}, {kRows}},
+    {"SELECT price FROM (SELECT day, price, row_number() OVER (PARTITION BY shop ORDER BY price) AS place FROM sales) WHERE day = 5 AND place = 2", {{5}}, {kRows}},
+    {"SELECT price FROM (SELECT day, price, row_number() OVER (PARTITION BY day ORDER BY price) AS a, row_number() OVER (PARTITION BY shop ORDER BY price) AS b"
+     " FROM sales) WHERE day = 5 AND a = 1 AND b = 2", {{5}}},
+    {"SELECT max(place) FROM (SELECT day + 1 AS next, row_number() OVER (PARTITION BY day // 7 ORDER BY price) AS place FROM sales) WHERE next = 1", {{50}}, {8, kRows}},
+    {"SELECT max(place) FROM (SELECT day, row_number() OVER (PARTITION BY day ORDER BY price) AS place FROM sales ORDER BY price LIMIT 20) WHERE day = 5", {{1}}},
     // A row without a partner is one because of rows that the condition drops.
     {"SELECT a.day, b.day FROM (SELECT DISTINCT day FROM sales WHERE day < 24) a FULL JOIN (SELECT day + 23 AS day FROM days WHERE day < 3) b"
      " ON a.day = b.day WHERE a.day IS NULL OR a.day < 2", {{null, 24}, {null, 25}, {0, null}, {1, null}}},
@@ -154,6 +186,7 @@ const std::vector<Case> kCases = {
      {{23}}, {23, 184}},
     {"WITH daily AS (SELECT day, sum(CAST(text AS BIGINT)) AS n FROM sales GROUP BY day)"
      " SELECT a.n, b.n FROM daily a, daily b WHERE sin(a.day) = 0.0e0 AND b.day = 5", {{40, 40}}, {16}},
+    {"SELECT max(total) FROM (SELECT day, sum(CAST(text AS BIGINT)) OVER (PARTITION BY day ORDER BY price) AS total FROM sales) WHERE day = 5", {{40}}, {8, 8}},
     // Day 0 would fail the division, and its total keeps it out.
     {"SELECT day FROM " + kDaily + " WHERE total <> 700 AND 100 // day = 50", {{2}}},
 };
@@ -165,6 +198,9 @@ const std::vector<Failure> kFailures = {
     // Day 7 has a text that is no number, and is wanted.
     {"SELECT * FROM (SELECT day, sum(CAST(text AS BIGINT)) FROM sales GROUP BY day) WHERE day >= 5", "invalid cast"},
     {"SELECT * FROM (SELECT day, count(*) FROM sales WHERE CAST(text AS BIGINT) > 0 GROUP BY day) WHERE day IN (5, 7)", "invalid cast"},
+    {"SELECT max(total) FROM (SELECT day, sum(CAST(text AS BIGINT)) OVER (PARTITION BY day ORDER BY price) AS total FROM sales) WHERE day >= 5", "invalid cast"},
+    {"SELECT max(total) FROM (SELECT day, shop, sum(CAST(text AS BIGINT)) OVER (PARTITION BY shop ORDER BY price) AS total FROM sales) WHERE day = 5", "invalid cast"},
+    {"SELECT max(place) FROM " + kLast + " WHERE 100 // day = 50", "division"},
     // The sum of day 1 is too large. That is about the group and not about a row, so it does not matter who wants the day.
     {"SELECT day FROM (SELECT day, sum(amount) AS s FROM sales GROUP BY day) WHERE day = 5 AND s > 0", "overflow"},
 };
