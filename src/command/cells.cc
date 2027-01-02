@@ -108,9 +108,9 @@ std::string LengthText(int64_t value, char unit) {
   return out;
 }
 
-std::string ListText(const ArrowSchema& schema, const ArrowArray& array, int64_t from, int64_t to, TextStyle text) {
+std::string ListText(const ArrowSchema& schema, const ArrowArray& array, int64_t from, int64_t to, TextStyle text, std::size_t most) {
   std::string out = "[";
-  for (int64_t i = from; i < to; ++i) out += (i > from ? ", " : "") + CellText(*schema.children[0], *array.children[0], i, text, true);
+  for (int64_t i = from; i < to && out.size() <= most; ++i) out += (i > from ? ", " : "") + CellText(*schema.children[0], *array.children[0], i, text, true, most);
   return out + "]";
 }
 
@@ -143,11 +143,12 @@ bool IsNull(const ArrowSchema& schema, const ArrowArray& array, int64_t row) {
          (array.null_count && array.n_buffers && array.buffers[0] && !BitAt(array.buffers[0], row + array.offset));
 }
 
-std::string CellText(const ArrowSchema& schema, const ArrowArray& array, int64_t row, TextStyle text, bool nested) {
+std::string CellText(const ArrowSchema& schema, const ArrowArray& array, int64_t row, TextStyle text, bool nested, std::size_t most) {
   const std::string_view format = schema.format;
   const int64_t i = row + array.offset;
   if (IsNull(schema, array, row)) return "NULL";
-  if (schema.dictionary) return CellText(*schema.dictionary, *array.dictionary, EntryAt(schema, array, i), text, nested);
+  if (schema.dictionary) return CellText(*schema.dictionary, *array.dictionary, EntryAt(schema, array, i), text, nested, most);
+  const auto begin = [&](std::string_view bytes) { return bytes.substr(0, most < bytes.size() ? most + 1 : bytes.size()); };
   switch (format[0]) {
     case 'b': return BitAt(array.buffers[1], i) ? "true" : "false";
     case 'c': return std::to_string(At<int8_t>(array, 1, i));
@@ -160,8 +161,8 @@ std::string CellText(const ArrowSchema& schema, const ArrowArray& array, int64_t
     case 'L': return std::to_string(At<uint64_t>(array, 1, i));
     case 'f': return FloatText(At<float>(array, 1, i));
     case 'g': return FloatText(At<double>(array, 1, i));
-    case 'u': case 'U': return text(BytesAt(array, i, format[0] == 'U'), nested);
-    case 'z': case 'Z': return HexText(BytesAt(array, i, format[0] == 'Z'));
+    case 'u': case 'U': return text(begin(BytesAt(array, i, format[0] == 'U')), nested);
+    case 'z': case 'Z': return HexText(begin(BytesAt(array, i, format[0] == 'Z')));
     case 'd': return DecimalText(At<Int128>(array, 1, i), std::atoi(schema.format + format.find(',') + 1));
     case 't':
       if (format == "tdD") return DateText(At<int32_t>(array, 1, i));
@@ -176,20 +177,20 @@ std::string CellText(const ArrowSchema& schema, const ArrowArray& array, int64_t
       if (format[1] == 's') return TimestampText(At<int64_t>(array, 1, i), format[2], format.size() > 4);
       break;
     case '+': {
-      if (format == "+l") return ListText(schema, array, At<int32_t>(array, 1, i), At<int32_t>(array, 1, i + 1), text);
-      if (format == "+L") return ListText(schema, array, At<int64_t>(array, 1, i), At<int64_t>(array, 1, i + 1), text);
+      if (format == "+l") return ListText(schema, array, At<int32_t>(array, 1, i), At<int32_t>(array, 1, i + 1), text, most);
+      if (format == "+L") return ListText(schema, array, At<int64_t>(array, 1, i), At<int64_t>(array, 1, i + 1), text, most);
       std::string out = "{";
       if (format == "+s") {
-        for (int64_t c = 0; c < schema.n_children; ++c)
-          out += (c ? ", " : "") + text(schema.children[c]->name, false) + ": " + CellText(*schema.children[c], *array.children[c], i, text, true);
+        for (int64_t c = 0; c < schema.n_children && out.size() <= most; ++c)
+          out += (c ? ", " : "") + text(schema.children[c]->name, false) + ": " + CellText(*schema.children[c], *array.children[c], i, text, true, most);
         return out + "}";
       }
       if (format != "+m") break;
       const auto &entries = *schema.children[0], &key = *entries.children[0], &item = *entries.children[1];
       const auto& pairs = *array.children[0];
       const int64_t from = At<int32_t>(array, 1, i), to = At<int32_t>(array, 1, i + 1);
-      for (int64_t e = from; e < to; ++e)
-        out += (e > from ? ", " : "") + CellText(key, *pairs.children[0], e + pairs.offset, text, true) + " = " + CellText(item, *pairs.children[1], e + pairs.offset, text, true);
+      for (int64_t e = from; e < to && out.size() <= most; ++e)
+        out += (e > from ? ", " : "") + CellText(key, *pairs.children[0], e + pairs.offset, text, true, most) + " = " + CellText(item, *pairs.children[1], e + pairs.offset, text, true, most);
       return out + "}";
     }
   }

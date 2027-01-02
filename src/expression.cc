@@ -1322,6 +1322,38 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
   return WithPlace(node.place, [&] { return BindNode(node, input, reduction, extract); });
 }
 
+// A single wildcard at either end of a LIKE only needs the corresponding byte comparison.
+void SimplifyLike(BoundExpr& like) {
+  auto& text = like.text;
+  const auto wildcard = text.find_first_of("%_");
+  if (wildcard == std::string::npos || text[wildcard] != '%') return;
+  if (wildcard + 1 == text.size()) {
+    like.op = Op::StartsWith;
+    text.pop_back();
+  } else if (wildcard == 0 && (static_cast<unsigned char>(text[1]) & 0xc0) != 0x80 && text.find_first_of("%_", 1) == std::string::npos) {
+    like.op = Op::EndsWith;
+    text.erase(0, 1);
+  }
+}
+
+// A LIKE whose pattern is the same for all rows, with an escape character. A regular expression says how every match begins, so that
+// a scan of a file can skip what does not. SQL has done this already.
+void UseConstantPattern(const ExprNode& node, BoundExpr& like) {
+  constexpr size_t kMost = 1000;  // A longer one could have more steps than a regular expression may have.
+  const auto& pattern = *node.right;
+  if (node.value || pattern.op != Op::Literal || pattern.name.size() > kMost) return;
+  like.right.reset();
+  if (pattern.name.find(node.name[0]) == std::string::npos) {
+    like.op = Op::Like;
+    like.text = pattern.name;
+    SimplifyLike(like);
+  } else {
+    like.op = Op::RegexpLike;
+    like.text = LikeToRegex(pattern.name, node.name[0], false);  // It also tells two patterns in one query apart.
+    like.regex = CompileRegex(like.text);
+  }
+}
+
 Binding BindNode(const ExprNode& node, const BoundPlan& input, bool reduction, const BindReduction* extract) {
   CheckStack();
   ChargePlanWork();
@@ -2178,18 +2210,7 @@ Binding BindNode(const ExprNode& node, const BoundPlan& input, bool reduction, c
           std::ranges::transform(result->text, result->text.begin(), LowerAscii);
           break;
         }
-        // A single wildcard at either end only needs the corresponding byte comparison.
-        const auto wildcard = node.name.find_first_of("%_");
-        if (wildcard != std::string::npos && node.name[wildcard] == '%') {
-          if (wildcard + 1 == node.name.size()) {
-            result->op = Op::StartsWith;
-            result->text.pop_back();
-          } else if (wildcard == 0 && (static_cast<unsigned char>(node.name[1]) & 0xc0) != 0x80 &&
-                     node.name.find_first_of("%_", 1) == std::string::npos) {
-            result->op = Op::EndsWith;
-            result->text.erase(0, 1);
-          }
-        }
+        SimplifyLike(*result);
         break;
       }
       case Op::RegexpLike: name = "regexp_like"; break;
@@ -2299,7 +2320,10 @@ Binding BindNode(const ExprNode& node, const BoundPlan& input, bool reduction, c
       result->right = right.expr;
       result->nullable |= right.field.nullable;
       arguments += ", " + right.field.name;
-      if (node.op == Op::LikeExpr && !node.name.empty()) arguments += ", '" + LiteralName(node.name) + "'";
+      if (node.op == Op::LikeExpr && !node.name.empty()) {
+        arguments += ", '" + LiteralName(node.name) + "'";
+        UseConstantPattern(node, *result);
+      }
       if (node.op == Op::RegexpReplace && node.value) arguments += ", true";
     } else if (TakesDigits(node.op) || node.op == Op::TimeBucket) {
       arguments += ", " + std::to_string(node.value);

@@ -26,8 +26,8 @@ Before freezing an alpha, record these values in its release receipt:
 | --- | --- |
 | Distribution | `quixote-engine` for the local candidate |
 | Python import | `quixote`; incompatible with the unrelated Quixote web framework |
-| Python release version | `0.9.0`; package metadata and native `__version__` agree |
-| CMake version | Numeric release base agrees with Python (`0.9.0` here; `0.1.0` for `0.1.0a1`) |
+| Python release version | `0.10.0`; package metadata and native `__version__` agree |
+| CMake version | Numeric release base agrees with Python (`0.10.0` here; `0.1.0` for `0.1.0a1`) |
 | Source identity | Source archive filename and SHA256; Git revision and any patch identity |
 | Toolchain | Compiler, standard library, SDK, CMake/Ninja, uv, lockfile and build flags |
 | Platforms | CPython 3.11–3.15; Linux x86-64 and aarch64 manylinux 2.28; macOS arm64 target 15; Windows x86-64 |
@@ -201,6 +201,8 @@ After that commit, only documents, examples, tests and the version may change, a
 - **The program `quixote`:** the job of the wheels builds it once for each system, and runs its tests. The bundle has the four archives in
   `command/`, and `publish.yml` lets GitHub attest from which commit they come. The guide gives their addresses without a version, so
   their names stay the same in each release. Nobody signs them for macOS or Windows.
+- **Measured before the tag?** The tag builds all packages anew. `publish_check.sh RUN COMMIT VERSION EARLIER_RUN` says whether they hold the
+  same code as those of a run of `wheels.yml` at the same commit. The files themselves always differ, because they have times inside.
 - **What the changelog says about behavior:** `claims.py` prints what a release answers where something has changed. Run it with the last
   release and with the new wheel, and compare. Each line that differs has to be in the changelog. Add the cases of the new release first.
 - **Old numbers in the guide:** `check_site.py FOLDER --mentions <last version>` shows where the website still names the last release.
