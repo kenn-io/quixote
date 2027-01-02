@@ -241,13 +241,12 @@ struct NestedReader::Assembly {
     // How many rows of the column have begun, and how many of these are all there.
     int64_t begun() const { return steps.front().end(); }
     int64_t whole() const { return begun() - !closed; }
-    // Ends or begins the piece before this row, which has to begin after a whole one. Returns the number of its first value.
-    int64_t SetEnd(int64_t row) {
+    // The piece ends before this row, and the next one begins there. All rows before it are whole.
+    void SetEnd(int64_t row) {
       for (auto& step : steps) {
         step.to = row;
         if (step.is_list()) row = step.Start(row);
       }
-      return row;
     }
     void Begin() { for (auto& step : steps) step.from = step.to; }
     // The number of the first value of a row.

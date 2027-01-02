@@ -363,8 +363,10 @@ The writer uses standard Parquet LIST and MAP annotations. The reader also
 accepts older two-level lists and bare repeated fields. Embedded Arrow
 schema metadata preserves LargeList, LargeUtf8, LargeBinary and the sorted
 map key flag. Readers that ignore this metadata use their own offset widths.
-Each selected nested column is assembled one row group at a time against the
-query memory limit. Reduce the row group size when writing very large values.
+A list, struct or map is read in pieces of about 1 MiB, and of one row at least. So the
+first rows of a large row group take little time and memory. To get to one row in the
+middle, the pages before it still have to be read, and smaller row groups spare that.
+Each field of a struct keeps one page in memory.
 
 A file can also have columns of a type that is not in this table, such as the
 INTERVAL of Parquet with its months. SQL reads the other columns, and a query that needs such
