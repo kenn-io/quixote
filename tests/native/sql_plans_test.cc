@@ -2,12 +2,14 @@
 // What the planner makes of a statement, seen in EXPLAIN and in the number of rows that each join keeps in memory. The
 // answers are in tests/sql, where most of these statements are again: subqueries/reused_groups, subqueries/settled_conditions,
 // aggregates/ranked_groups and joins/selective_groups.
+#include <algorithm>
 #include <filesystem>
 #include <map>
 #include <memory>
 #include <string>
 #include <vector>
 
+#include "filter_pushdown.h"
 #include "plans.h"
 #include "quixote/parquet.h"
 #include "run_test.h"
@@ -208,6 +210,12 @@ void ConditionsReachGroupings(const std::shared_ptr<Runtime>& runtime) {
   // It can fail, or makes a text for each row.
   below(three + "e.x = g.x", "10 // e.x > 2", 0);
   below(three + "e.s = g.s", "upper(e.s) < 'N3'", 0);
+  // Below the grouping, the condition leaves 300 of the 1,000 rows of b.
+  const auto usual = detail::RowsWorthFiltering().exchange(1);
+  const auto profile = *session.Sql("SELECT count(*) AS n FROM " + three + "e.x = g.x WHERE e.x < 3").Collect({.profile = true}).profile();
+  detail::RowsWorthFiltering() = usual;
+  const auto grouped = std::ranges::find(profile.operators, "GroupBy", &OperatorProfile::name);
+  CHECK(grouped != profile.operators.end() && grouped->rows_in == 300);
   // The rows of a join without matches are there as well.
   below("e LEFT JOIN " + groups + " ON e.x = g.x", "e.x < 3", 0);
   below("e JOIN b ON e.x = b.x", "e.x < 3", 0);

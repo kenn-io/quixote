@@ -1220,8 +1220,9 @@ void PassConditionsToGroups(const std::vector<ExprAst>& conditions, const std::v
     if (p.synthetic_key_only || p.ast.kind != ExprKind::Binary || p.ast.text != "=" || p.lhs_deps.size() != 1 || p.rhs_deps.size() != 1) continue;
     const size_t left = *p.lhs_deps.begin(), right = *p.rhs_deps.begin();
     const auto *a = PlainColumn(leaves[left].columns, p.ast.args[0]), *b = PlainColumn(leaves[right].columns, p.ast.args[1]);
-    // As in ExecuteInnerJoinPair: other values can be equal without being the same.
-    if (a && b && a->type == b->type && !a->type.is_floating() && !a->type.is_nested()) equal.push_back({{left, a}, {right, b}});
+    // As in ExecuteInnerJoinPair: other values can be equal without being the same. And a NULL without a type only looks like an INTEGER, so a
+    // condition on it can be none for a real one.
+    if (a && b && a->type == b->type && !a->untyped_null && !b->untyped_null && !a->type.is_floating() && !a->type.is_nested()) equal.push_back({{left, a}, {right, b}});
   }
   for (const auto& condition : conditions) {
     std::set<size_t> deps;
