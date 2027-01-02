@@ -175,7 +175,7 @@ const std::set<std::string>& AllowedBuiltinTypes() {
       Type::Date32.ToString(), Type::Date64().ToString(),
       Type::Time(TimeUnit::Second).ToString(), Type::Time(TimeUnit::Milli).ToString(),
       Type::Time(TimeUnit::Micro).ToString(), Type::Time(TimeUnit::Nano).ToString(),
-      Type::TimestampUs().ToString(), Type::TimestampUtc().ToString(),
+      Type::TimestampUs().ToString(), Type::Timestamp(TimeUnit::Nano).ToString(), Type::TimestampUtc().ToString(),
   };
   return kAllowed;
 }
@@ -447,6 +447,31 @@ void TestSignatureAccuracy() {
     has_sig(fn, FunctionKind::Scalar, {"temporal", "temporal", "text"}, "list");
     has_sig(fn, FunctionKind::Table, {"temporal", "temporal", "text"}, std::nullopt);
   }
+
+  // Date/time functions from #1754: clocks, ISO calendar parts, epoch ticks, and timestamp constructors.
+  expect_type("SELECT current_localtimestamp()", Type::TimestampUs());
+  expect_type("SELECT get_current_timestamp()", Type::TimestampUtc());
+  expect_type("SELECT transaction_timestamp()", Type::TimestampUtc());
+  expect_type("SELECT isoyear(DATE '2021-01-01')", Type::Int64);
+  expect_type("SELECT yearweek(DATE '2021-01-01')", Type::Int64);
+  expect_type("SELECT epoch_ms(INTERVAL '2 seconds')", Type::Int64);
+  expect_type("SELECT epoch_us(TIMESTAMP '2026-01-01 00:00:00')", Type::Int64);
+  expect_type("SELECT epoch_us(INTERVAL '2 seconds')", Type::Int64);
+  expect_type("SELECT epoch_ns(TIMESTAMP '2026-01-01 00:00:00')", Type::Int64);
+  expect_type("SELECT epoch_ns(INTERVAL '2 seconds')", Type::Int64);
+  expect_type("SELECT make_timestamp_ms(1000)", Type::TimestampUs());
+  expect_type("SELECT make_timestamp_ns(1000)", Type::Timestamp(TimeUnit::Nano));
+  has_sig("current_localtimestamp", FunctionKind::Scalar, {}, "timestamp(us)");
+  has_sig("get_current_timestamp", FunctionKind::Scalar, {}, "timestamp(us, UTC)");
+  has_sig("transaction_timestamp", FunctionKind::Scalar, {}, "timestamp(us, UTC)");
+  has_sig("isoyear", FunctionKind::Scalar, {"temporal"}, "int64");
+  has_sig("yearweek", FunctionKind::Scalar, {"temporal"}, "int64");
+  for (std::string_view fn : {"epoch_ms", "epoch_us", "epoch_ns"}) {
+    has_sig(fn, FunctionKind::Scalar, {"temporal"}, "int64");
+    has_sig(fn, FunctionKind::Scalar, {"interval"}, "int64");
+  }
+  has_sig("make_timestamp_ms", FunctionKind::Scalar, {"integer"}, "timestamp(us)");
+  has_sig("make_timestamp_ns", FunctionKind::Scalar, {"integer"}, "timestamp(ns)");
 
   // struct_field / struct_extract on map with text keys.
   expect_type("SELECT struct_extract(map(['a'], [1]), 'a')", Type::Int64);

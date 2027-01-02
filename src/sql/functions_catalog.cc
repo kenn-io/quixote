@@ -33,7 +33,7 @@ namespace {
 //   params: comma-separated entries of name:code, name:code? (optional), or *code (varargs)
 //   codes:
 //     generic: a=any n=numeric i=integer f=float t=text b=binary d=temporal v=interval l=list s=struct m=map g=lambda
-//     concrete: B=boolean 8=int8 3=int32 I=int64 F=float64 U=utf8 D=date32 T=time64(us) P=timestamp(us) Z=timestamp(us, UTC)
+//     concrete: B=boolean 8=int8 3=int32 I=int64 F=float64 U=utf8 D=date32 T=time64(us) P=timestamp(us) N=timestamp(ns) Z=timestamp(us, UTC)
 constexpr std::string_view kBuiltinSignatures = R"(S|coalesce,greatest,least|value:a,*a|a
 S|ifnull,nvl|value:a,fallback:a|a
 S|nullif|a:a,b:a|a
@@ -58,8 +58,9 @@ S|gcd,greatest_common_divisor,lcm,least_common_multiple|a:i,b:i|I
 S|pi||F
 S|version||U
 S|current_date,today||D
-S|now||Z
-S|year,month,day,hour,minute,second,dow,dayofweek,weekday,isodow,doy,dayofyear,week,weekofyear,quarter|value:d|I
+S|current_localtimestamp||P
+S|now,get_current_timestamp,transaction_timestamp||Z
+S|year,month,day,hour,minute,second,dow,dayofweek,weekday,isodow,doy,dayofyear,week,weekofyear,isoyear,yearweek,quarter|value:d|I
 S|millisecond,microsecond|value:d|I
 S|day,hour,minute,second,millisecond,microsecond|value:v|I
 S|epoch|value:d|F
@@ -84,9 +85,12 @@ S|strptime,try_strptime|value:t,format:t|d
 S|make_date|year:i,month:i,day:i|D
 S|make_time|hour:i,minute:i,second:n|T
 S|make_timestamp|year:i,month:i,day:i,hour:i,minute:i,second:n|P
+S|make_timestamp_ms|ms:i|P
+S|make_timestamp_ns|ns:i|N
 S|to_timestamp|seconds:n|Z
 S|epoch_ms|ms:i|P
-S|epoch_ms|value:d|I
+S|epoch_ms,epoch_us,epoch_ns|value:d|I
+S|epoch_ms,epoch_us,epoch_ns|value:v|I
 S|time_bucket|width:v,value:d,origin:d?|d
 S|time_bucket|width:v,value:d,offset:v|d
 S|time_bucket|width:v,value:d,timezone:t|d
@@ -210,19 +214,19 @@ T|range,generate_series|start:i,stop:i,step:i?|
 T|range,generate_series|start:d,stop:d,step:v|
 T|range,generate_series|start:d,stop:d,step:t|
 T|unnest|value:l|
-T|read_parquet|path:t,binary_as_string:B?,union_by_name:B?|
-T|read_parquet|paths:l,binary_as_string:B?,union_by_name:B?|
+T|read_parquet|path:t,binary_as_string:B?,filename:a?,union_by_name:B?|
+T|read_parquet|paths:l,binary_as_string:B?,filename:a?,union_by_name:B?|
 T|read_vortex|path:t|
 T|read_vortex|paths:l|
 )";
 
 const char* DecodeType(char c) {
-  static constexpr std::string_view kCodes = "aniftbdvlsmgB83IFUDTPZ";
+  static constexpr std::string_view kCodes = "aniftbdvlsmgB83IFUDTPNZ";
   static constexpr const char* kNames[] = {
       "any", "numeric", "integer", "float", "text", "binary",
       "temporal", "interval", "list", "struct", "map", "lambda",
       "boolean", "int8", "int32", "int64", "float64", "utf8",
-      "date32", "time64(us)", "timestamp(us)", "timestamp(us, UTC)",
+      "date32", "time64(us)", "timestamp(us)", "timestamp(ns)", "timestamp(us, UTC)",
   };
   const size_t idx = kCodes.find(c);
   return idx == std::string_view::npos ? "any" : kNames[idx];
