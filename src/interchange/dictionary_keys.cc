@@ -96,7 +96,7 @@ bool OffsetsAscend(const NestedColumns& dictionary) {
 }
 
 Column ReadKey(const ArrowSchema& field, const ArrowArray& column, const Field& target, int64_t skip, int64_t rows,
-               const Lender& lend, std::shared_ptr<const NestedColumns> dictionary, bool offsets_checked) {
+               const Lender& lend, std::shared_ptr<const NestedColumns> dictionary, bool offsets_checked, bool validated) {
   const foreign::Source indices(&field, &column);
   if (skip > column.length || rows > column.length - skip) foreign::Malformed("dictionary column too short");
   const auto& entries = *column.dictionary;
@@ -116,7 +116,7 @@ Column ReadKey(const ArrowSchema& field, const ArrowArray& column, const Field& 
     MutableBuffer numbers;
     if (!direct) numbers = MutableBuffer::Allocate(lend.budget, CheckedSize(lead + rows, sizeof(uint32_t)));
     const auto limit = static_cast<uint64_t>(entries.length);
-    const bool within = VisitNumbers(indices.Type(), [&]<class Number>(Number) {
+    const bool within = (direct && validated) || VisitNumbers(indices.Type(), [&]<class Number>(Number) {
       const auto* from = static_cast<const std::byte*>(column.buffers[1]) + CheckedSize(first, sizeof(Number));
       return direct ? NumbersWithin<Number>(from, rows, limit)
                     : WidenNumbers<Number>(from, rows, limit, reinterpret_cast<uint32_t*>(numbers.data()) + lead);

@@ -520,7 +520,14 @@ class Checker {
         if (!bytes) step = 2, less.memory *= 2;  // That was too much at once.
         else if (!(spilled = *bytes > 0)) less.memory /= step;
       }
-      if (!spilled && groups > 400 && !limits.file) Fail(sql, less, "nothing went to disk");  // To read a file can already take too much.
+      // The last limit was too small, and with twice as much everything fits. So those that need the disk are between them.
+      if (groups > 400 && !limits.file) {  // To read a file can already take too much.
+        for (const auto least = less.memory; !spilled && less.memory < 2 * least;) {
+          less.memory += least / 4;
+          spilled = Run(sql, columns, expected, less).value_or(0) > 0;
+        }
+        if (!spilled) Fail(sql, less, "nothing went to disk");
+      }
       if (spilled && spills_++ % 3 == 0) Stop(sql, {limits.threads, less.memory, true});
       less.memory = 16 << 10;
       Run(sql, columns, expected, less);

@@ -560,6 +560,7 @@ void PushdownMatchesQuixote(const Session& s, const TempDir& dir) {
       {"day range", day.GreaterEqual(date(9100)).And(day.Less(date(9200)))},
       {"day < day2", day.Less(Col("day2"))},
       {"i32 < j32", i32.Less(j32)},
+      {"i32 + 1 < 5", i32.Add(Lit(int64_t{1})).Less(Lit(int64_t{5}))},  // The engine makes it i32 < 4.
       {"dec < 1.5", dec.Less(LitDecimal("1.5"))},
       {"dec <= 3", dec.LessEqual(LitDecimal("3"))},
       {"dec = -2.25", dec.Equal(LitDecimal("-2.25"))},
@@ -603,7 +604,7 @@ void PushdownMatchesQuixote(const Session& s, const TempDir& dir) {
       {"float literal", i32.Cast(Type::Float64).Less(Lit(1.5))},
       {"string order", flag.Less(LitUtf8("b"))},
       {"inexact decimal", dec.Less(LitDecimal("0.555"))},
-      {"computed", i32.Add(Lit(int64_t{1})).Less(Lit(int64_t{5}))},
+      {"computed", i32.Add(j32).Less(Lit(int64_t{5}))},
       {"literal outside the column type", Col("i8").Less(Lit(int64_t{1000}))},
       {"negative in unsigned list", Col("u64").IsIn({int64_t{-1}, int64_t{3}})},
       {"decimal past the column's precision", Col("d38").Less(LitDecimal("30000000000000000000000000000000000000"))},
@@ -841,6 +842,29 @@ void RuntimeJoinFilters(const Session& s, const TempDir& dir) {
       }
     }
   });
+  // Keys around the number whose highest bit is set first, at id 68. Read with a sign, they would find no partner from there on.
+  const std::vector<std::pair<Type, int64_t>> unsigned_keys{
+      {Type::UInt8, (1LL << 7) - 68}, {Type::UInt16, (1LL << 15) - 68}, {Type::UInt32, (1LL << 31) - 68}};
+  for (const auto& [type, first] : unsigned_keys) {
+    const auto file = dir.File("join-" + type.ToString() + ".vortex");
+    Write(Ids(s, 145).Select({id, id.Add(Lit(first)).Cast(type).Alias("k")}), file);
+    const Schema wide{{{"b", Type::Int64, false, {}}}, {}};
+    const auto keys = s.FromTable(Table::FromBatches(wide, {FixtureBatch(wide, {{first, first + 67, first + 68, first + 144}})}));
+    ForContexts([&](ExecutionOptions options) {
+      options.profile = true;
+      const auto result = Scan(s, {file}, 145)
+                              .Select({id, Col("k").Cast(Type::Int64).Alias("k")})  // As SQL compares two integer types.
+                              .Join(keys, {"k"}, {"b"}, JoinType::LeftSemi)
+                              .Select({id})
+                              .Collect(options);
+      CHECK(Int64s(result, 0) == (std::vector<Cell>{0, 67, 68, 144}));
+      const auto profile = result.profile();
+      CHECK(profile.has_value());
+      const auto scan = std::ranges::find(profile->operators, "VortexScan", &OperatorProfile::name);
+      CHECK(scan != profile->operators.end());
+      CHECK(scan->runtime_filter_rows_in == 145 && scan->runtime_filter_rows_pruned == 141);
+    });
+  }
 }
 
 void DeferredJoin(const Session& s, const TempDir& dir) {

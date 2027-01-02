@@ -30,7 +30,7 @@ template <class Visit>
 Column PackValues(const std::shared_ptr<QueryBudget>& budget, const Type& type, uint64_t count, bool nullable, bool gaps,
                   const Visit& visit) {
   Column result;
-  const uint64_t bitmap = count / 8 + (count % 8 != 0);
+  const std::size_t bitmap = CheckedSize(count / 8 + (count % 8 != 0));
   const auto width = ValueBitWidth(type) / 8;
   const auto zeros = [&] {
     auto bits = MutableBuffer::Allocate(budget, bitmap);
@@ -334,7 +334,7 @@ class Packer {
     };
     out.offset_width == 8 ? fill(int64_t{}) : fill(int32_t{});
     out.offsets = std::move(offsets).Freeze();
-    out.children = NestedColumns::Make(budget_, type, count * width, [&](size_t) { return StoredField(item, Across(item.type, {first->packed_fields, width}, rows, count)); });
+    out.children = NestedColumns::Make(budget_, type, count * width, [&](size_t) { return StoredField(item, Across(item.type, {first->packed_fields, CheckedSize(width)}, rows, count)); });
     return out;
   }
 
@@ -491,7 +491,7 @@ class Packer {
         }
       }
     });
-    auto values = MutableBuffer::Allocate(budget_, total);
+    auto values = MutableBuffer::Allocate(budget_, CheckedSize(total));
     auto* to = values.data();
     const auto copy = [&](const void* bytes, uint64_t size) {
       stop_.Add(size);

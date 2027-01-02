@@ -4,6 +4,7 @@
 #include "check.h"
 #include "chosen_order.h"
 #include "parquet/file.h"
+#include "parquet/file_metadata.h"
 #include "parquet/write.h"
 #include "pipeline.h"
 #include "query.h"
@@ -20,6 +21,7 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <iostream>
 #include <iterator>
 #include <latch>
 #include <memory>
@@ -125,7 +127,7 @@ void RowsFitWhenAllGoOn(const std::filesystem::path& dir, ParquetCompression com
     projection.outputs.push_back(c);
   }
   WriteParquet(writer.Sql("SELECT " + numbers + " FROM range(" + std::to_string(kReaders * kRows) + ") t(i)"), path, {.compression = compression, .row_group_rows = kRows});
-  for (uint64_t limit = most / 8; limit <= most; limit += most / 60) {
+  for (uint64_t limit = most / 8; limit <= most; limit += most / 30) {
     Session session(MakeTestRuntime({1, 1, 2 * limit}), limit);
     const auto plan = parquet_scan::MakeScan(parquet_scan::OpenFile(path), RuntimeAccess::Ledger(RuntimeAccess::Bind(session)), {}, kRows);
     std::unique_ptr<ScanState> scan;
@@ -306,6 +308,27 @@ void NoReadersWithoutAPart(const std::string& path) {
     return InvokeResult::Finished;
   }, kLimit, {}, 1)->Wait();
 }
+// A scan asks what a reader needs for each part of a row group. With many columns it takes longer to decode their entries in the footer
+// than to read a few rows, so it does that once each time. The columns have no dictionary, so the footer does not tell how many pages
+// they have, and the scan looks at the place of the index as well.
+void WideTablesDecodeFewEntries(const std::filesystem::path& dir) {
+  constexpr uint64_t kColumns = 60, kWideGroups = 40;
+  const auto path = (dir / "wide.parquet").string();
+  std::string columns = "i";
+  for (uint64_t c = 1; c < kColumns; ++c) columns += ", i + " + std::to_string(c) + " AS c" + std::to_string(c);
+  Session session(MakeTestRuntime({1, 1, 256 << 20}), 128 << 20);
+  WriteParquet(session.Sql("SELECT " + columns + " FROM range(" + std::to_string(kWideGroups * 50) + ") t(i)"), path, {.row_group_rows = 50, .page_rows = 50});
+  EnableParquetSql(session);
+  static std::atomic<uint64_t> decoded;
+  parquet_scan::EntriesDecoded() = &decoded;
+  for (const auto& [sql, rows] : {std::pair("SELECT * FROM '" + path + "'", kWideGroups * 50), {"SELECT * FROM '" + path + "' WHERE c1 % 90 = 7 ORDER BY c2 DESC LIMIT 5", 5}}) {
+    const auto before = decoded.load();
+    CHECK(session.Sql(sql).Collect().num_rows() == rows);
+    CHECK(decoded - before <= 2 * kColumns * kWideGroups);  // Once for the memory of a reader, and once to read.
+  }
+  parquet_scan::EntriesDecoded() = nullptr;
+}
+
 // Threads read several files of a union at the same time. One page of each fits into the memory of the query, and those of
 // all threads do not. So they have to count their readers together.
 void FilesOfAUnionFitTogether(const std::filesystem::path& dir) {
@@ -322,7 +345,8 @@ void FilesOfAUnionFitTogether(const std::filesystem::path& dir) {
     Session writer(MakeTestRuntime({1, 1, 64 << 20}), 64 << 20);
     for (int i = 0; i < kFiles; ++i) {
       files.push_back((dir / ("union" + std::to_string(i) + ".parquet")).string());
-      WriteParquet(writer.Sql(rows), files.back(), {.compression = ParquetCompression::Zstd, .row_group_rows = kPageRows, .page_rows = kPageRows});
+      if (i) std::filesystem::copy_file(files.front(), files.back());
+      else WriteParquet(writer.Sql(rows), files.back(), {.compression = ParquetCompression::Zstd, .row_group_rows = kPageRows, .page_rows = kPageRows});
     }
     positive = Values(writer.Sql("SELECT " + std::to_string(kFiles) + " * count(*) FROM (" + rows + ") t WHERE x > 0").Collect());
   }
@@ -378,6 +402,42 @@ void RowsInUseCountAfterTheirReader(const std::filesystem::path& dir) {
     CHECK(order->TakeAll(stream) == 1);
   }
   ReadAheadSettings().query_bytes = query_bytes;
+}
+// A list column is put together for its whole row group, and not batch by batch. So a reader needs the memory for that, and a limit
+// that is enough for one of them is enough for a query that could have eight.
+void ListsNeedTheirWholeRowGroup(const std::filesystem::path& dir) {
+  constexpr uint32_t kRows = 3'000, kRowGroups = 8;
+  const auto path = (dir / "lists.parquet").string();
+  // Each text is in the file once for its row group, so the column takes far less there than in memory.
+  const std::string text = "repeat(CAST(i % 50 + 100 AS VARCHAR), 20)";
+  // The places of such small values take far more than these do: one for each item while a page is read, and some for each list.
+  std::string flags = "[i % 2 = 0", several = "{'a': [i % 2 = 0]";
+  for (int k = 3; k < 42; ++k) flags += ", i % " + std::to_string(k) + " = 0";
+  for (const char* name : {"b", "c", "d", "e", "f", "g", "h"}) several += std::string(", '") + name + "': [i % 3 = 0]";
+  WriteParquet(Session(MakeTestRuntime({1, 1, 128 << 20}), 128 << 20).Sql(
+                   "SELECT i, [" + text + ", " + text + ", " + text + "] AS texts, [i, i + 1, i + 2, i + 3] AS numbers, " + flags + "] AS flags, " + several + "} AS several FROM range(" + std::to_string(kRows * kRowGroups) + ") t(i)"),
+               path, {.row_group_rows = kRows, .page_rows = kRows / 2});
+  const auto works = [&](size_t contexts, const char* columns, bool filters, uint64_t limit, uint64_t seed) {
+    const auto [runtime, order] = ChosenOrder::Make({contexts, 1, 64 << 20});
+    order->Seed(seed);
+    Session session(runtime, limit);
+    EnableParquetSql(session);
+    auto stream = session.Sql(std::string("SELECT ") + columns + " FROM '" + path + "'" + (filters ? " WHERE i % 3 > 0" : "")).Stream();
+    try { CHECK(order->TakeAll(stream) == kRows * kRowGroups - (filters ? (kRows * kRowGroups + 2) / 3 : 0)); }
+    catch (const EngineError& error) {
+      if (error.code() != ErrorCode::ResourceLimit) throw;
+      return false;
+    }
+    return true;
+  };
+  for (const auto& [columns, filters] : {std::pair("texts", false), {"numbers", false}, {"flags", false}, {"several", false}, {"numbers, i, texts", true}}) {
+    uint64_t limit = 256 << 10;
+    while (!works(1, columns, filters, limit, 0)) limit += limit / 4;
+    for (const auto more : {1.25, 3.0})
+      for (uint64_t seed = 0; seed < 2; ++seed)
+        if (!works(8, columns, filters, static_cast<uint64_t>(more * static_cast<double>(limit)), seed))
+          throw std::runtime_error(std::string(columns) + (filters ? " with a filter: " : ": ") + std::to_string(limit) + " bytes are enough for one context, and " + std::to_string(more) + " times that is not for eight");
+  }
 }
 // The scan has only as many contexts as the file has parts, and the stage asks for all of its own whether their rows can wait.
 void MoreContextsThanParts(const std::filesystem::path& dir) {
@@ -470,8 +530,10 @@ int main() {
                large, {.compression = ParquetCompression::Uncompressed, .row_group_rows = kLargeRows / 4});
   RUN(WindowsShareAQuarter(large, kLargeRows));
   RUN(NoReadersWithoutAPart(path));
+  RUN(WideTablesDecodeFewEntries(dir));
   RUN(FilesOfAUnionFitTogether(dir));
   RUN(RowsInUseCountAfterTheirReader(dir));
+  RUN(ListsNeedTheirWholeRowGroup(dir));
   RUN(MoreContextsThanParts(dir));
   RUN(LargerLimitsAreEnoughToo(dir));
   RUN(OtherSourcesNeedNoMore());

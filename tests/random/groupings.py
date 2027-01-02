@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT
 """Compares groupings with numpy, in all ways that the engine has to group: arrays, hash tables, partitions, merges on one thread or on all, and on disk.
 
-    uv run --no-sync --with numpy python tests/random/groupings.py --seed 7 --seconds 60 --part merges
+    uv run --no-sync python tests/random/groupings.py --seed 7 --seconds 60 --part merges
 
     keys        Whole numbers far apart, in turn in large steps, in clusters, rising, at the ends of the type. Without a filter, or with one that passes
                 many rows in one part of the table and few in another. By that the engine decides how it counts, and when it changes to partitions.

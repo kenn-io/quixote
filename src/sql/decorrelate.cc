@@ -608,8 +608,7 @@ bool NamesField(const std::vector<ColumnRef>& cols, const ExprAst& ast) {
 }
 
 // Fails for a name that the grouped query around a subquery has, but not its groups.
-static void RefuseUngroupedOuterRead(PlannerState& st, const PlannedSelect& around, const ExprAst& ast) {
-  if (!ScopeHas(around.from, ast)) return;
+[[noreturn]] static void RefuseUngroupedOuterRead(PlannerState& st, const PlannedSelect& around, const ExprAst& ast) {
   SelectAst sel = around.sel;
   sel.items = ExpandSelectStars(sel.items, around.from);
   ResolveItemAliases(sel.items, around.from);
@@ -677,17 +676,31 @@ void RefuseOuterAggregates(PlannerState& st, const ExprAst& ast, const std::vect
   ForEachPart(ast, [&](const ExprAst& part) { RefuseOuterAggregates(st, part, own); });
 }
 
+// Whether a subquery is in a key of GROUP BY ALL, which is any item without an aggregate. Then the groups have all that it reads.
+static bool InKeyOfAll(const SelectAst& sel, Position subquery) {
+  const auto has = [&](const auto& self, const ExprAst& part) -> bool {
+    detail::CheckStack(part.nesting);
+    bool found = part.subquery && part.subquery->pos.offset == subquery.offset;
+    if (!found) ForEachPart(part, [&](const ExprAst& inner) { found = found || self(self, inner); });
+    return found;
+  };
+  return sel.group_by_all && std::ranges::any_of(sel.items, [&](const auto& item) { return has(has, item.expr) && !ContainsAggregate(item.expr); });
+}
+
 void RefuseOuterRead(PlannerState& st, const ExprAst& ast, const std::vector<ColumnRef>& own) {
   if (ast.kind != ExprKind::Column || ScopeHasColumn(own, ast)) return;
   for (size_t i = st.outer_scopes.size(); i-- > 0;) {
     const auto& columns = st.outer_scopes[i].columns;
     const auto& reader = st.outer_scopes[i].reader;
+    const auto* select = st.outer_scopes[i].select;
+    const bool nearest = i + 1 == st.outer_scopes.size();
     if (!ScopeHasColumn(*columns, ast)) {
-      if (st.outer_scopes[i].select && ast.physical.empty()) RefuseUngroupedOuterRead(st, *st.outer_scopes[i].select, ast);
-      continue;
+      const bool grouped = select && ast.physical.empty() && ScopeHas(select->from, ast);
+      const bool key = grouped && (!reader.empty() || !nearest || st.outer_scopes[i].only_from) && InKeyOfAll(select->sel, st.outer_scopes[i].subquery);
+      if (grouped && !key) RefuseUngroupedOuterRead(st, *select, ast);
+      if (!key) continue;
     }
     // The clauses of the subquery itself are bound already, so this is another mistake.
-    const bool nearest = i + 1 == st.outer_scopes.size();
     if (reader.empty() && nearest && !st.outer_scopes[i].only_from) return;
     st.reads.outer = true;
     PlanAgain(st, st.reads.further_in, st.outer_scopes[i].subquery, st.outer_scopes[i].part_of);
@@ -6114,10 +6127,7 @@ std::optional<ExprAst> DecorrelateExists(PlannerState& st, Relation& rel, const 
   const JoinType jtype = negated ? JoinType::LeftAnti : JoinType::LeftSemi;
   std::vector<ColumnRef> combined_scope;
   if (residual) combined_scope = CombinedScope(inner.columns, rel.columns);
-  const bool flip = !st.inferred_params &&
-                    (!residual || IsNonThrowingBound(combined_scope, *residual, detail::Overflow::MayHide)) &&
-                    EstimateCardinality(rel.query) < EstimateCardinality(inner.query);
-  rel.query = flip
+  rel.query = KeepLeft(st, rel.query, inner.query, jtype, combined_scope, residual)
       ? inner.query.Join(rel.query, inner_key_names, outer_key_names, FlipJoinType(jtype), residual)
       : rel.query.Join(inner.query, outer_key_names, inner_key_names, jtype, residual);
   RestoreRelationCols(rel);
@@ -6303,14 +6313,13 @@ ExprAst DecorrelateTupleInMark(PlannerState& st, Relation& rel, const ExprAst& i
   std::vector<std::string> inner_val_names(all_inner_keys.begin() + static_cast<ptrdiff_t>(n_corr), all_inner_keys.end());
 
   std::optional<Expr> residual;
-  bool non_throwing = true;
+  std::vector<ColumnRef> combined_scope;
   if (auto res_ast = CombineConjuncts(split.corr_other)) {
-    std::vector<ColumnRef> combined_scope = CombinedScope(inner.columns, rel.columns);
+    combined_scope = CombinedScope(inner.columns, rel.columns);
     ExprAst bound_res = *res_ast;
     BindOuterRefsToPhysical(bound_res, inner.columns, rel.columns);
     auto rb = CoerceTo(st, BindExpr(st, bound_res, combined_scope, nullptr, nullptr, Type::Boolean),
                        Type::Boolean, bound_res.pos);
-    non_throwing = IsNonThrowingBound(combined_scope, rb.expr, detail::Overflow::MayHide);
     residual = std::move(rb.expr);
   }
 
@@ -6337,9 +6346,7 @@ ExprAst DecorrelateTupleInMark(PlannerState& st, Relation& rel, const ExprAst& i
     inner.query = inner.query.Select(std::move(tag_proj));
   }
 
-  const bool flip = !st.inferred_params && non_throwing &&
-                    EstimateCardinality(rel.query) < EstimateCardinality(inner.query);
-  rel.query = flip
+  rel.query = KeepLeft(st, rel.query, inner.query, JoinType::Left, combined_scope, residual)
       ? inner.query.Join(rel.query, inner_corr_names, outer_corr_names, JoinType::Right, residual)
       : rel.query.Join(inner.query, outer_corr_names, inner_corr_names, JoinType::Left, residual);
 
@@ -6458,10 +6465,7 @@ std::optional<ExprAst> DecorrelateInSubquery(PlannerState& st, Relation& rel, co
                          Type::Boolean, bound_res.pos);
       residual = std::move(rb.expr);
     }
-    const bool flip = !st.inferred_params &&
-                      (!residual || IsNonThrowingBound(combined_scope, *residual, detail::Overflow::MayHide)) &&
-                      EstimateCardinality(rel.query) < EstimateCardinality(inner.query);
-    rel.query = flip
+    rel.query = KeepLeft(st, rel.query, inner.query, JoinType::LeftSemi, combined_scope, residual)
         ? inner.query.Join(rel.query, all_inner_keys, all_outer_keys, JoinType::RightSemi, residual)
         : rel.query.Join(inner.query, all_outer_keys, all_inner_keys, JoinType::LeftSemi, residual);
     RestoreRelationCols(rel);
@@ -6582,11 +6586,8 @@ std::optional<ExprAst> DecorrelateInSubquery(PlannerState& st, Relation& rel, co
     }
     std::vector<ColumnRef> combined_scope;
     if (residual) combined_scope = CombinedScope(inner.columns, rel.columns);
-    const bool flip = !st.inferred_params &&
-                      (!residual || IsNonThrowingBound(combined_scope, *residual, detail::Overflow::MayHide)) &&
-                      EstimateCardinality(rel.query) < EstimateCardinality(inner.query);
     const JoinType type = negated ? JoinType::LeftAnti : JoinType::LeftSemi;
-    rel.query = flip
+    rel.query = KeepLeft(st, rel.query, inner.query, type, combined_scope, residual)
         ? inner.query.Join(rel.query, all_inner_keys, all_outer_keys, FlipJoinType(type), residual)
         : rel.query.Join(inner.query, all_outer_keys, all_inner_keys, type, residual);
     RestoreRelationCols(rel);
@@ -6728,7 +6729,6 @@ ExprAst DecorrelateExistsMark(PlannerState& st, Relation& rel, const ExprAst& ex
 
   // Correlated EXISTS / NOT EXISTS with non-equality residual: single-pass outer row-id
   // Left/Right join collapsed by row_id so multiple marks scale linearly in plan size.
-  const bool non_throwing = IsNonThrowingBound(combined_scope, *residual, detail::Overflow::MayHide);
   const std::string rid_p = st.FreshCol("__rid");
   const std::string tag_p = st.FreshCol("__exh");
   const std::string cnt_p = st.FreshCol("__exc");
@@ -6741,9 +6741,7 @@ ExprAst DecorrelateExistsMark(PlannerState& st, Relation& rel, const ExprAst& ex
     tag_proj.push_back(Lit(int64_t{1}).Alias(tag_p));
     inner.query = inner.query.Select(std::move(tag_proj));
   }
-  const bool flip = !st.inferred_params && non_throwing &&
-                    EstimateCardinality(rel.query) < EstimateCardinality(inner.query);
-  rel.query = flip
+  rel.query = KeepLeft(st, rel.query, inner.query, JoinType::Left, combined_scope, residual)
       ? inner.query.Join(rel.query, inner_key_names, outer_key_names, JoinType::Right, residual)
       : rel.query.Join(inner.query, outer_key_names, inner_key_names, JoinType::Left, residual);
   std::vector<Expr> aggs;
@@ -6952,7 +6950,6 @@ ExprAst DecorrelateInMark(PlannerState& st, Relation& rel, const ExprAst& in_ast
   auto rb = CoerceTo(st, BindExpr(st, bound_res, combined_scope, nullptr, nullptr, Type::Boolean),
                      Type::Boolean, bound_res.pos);
   const Expr residual = std::move(rb.expr);
-  const bool non_throwing = IsNonThrowingBound(combined_scope, residual, detail::Overflow::MayHide);
 
   const std::string rid_p = st.FreshCol("__rid");
   const std::string tag_p = st.FreshCol("__inh");
@@ -6968,9 +6965,7 @@ ExprAst DecorrelateInMark(PlannerState& st, Relation& rel, const ExprAst& in_ast
     tag_proj.push_back(Lit(int64_t{1}).Alias(tag_p));
     inner.query = inner.query.Select(std::move(tag_proj));
   }
-  const bool flip = !st.inferred_params && non_throwing &&
-                    EstimateCardinality(rel.query) < EstimateCardinality(inner.query);
-  rel.query = flip
+  rel.query = KeepLeft(st, rel.query, inner.query, JoinType::Left, combined_scope, residual)
       ? inner.query.Join(rel.query, inner_corr_names, outer_corr_names, JoinType::Right, residual)
       : rel.query.Join(inner.query, outer_corr_names, inner_corr_names, JoinType::Left, residual);
 
@@ -7284,7 +7279,6 @@ ExprAst DecorrelateQuantifiedMark(PlannerState& st, Relation& rel, const ExprAst
   auto rb = CoerceTo(st, BindExpr(st, bound_res, combined_scope, nullptr, nullptr, Type::Boolean),
                      Type::Boolean, bound_res.pos);
   const Expr residual = std::move(rb.expr);
-  const bool non_throwing = IsNonThrowingBound(combined_scope, residual, detail::Overflow::MayHide);
 
   const std::string rid_p = st.FreshCol("__rid");
   const std::string tag_p = st.FreshCol("__qtag");
@@ -7300,9 +7294,7 @@ ExprAst DecorrelateQuantifiedMark(PlannerState& st, Relation& rel, const ExprAst
     tag_proj.push_back(Lit(int64_t{1}).Alias(tag_p));
     inner.query = inner.query.Select(std::move(tag_proj));
   }
-  const bool flip = !st.inferred_params && non_throwing &&
-                    EstimateCardinality(rel.query) < EstimateCardinality(inner.query);
-  rel.query = flip
+  rel.query = KeepLeft(st, rel.query, inner.query, JoinType::Left, combined_scope, residual)
       ? inner.query.Join(rel.query, inner_corr_names, outer_corr_names, JoinType::Right, residual)
       : rel.query.Join(inner.query, outer_corr_names, inner_corr_names, JoinType::Left, residual);
 

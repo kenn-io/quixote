@@ -201,22 +201,6 @@ def test_the_binding_tests_use_every_public_name(manifest_tool):
                          "or its file to BINDING_TESTS in scripts/wheel_manifest.py if that takes no longer than a second")
 
 
-def test_the_engine_is_compared_without_the_time_of_the_build(manifest_tool, tmp_path):
-    def digest(name, data):
-        with zipfile.ZipFile(tmp_path / "wheel.zip", "w") as archive:
-            archive.writestr(name, data)
-        with zipfile.ZipFile(tmp_path / "wheel.zip") as archive:
-            return manifest_tool.engine_digest(archive, name)
-
-    def library(stamp, code):
-        header = b"MZ" + bytes(0x3A) + (0x40).to_bytes(4, "little")
-        return header + b"PE\0\0" + bytes(4) + stamp.to_bytes(4, "little") + code
-
-    assert digest("a.dll", library(1, b"engine")) == digest("a.dll", library(2, b"engine"))
-    assert digest("a.dll", library(1, b"engine")) != digest("a.dll", library(1, b"Engine"))
-    assert digest("a.so", library(1, b"engine")) != digest("a.so", library(2, b"engine"))
-
-
 def test_cli_validate_checks(tmp_path):
     script = ROOT / "scripts/wheel_manifest.py"
     valid = tmp_path / "valid.xml"
@@ -497,16 +481,10 @@ def candidates(tmp_path, request):
             payload = f"native fixture {platform} {abi}".encode()
             wheel = wheels / f"quixote_engine-0.1.0a1-{abi}-{abi}-{platform}.whl"
             module_name = f"_native.{abi}-win_amd64.pyd" if platform_os == "windows" else "_native.so"
-            driver = (
-                "libquixote_adbc.dylib" if platform_os == "darwin"
-                else "quixote_adbc.dll" if platform_os == "windows"
-                else "libquixote_adbc.so"
-            )
             with zipfile.ZipFile(wheel, "w") as archive:
                 archive.writestr(f"quixote/{module_name}", payload)
                 archive.writestr("quixote/__init__.pyi", "class Query: ...")
                 archive.writestr("quixote/py.typed", "")
-                archive.writestr("quixote/" + driver, "fixture driver")
                 for name in ["adbc-LICENSE.txt", "adbc-NOTICE.txt", "arrow-LICENSE.txt", "arrow-NOTICE.txt",
                              "nanoarrow-LICENSE.txt", "nanoarrow-NOTICE.txt",
                              "nanobind.txt", "thrift-LICENSE.txt", "thrift-NOTICE.txt", "zstd-LICENSE.txt",
@@ -531,7 +509,7 @@ def candidates(tmp_path, request):
                 (directory / name).write_bytes(data)
             (directory / "artifact.json").write_text(json.dumps(dict(
                 outcome="passed", wheel=dict(name=wheel.name, sha256=hashlib.sha256(wheel.read_bytes()).hexdigest()),
-                module=dict(name=module_name, sha256=hashlib.sha256(payload).hexdigest()),
+                module=dict(name=module_name, sha256=hashlib.sha256(payload).hexdigest()), engine=f"fixture engine of {platform}",
                 reports={name: hashlib.sha256(data).hexdigest() for name, data in reports.items()})))
             records.append(dict(version="0.1.0a1", python=f"3.{minor}.0 fixture",
                                 module_sha256=hashlib.sha256(payload).hexdigest(),
@@ -569,21 +547,28 @@ def test_manifest_rejects_wheel_missing_unicode_license(candidates, manifest_too
         manifest_tool.write_manifest(source, wheels, tmp_path / "manifest.json")
 
 
-def test_manifest_rejects_a_wheel_with_another_engine(candidates, manifest_tool, tmp_path):
+@pytest.mark.parametrize("platform", ["linux", "windows"])
+@pytest.mark.parametrize("engine", ["of another build", None])
+def test_manifest_rejects_a_wheel_with_another_engine(candidates, manifest_tool, tmp_path, engine, platform):
     source, wheels = candidates
-    wheel, = wheels.glob("*cp313*manylinux*x86_64.whl")
-    with zipfile.ZipFile(wheel) as archive:
-        contents = {name: archive.read(name) for name in archive.namelist()}
-    contents["quixote/libquixote_adbc.so"] += b" of another build"
-    with zipfile.ZipFile(wheel, "w") as archive:
-        for name, payload in contents.items():
-            archive.writestr(name, payload)
-    path = wheels / "evidence/cp313-linux/artifact.json"
-    record = json.loads(path.read_text())
-    record["wheel"]["sha256"] = hashlib.sha256(wheel.read_bytes()).hexdigest()
-    path.write_text(json.dumps(record))
+    path = wheels / f"evidence/cp313-{platform}/artifact.json"
+    path.write_text(json.dumps(json.loads(path.read_text()) | {"engine": engine}))
     with pytest.raises(ValueError, match="cp313.*another engine"):
         manifest_tool.write_manifest(source, wheels, tmp_path / "manifest.json")
+
+
+def test_the_engine_of_two_builds_is_the_same_if_only_the_binding_differs(manifest_tool, tmp_path):
+    def build(name, **objects):
+        for target, payload in objects.items():
+            path = tmp_path / name / "CMakeFiles" / f"{target}.dir" / "src" / "a.cc.o"
+            path.parent.mkdir(parents=True)
+            path.write_text(payload)
+        return manifest_tool.engine_digest(tmp_path / name)
+    first = build("cp313", quixote_core="engine", quixote_parquet="files", _native="binding of 3.13")
+    assert first == build("cp314", quixote_core="engine", quixote_parquet="files", _native="binding of 3.14")
+    assert first != build("changed", quixote_core="another", quixote_parquet="files", _native="binding of 3.13")
+    assert first == build("with_the_program", quixote_core="engine", quixote_parquet="files", quixote_command="main", _native="binding of 3.11")
+    assert build("nothing", _native="binding") is None
 
 
 @pytest.mark.parametrize("fault", ["missing", "extra", "hash", "source", "failure", "metadata", "tag",

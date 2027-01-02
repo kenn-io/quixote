@@ -419,6 +419,24 @@ Vector Compute(KernelScratch& scratch, const BoundExpr& expr, std::span<const Co
     scratch.next = slot + 1;
     return result;
   }
+  if (expr.op == Op::OrNull) {
+    auto result = Evaluate(scratch, *expr.left, batch, begin, count, selection, narrow_decimals);
+    if (!result.errors) return result;
+    auto& validity = scratch.slots[slot].validity;
+    validity.assign((result.offset + count + 7) / 8, 0);
+    for (uint64_t row = 0; row < count; ++row) bits::SetBitTo(validity.data(), result.offset + row, IsValid(result, row) && !HasError(result, row));
+    result.validity = validity.data();
+    result.errors = nullptr;
+    return result;
+  }
+  if (expr.op == Op::Fails) {
+    const auto left = Evaluate(scratch, *expr.left, batch, begin, count, selection, narrow_decimals);
+    auto& out = scratch.slots[slot];
+    out.values.assign(count, 0);
+    for (uint64_t row = 0; left.errors && row < count; ++row) out.values[row] = HasError(left, row);
+    scratch.next = slot + 1;
+    return {Vector::Integers, reinterpret_cast<const std::byte*>(out.values.data())};
+  }
   if (expr.op == Op::Assert) {
     const auto left = Evaluate(scratch, *expr.left, batch, begin, count, selection, narrow_decimals);
     auto& out = scratch.slots[slot];

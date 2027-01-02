@@ -1,12 +1,13 @@
 {
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
   "description": [
-    "Four things need more than a new number, so no manager reads them. The code in third_party/ and src/vendor/ and the tables of time zones and letters are copied or generated, and third_party/provenance.json has their hashes. cmake/Vortex.cmake needs a checkout with the same hashes, and CI does not build it. The oneTBB of ci.yml is the oldest that the TBB executor promises to accept. tests/fixtures/parquet/generate.py names the versions that wrote the files beside it."
+    "Four things need more than a new number, so no manager reads them. The code in third_party/ and src/vendor/ and the tables of time zones and letters are copied or generated, and third_party/provenance.json has their hashes. cmake/Vortex.cmake needs a new commit, a new hash of its header and a new Rust version together. The oneTBB of mise.toml is the oldest that the TBB executor promises to accept. tests/fixtures/parquet/generate.py names the versions that wrote the files beside it."
   ],
   "addLabels": ["dependencies"],
   "extends": ["config:recommended", "schedule:weekly", "github>kenn-io/actions//renovate/release-age"],
   "timezone": "America/New_York",
   "osvVulnerabilityAlerts": true,
+  "fetchChangeLogs": "off",
   "prCreation": "not-pending",
   "constraints": {
     "ghActionsLock": "v0.3.0"
@@ -16,9 +17,9 @@
   },
   "customDatasources": {
     "llvm-windows": {
-      "description": "The LLVM releases that have an archive for Windows, with the hash that GitHub shows for it.",
+      "description": "The LLVM releases that have the archives for Windows on x86-64 and ARM.",
       "defaultRegistryUrlTemplate": "https://api.github.com/repos/llvm/llvm-project/releases?per_page=30",
-      "transformTemplates": ["{\"releases\": [$[prerelease = false].($file := assets[$match(name, /^clang\\+llvm-[0-9.]+-x86_64-pc-windows-msvc\\.tar\\.xz$/)]; $file.digest ? {\"version\": $substringAfter(tag_name, \"llvmorg-\"), \"releaseTimestamp\": published_at, \"digest\": $substringAfter($file.digest, \"sha256:\")})]}"]
+      "transformTemplates": ["{\"releases\": [$[prerelease = false and $count(assets[$match(name, /^clang\\+llvm-[0-9.]+-(x86_64|aarch64)-pc-windows-msvc\\.tar\\.xz$/)]) = 2].{\"version\": tag_name, \"releaseTimestamp\": published_at}]}"]
     }
   },
   "packageRules": [
@@ -34,13 +35,7 @@
       "groupSlug": "github-actions"
     },
     {
-      "description": ["AGENTS.md names the Go that docs.yml installs."],
-      "matchPackageNames": ["actions/go-versions"],
-      "groupName": "GitHub Actions",
-      "groupSlug": "github-actions"
-    },
-    {
-      "matchManagers": ["pep621"],
+      "matchManagers": ["pep621", "pip_requirements"],
       "groupName": "Python dependencies",
       "groupSlug": "python-dependencies"
     },
@@ -51,12 +46,12 @@
       "groupSlug": "python-dependencies"
     },
     {
-      "matchPackageNames": ["ccache/ccache", "cmake", "ninja", "rui314/mold"],
+      "matchPackageNames": ["ccache/ccache", "Kitware/CMake", "ninja-build/ninja", "rui314/mold"],
       "groupName": "C++ build tools",
       "groupSlug": "cpp-build-tools"
     },
     {
-      "description": ["Each uv release lists the Python builds that it can install, so a new Python can need a new uv."],
+      "description": ["Each uv release lists the Python builds that it can install, so a new Python can need a new uv. The Pythons that test the wheels are the newest that uv lists for each minor version."],
       "matchPackageNames": ["astral-sh/uv", "python"],
       "groupName": "uv and Python",
       "groupSlug": "uv-python"
@@ -95,8 +90,19 @@
     },
     {
       "description": ["From 3.0 on, mold for ARM needs glibc 2.30. The image of the wheels has 2.28."],
-      "matchDepTypes": ["aarch64-linux.tar.gz"],
+      "matchDepNames": ["github:rui314/mold"],
       "allowedVersions": "<3"
+    },
+    {
+      "matchManagers": ["mise"],
+      "matchPackageNames": ["uxlfoundation/oneTBB"],
+      "enabled": false
+    },
+    {
+      "description": ["Some LLVM releases have no archive for Windows, so take only those that do."],
+      "matchManagers": ["mise"],
+      "matchPackageNames": ["llvm/llvm-project"],
+      "overrideDatasource": "custom.llvm-windows"
     },
     {
       "description": ["The oldest supported Python changes only on purpose."],
@@ -128,61 +134,6 @@
   ],
   "customManagers": [
     {
-      "description": ["ccache and mold, each with the hash of its archive on the next line."],
-      "customType": "regex",
-      "managerFilePatterns": ["/^\\.github/workflows/[^/]+\\.yml$/"],
-      "matchStrings": [
-        "github\\.com/(?<packageName>ccache/ccache|rui314/mold)/releases/download/(?<currentValue>v[\\d.]+)/(?<depName>ccache|mold)-[\\d.]+-(?<depType>\\S+) -o prefix/\\w+/archive\\n(?<indentation> +)printf '%s  %s\\\\n' (?<currentDigest>[a-f0-9]{64}) "
-      ],
-      "autoReplaceStringTemplate": "github.com/{{{packageName}}}/releases/download/{{{newValue}}}/{{{depName}}}-{{{replace '^v' '' newValue}}}-{{{depType}}} -o prefix/{{{depName}}}/archive\n{{{indentation}}}printf '%s  %s\\n' {{{newDigest}}} ",
-      "datasourceTemplate": "github-release-attachments"
-    },
-    {
-      "description": ["The same two in the matrix of wheels.yml."],
-      "customType": "regex",
-      "managerFilePatterns": ["/^\\.github/workflows/wheels\\.yml$/"],
-      "matchStrings": [
-        "(?<depName>ccache|mold)-archive: (?<currentValue>v[\\d.]+)/\\w+-[\\d.]+-(?<depType>\\S+)\\n(?<indentation> +)\\w+-sha: (?<currentDigest>[a-f0-9]{64})"
-      ],
-      "autoReplaceStringTemplate": "{{{depName}}}-archive: {{{newValue}}}/{{{depName}}}-{{{replace '^v' '' newValue}}}-{{{depType}}}\n{{{indentation}}}{{{depName}}}-sha: {{{newDigest}}}",
-      "packageNameTemplate": "{{#if (equals depName 'mold')}}rui314/mold{{else}}ccache/ccache{{/if}}",
-      "datasourceTemplate": "github-release-attachments"
-    },
-    {
-      "description": ["Packages that workflows and the development guide install by name."],
-      "customType": "regex",
-      "managerFilePatterns": ["/^\\.github/workflows/[^/]+\\.yml$/", "/^docs/development\\.md$/"],
-      "matchStrings": [" (?<depName>[a-z][a-z0-9-]*)==(?<currentValue>\\d[\\d.]*)"],
-      "datasourceTemplate": "pypi"
-    },
-    {
-      "description": ["The Python that runs the tools."],
-      "customType": "regex",
-      "managerFilePatterns": ["/^\\.github/workflows/[^/]+\\.yml$/", "/^vercel\\.json$/", "/^docs/development\\.md$/"],
-      "matchStrings": ["(?:--no-bin |--python |cpython-)(?<currentValue>3\\.\\d+\\.\\d+)(?:[^ .\\d]| [^\\d])"],
-      "depNameTemplate": "python",
-      "datasourceTemplate": "python-version"
-    },
-    {
-      "description": ["The Pythons that test the wheels. Each stays on its minor version, because the wheels are for a fixed list of those."],
-      "customType": "regex",
-      "managerFilePatterns": ["/^\\.github/workflows/wheels\\.yml$/"],
-      "matchStringsStrategy": "recursive",
-      "matchStrings": ["(?:(?:--no-bin|for version in)(?: 3\\.\\d+\\.\\d+){2,}|--managed-python 3\\.\\d+\\.\\d+\\))", "(?<currentValue>3\\.\\d+\\.\\d+)"],
-      "depNameTemplate": "python",
-      "datasourceTemplate": "python-version",
-      "versioningTemplate": "regex:^(?<compatibility>3\\.\\d+)\\.(?<patch>\\d+)$"
-    },
-    {
-      "description": ["The LLVM that builds for Windows, with the hash of its archive on the next line."],
-      "customType": "regex",
-      "managerFilePatterns": ["/^\\.github/workflows/[^/]+\\.yml$/"],
-      "matchStrings": ["llvmorg-[\\d.]+/clang\\+llvm-(?<currentValue>[\\d.]+)-x86_64-pc-windows-msvc\\.tar\\.xz -o \\S+\\n +printf '%s  %s\\\\n' (?<currentDigest>[a-f0-9]{64}) "],
-      "depNameTemplate": "llvm",
-      "datasourceTemplate": "custom.llvm-windows",
-      "versioningTemplate": "semver"
-    },
-    {
       "customType": "regex",
       "managerFilePatterns": ["/^CMakeLists\\.txt$/", "/^docs/provenance\\.md$/", "/^third_party/provenance\\.json$/"],
       "matchStrings": [
@@ -196,21 +147,6 @@
       "managerFilePatterns": ["/^benchmarks/engines\\.py$/", "/^tests/tools/test_clickbench\\.py$/"],
       "matchStrings": ["\"(?<depName>[a-z][a-z0-9-]*)==(?<currentValue>\\d[\\w.]*)\""],
       "datasourceTemplate": "pypi"
-    },
-    {
-      "customType": "regex",
-      "managerFilePatterns": ["/^AGENTS\\.md$/"],
-      "matchStrings": ["Bash and Go (?<currentValue>\\d+\\.\\d+\\.\\d+)"],
-      "depNameTemplate": "go",
-      "packageNameTemplate": "actions/go-versions",
-      "datasourceTemplate": "github-releases",
-      "extractVersionTemplate": "^(?<version>\\d+\\.\\d+\\.\\d+)(-\\d+)?$"
-    },
-    {
-      "customType": "regex",
-      "managerFilePatterns": ["/^scripts/check-frontmatter\\.sh$/"],
-      "matchStrings": ["(?<depName>go\\.kenn\\.io/kit)/cmd/kennlint@(?<currentValue>v\\S+)"],
-      "datasourceTemplate": "go"
     }
   ]
 }

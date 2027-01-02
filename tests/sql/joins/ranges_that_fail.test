@@ -1,0 +1,38 @@
+# The scan of one table gets the range that the values of the other one leave. An end of it that cannot be computed is an error for each pair with equal
+# keys, also if the other end of the BETWEEN drops all of them. So it must not depend on what the scan reads.
+statement ok
+CREATE TABLE many AS SELECT i % 5 AS k, i % 100 AS x FROM range(1000) AS r(i)
+
+# Each x is less than each `low`. The `high` of the key 1 is no number.
+statement ok
+CREATE TABLE few AS SELECT * FROM (VALUES (0, 101, '120'), (1, 110, 'x'), (2, 120, '125')) AS t(k, low, high)
+
+foreach type TINYINT INTEGER BIGINT UTINYINT UBIGINT DOUBLE "DECIMAL(10, 2)"
+
+# DuckDB does not compute the second end then.
+skipif duckdb
+statement error Invalid
+SELECT count(*) AS n FROM many m JOIN few f ON m.k = f.k AND m.x BETWEEN f.low AND CAST(f.high AS ${type})
+----
+invalid cast: a string cannot be converted
+
+# DuckDB does not compute the second end then.
+skipif duckdb
+statement error Invalid
+SELECT count(*) AS n FROM few f JOIN many m ON m.k = f.k AND m.x BETWEEN f.low AND CAST(f.high AS ${type})
+----
+invalid cast: a string cannot be converted
+
+statement error Invalid
+SELECT count(*) AS n FROM many m JOIN few f ON m.k = f.k AND m.x BETWEEN CAST(f.high AS ${type}) AND f.low - 110
+----
+invalid cast: a string cannot be converted
+
+# Nobody needs the row with the key 1.
+query
+SELECT count(*) AS n FROM many m JOIN few f ON m.k = f.k + 5 AND m.x BETWEEN f.low - 80 AND CAST(f.high AS ${type})
+----
+n int64
+0
+
+endloop

@@ -18,6 +18,7 @@
 #include <cmath>
 #include <cstring>
 #include <mutex>
+#include <numeric>
 #include <tuple>
 #include <type_traits>
 #include <variant>
@@ -67,13 +68,23 @@ Int128 Value(Type type, const Column& column, uint64_t row) {
   throw EngineError(ErrorCode::Internal, "unsupported sort type");
 }
 
+// Not inline, so that plain texts pay no more than the test for it.
+[[gnu::noinline]] StringValue TextOfEntry(const Column& column, uint64_t row) {
+  return Valid(column, row) ? StringAt(*Dictionary(column), Load<uint32_t>(column, row)) : StringValue();
+}
+// The text in a row of an input batch, which can come as the number of a dictionary entry. In files and results there are only texts.
+inline StringValue TextAt(const Column& column, uint64_t row) {
+  if (column.children) [[unlikely]] return TextOfEntry(column, row);
+  return StringAt(column, row);
+}
+
 // Offer the worst row of a full heap to the scan. A null bounds nothing here:
 // rows on either side of it still need the operator's own comparison.
 void PublishCutoff(TopKCutoff& cutoff, const BoundPlan& plan, std::span<const Column> columns, uint64_t row,
                    uint64_t ordinal) {
   const auto c = plan.order.front().column;
   if (!Valid(columns[c], row)) return;
-  if (cutoff.is_text()) cutoff.TightenText(*StringAt(columns[c], row), ordinal);
+  if (cutoff.is_text()) cutoff.TightenText(*TextAt(columns[c], row), ordinal);
   else cutoff.Tighten(Value(plan.schema.fields[c].type, columns[c], row), ordinal);
 }
 
@@ -303,6 +314,7 @@ struct ExternalSort {
   bool together = false;   // Whether they order it together.
   size_t fan_in = max_fan_in;  // Less once there was no memory for so many. See MergeFewer().
   uint64_t emitted = 0, input_offset = 0, largest_frame = 0;
+  int refused = 0;  // How many steps of a merge in a row got no memory. See TriesAgain().
   bool flush = false, final_merge = false;
   // Several contexts use these at once.
   std::shared_ptr<RunWriter> writer;
@@ -323,7 +335,7 @@ bool BeforeRows(const BoundPlan& plan, std::span<const Column> a, uint64_t left,
     if (!va) continue;
     const auto type = plan.schema.fields[key.column].type;
     if (type.has_byte_offsets() || type.is_floating()) {
-      auto cmp = type.has_byte_offsets() ? StringAt(ca, left)->compare(*StringAt(cb, right)) :
+      auto cmp = type.has_byte_offsets() ? TextAt(ca, left)->compare(*TextAt(cb, right)) :
                 type == Type::Float32 ? FloatCompare(Load<float>(ca, left), Load<float>(cb, right)) :
                 FloatCompare(Load<double>(ca, left), Load<double>(cb, right));
       if (cmp) return key.descending ? cmp > 0 : cmp < 0;
@@ -382,7 +394,7 @@ inline HeapStep NextHeapStep(uint64_t rows, uint64_t done, bool from_end) {
                         uint64_t worst_row, bool earlier) {
   const auto& key = plan.order.front();
   const StringColumnView values(columns[key.column]);
-  const auto threshold = StringAt(worst[key.column], worst_row);
+  const auto threshold = TextAt(worst[key.column], worst_row);
   for (; row < end; ++row) {
     const auto value = values.Get(row);
     if (value.has_value() != threshold.has_value()) {
@@ -406,6 +418,46 @@ inline HeapStep NextHeapStep(uint64_t rows, uint64_t done, bool from_end) {
   return row;
 }
 
+// How many bytes the text in a row has, which can come as the number of a dictionary entry.
+uint64_t TextBytes(const Column& column, uint64_t row) {
+  const auto index = column.offset + row;
+  const auto* const entries = Dictionary(column);
+  if (!entries) return static_cast<uint64_t>(StringOffset(column, index + 1) - StringOffset(column, index));
+  if (!Valid(column, row)) return 0;  // Any number can be there.
+  const uint64_t entry = Load<uint32_t>(column, row);
+  return static_cast<uint64_t>(StringOffset(*entries, entry + 1) - StringOffset(*entries, entry));
+}
+// Those of the first `rows` rows, or about so many if they come as numbers.
+uint64_t AboutTextBytes(const Column& column, uint64_t rows) {
+  if (!Dictionary(column)) return static_cast<uint64_t>(StringOffset(column, column.offset + rows) - StringOffset(column, column.offset));
+  const auto step = rows / 256 + 1;
+  uint64_t bytes = 0, looked = 0;
+  for (uint64_t row = 0; row < rows; row += step, ++looked) bytes += TextBytes(column, row);
+  return looked ? static_cast<uint64_t>(double(bytes) / double(looked) * double(rows)) : 0;
+}
+// Moves the columns of a batch to one of its rows, which is written to disk without a copy of its values. A file has no dictionaries.
+void GoToRow(const std::shared_ptr<QueryBudget>& budget, const Schema& schema, std::span<Column> columns, uint64_t row) {
+  for (size_t c = 0; c < columns.size(); ++c) {
+    auto& column = columns[c];
+    const auto* const entries = Dictionary(column);
+    if (!entries) {
+      column.offset += row;
+      continue;
+    }
+    const auto width = schema.fields[c].type.offset_width();
+    const uint64_t entry = Valid(column, row) ? Load<uint32_t>(column, row) : 0;
+    if (Valid(column, row) && entries->offset_width == width) {
+      column = Column(entries->values, {}, entry, 0, entries->offsets, width);
+    } else if (Valid(column, row) && width == 8) {
+      // The dictionary of a Parquet file has offsets of 4 bytes, also for a type with 8.
+      const std::array<int64_t, 2> ends{static_cast<int64_t>(StringOffset(*entries, entry)), static_cast<int64_t>(StringOffset(*entries, entry + 1))};
+      column = Column(entries->values, {}, 0, 0, Buffer::Copy(budget, std::as_bytes(std::span(ends))), width);
+    } else {
+      const auto text = TextAt(column, row);
+      column = MakeStrings(budget, 1, width, [&](size_t) { return text; });
+    }
+  }
+}
 }  // namespace
 
 RowSizes::RowSizes(const Schema& schema) : fixed_(sizeof(SortRow)), fields_(schema.fields.size()) {
@@ -429,8 +481,7 @@ uint64_t RowSizes::Varying(std::span<const Column> columns, uint64_t row) const 
   for (const auto& [c, type] : varying_) {
     const auto& column = columns[c];
     if (type.has_byte_offsets()) {
-      const auto index = column.offset + row;
-      bytes += 1u + column.offset_width + (StringOffset(column, index + 1) - StringOffset(column, index));
+      bytes += 1u + type.offset_width() + TextBytes(column, row);
     } else {
       bytes += ColumnRangeBytes(type, column, row, 1);
     }
@@ -609,6 +660,49 @@ bool BatchHasBorrowedBuffers(const Batch& batch, const QueryBudget& budget) {
   return false;
 }
 
+// What the batches keep in memory that a heap of best rows has taken. That can be much more than their rows, which can be a part of large
+// pages.
+class TakenBytes {
+ public:
+  static uint64_t Of(const Batch& batch, const QueryBudget& budget) {
+    uint64_t bytes = 0;
+    const void* last = nullptr;
+    Visit(Columns(batch), budget, [&](const void* origin, uint64_t more) { bytes += std::exchange(last, origin) == origin ? 0 : more; });
+    return bytes;
+  }
+  // Batches one after another are often parts of the same pages, and these count once.
+  void Add(const Batch& batch, const QueryBudget& budget) {
+    std::size_t at = 0;
+    const void* last = nullptr;
+    Visit(Columns(batch), budget, [&](const void* origin, uint64_t more) {
+      if (at == before_.size()) before_.push_back(nullptr);
+      const bool known = std::exchange(before_[at++], origin) == origin;
+      if (std::exchange(last, origin) != origin && !known) bytes_ += more;
+    });
+  }
+  void Reset() { bytes_ = 0; }
+  // Whether to look which batches to copy the rows out of. That takes time for each row of the heap, so there have to be some bytes for each.
+  bool AreMany(const QueryBudget& budget, bool memory_is_short, std::size_t rows) const {
+    const auto most = memory_is_short ? 1 : std::clamp<uint64_t>(budget.state()->limit / 64, 64 << 10, 4 << 20);
+    return bytes_ >= std::max<uint64_t>(most, 128 * uint64_t{rows});
+  }
+  // Whether a batch keeps so much more than these of its rows that a copy of them pays.
+  static bool PaysToCopy(uint64_t rows, uint64_t kept) { return kept >= 2 * rows + 1024; }
+
+ private:
+  // The allocations of the query. Not the entries of a dictionary, which many batches have.
+  template <class F>
+  static void Visit(std::span<const Column> columns, const QueryBudget& budget, const F& visit) {
+    for (const auto& column : columns) {
+      for (const auto* buffer : {&column.values, &column.validity, &column.offsets})
+        if (buffer->capacity() && buffer->ChargedTo(budget)) visit(buffer->storage().origin, buffer->capacity());
+      if (column.children && !Dictionary(column)) Visit(column.children->columns, budget, visit);
+    }
+  }
+  uint64_t bytes_ = 0;
+  std::vector<const void*> before_;  // the allocations of the last batch
+};
+
 struct GatherSource {
   const std::byte* values;
   const uint8_t* validity;
@@ -626,9 +720,12 @@ struct StringGatherSource {
 
 // Where the values of one column are in each batch. Only for columns that TryGatherFixedColumn and TryGatherStrings can gather.
 struct ColumnSources {
-  explicit ColumnSources(std::pmr::memory_resource* resource) : fixed(resource), texts(resource) {}
+  explicit ColumnSources(std::pmr::memory_resource* resource) : fixed(resource), texts(resource), numbers(resource) {}
   std::pmr::vector<GatherSource> fixed;
   std::pmr::vector<StringGatherSource> texts;
+  // Of the batches whose texts come as the numbers of dictionary entries, and null for others. Empty if none do. The offsets and bytes
+  // in `texts` are those of the entries then, and the rest is of the rows.
+  std::pmr::vector<const std::byte*> numbers;
   bool any_nulls = false, any_narrow = false, all_narrow = true;
   bool other_offsets = false;  // Whether a batch has offsets of another width than the type.
   uint8_t min_narrow = UINT8_MAX, max_narrow = 0;
@@ -825,10 +922,10 @@ class SortState {
         plan_(std::move(plan)), output_(std::move(output)), collect_(collect),
         unordered_input_(input_->channel && !input_->channel->ordered_output),
         spill_ordinals_(unordered_input_ || track_row_ordinals),
-        contexts_(std::max<std::size_t>(1, contexts)), order_rows_(steps.order), sample_rows_(steps.sample), cut_times_(steps.cut), spill_heap_(steps.spill_heap), piece_bytes_(steps.piece), addresses_(steps.addresses),
+        contexts_(std::max<std::size_t>(1, contexts)), order_rows_(steps.order), sample_rows_(steps.sample), cut_times_(steps.cut), spill_heap_(steps.spill_heap), piece_bytes_(steps.piece), divided_bytes_(steps.divided), addresses_(steps.addresses),
         kept_free_(std::max<uint64_t>(contexts_ * steps.free, budget_->state()->limit / 16)), claims_(budget_->state()),
         batches_(resource_.get()), order_(resource_.get()), batch_numbers_(resource_.get()),
-        buffered_(resource_.get()), buffered_numbers_(resource_.get()),
+        buffered_(resource_.get()), buffered_numbers_(resource_.get()), marks_(resource_.get()), split_(resource_.get()),
         next_row_ordinal_(next_row_ordinal),
         collected_resource_(std::make_shared<BudgetResource>(budget_)),
         collected_(collected_resource_.get()), position_(plan_->row_offset), offset_(plan_->row_offset),
@@ -868,6 +965,7 @@ class SortState {
     if (mode == EmitMode::Done) return collect_ ? InvokeResult::Waiting : InvokeResult::Finished;
     if (mode == EmitMode::ParallelCollect) return ParallelCollectStep(query, index);
     if (mode == EmitMode::ParallelStream) return ParallelStreamStep(query, index);
+    if (mode == EmitMode::Files) return index ? InvokeResult::Waiting : BeginFiles(query);
     if (merges_in_parts_.load(std::memory_order_acquire)) return MergePartsStep(query, index);
     if (writes_run_.load(std::memory_order_acquire)) return WriteRunStep(query, index);
     if (order_remaining_.load(std::memory_order_acquire)) return OrderSlice(query, index);
@@ -887,7 +985,7 @@ class SortState {
     if (pending_ && (!external_ || !external_->flush)) {
       ProfileScope phase(output_->op);
       KeepBest();
-      if (buffered_.empty()) MaybeFlush();  // Until then there are fewer and fewer batches.
+      if (buffered_.empty()) MaybeFlush(query);  // Until then there are fewer and fewer batches.
       return InvokeResult::Ready;
     }
     if (cut_.phase != Cut::Phase::None) return CutStep(query);
@@ -907,7 +1005,7 @@ class SortState {
           if (batch && output_->op) output_->op->Input(batch->num_rows());
           eof = !batch && source.finished;
           together = batch && source.has_batch.load(std::memory_order_relaxed) && DropsTogether();
-          if (together) TakeAll(source, std::move(*batch), batch_ordinal, &wake_producer);
+          if (together) TakeAll(source, std::move(batch), batch_ordinal, &wake_producer);
         }
         if (together) {
           DropTogether(query);
@@ -939,15 +1037,22 @@ class SortState {
           batch_number_ = batch_ordinal;
           pending_.swap(batch);
           KeepBest();
-          MaybeFlush();
+          MaybeFlush(query);
           return InvokeResult::Ready;
         }
         if (cut_.drops && !DropAfterBound(*batch, batch_ordinal)) return InvokeResult::Ready;
+        if (split_.active) {
+          cut_.first = batches_.size();
+          batches_.push_back(*batch);
+          batch_numbers_.push_back(batch_ordinal);
+          StartTake(query);
+          return InvokeResult::Ready;
+        }
         const auto index = batches_.size();
         cut_.rows += batch->num_rows();
         batches_.push_back(*batch);
         batch_numbers_.push_back(batch_ordinal);
-        if (external_) claims_.Has(claims_.has() + OwnBytes(*batch));
+        if (external_) claims_.Has(claims_.has() + OwnBytes(*batch)), Keeps(*batch);
         // Before the sort makes anything else for these rows.
         if (plan_->row_limit && MakeRoom(query)) return InvokeResult::Ready;
         // KeyOrder builds its index in source order from the batches.
@@ -958,17 +1063,19 @@ class SortState {
           StartCutPass(query, Cut::Phase::Count, batches_.size());
           return InvokeResult::Ready;
         }
-        MaybeFlush();
+        MaybeFlush(query);
         return InvokeResult::Ready;
       }
       if (!eof) return InvokeResult::Waiting;
       ProfileScope phase(output_->op);
       input_finished_ = true;
-      cut_.bound.reset();  // Its keys can be large, and no row is compared with them any more.
-      if (external_ && !external_->runs.empty() && !Collected()) {
+      ForgetBound();
+      if (!split_.last.empty()) {
+        WriteLast();
+      } else if (external_ && !external_->runs.empty() && !Collected()) {
         ScheduleMerge();
       } else {
-        if (external_ && !external_->runs.empty()) BeginRun();
+        if (external_ && !external_->runs.empty() && !split_.active) WriteAll();
         else FinishIndex();
       }
       return InvokeResult::Ready;
@@ -981,7 +1088,7 @@ class SortState {
         // Others can have taken memory since the sort looked. Without rows there is nothing to write.
         if (external_ && !heap_ && !external_->flush && cut_.rows) {
           ForgetOrder();
-          BeginRun();
+          WriteAll();
         } else if (!CutForOrder(query) && !RetryWithHeap()) {
           throw;
         }
@@ -995,6 +1102,7 @@ class SortState {
       if (started == EmitMode::Done) return collect_ ? InvokeResult::Waiting : InvokeResult::Finished;
       if (started == EmitMode::ParallelCollect) return ParallelCollectStep(query, 0);
       if (started == EmitMode::ParallelStream) return ParallelStreamStep(query, 0);
+      if (started == EmitMode::Files) return BeginFiles(query);  // The others have put out all rows already.
       if (query.IsTerminal()) return InvokeResult::Cancelled;
       if (output_->stopped) return InvokeResult::Finished;
     }
@@ -1012,11 +1120,11 @@ class SortState {
     }
     if (position_ < emit_output_rows_) {
       const auto chunk = external_ ? external_->output_chunk_rows : emit_chunk_rows_;
-      const auto count = std::min(chunk, emit_output_rows_ - position_);
+      const auto count = std::min<std::size_t>(chunk, static_cast<std::size_t>(emit_output_rows_ - position_));
       std::optional<Batch> batch;
       const bool with_sources = sources_.Get() != nullptr;
       try {
-        batch.emplace(MaterializeRange(resource_.get(), position_, count));
+        batch.emplace(MaterializeRange(resource_.get(), static_cast<std::size_t>(position_), count));
       } catch (const EngineError& error) {
         // The query has asked for the list of the batches, but this batch had it in use. Now it is free.
         if (error.code() == ErrorCode::ResourceLimit && with_sources) {
@@ -1043,6 +1151,7 @@ class SortState {
     // pump cancellation, whose hook needs output_->mutex.
     ReleaseEmitInputs();
     if (query.IsTerminal()) return InvokeResult::Cancelled;
+    if (external_ && !external_->runs.empty()) return BeginFiles(query);
     if (collect_) {
       if (published_) return InvokeResult::Waiting;
       auto table = MakeTable(plan_->schema, collected_resource_, std::move(collected_));
@@ -1066,7 +1175,8 @@ class SortState {
   }
 
  private:
-  enum class EmitMode : uint8_t { Pending, Serial, ParallelCollect, ParallelStream, Done };
+  // After the rows in memory come those of the files, if the sort has split its rows.
+  enum class EmitMode : uint8_t { Pending, Serial, ParallelCollect, ParallelStream, Files, Done };
 
   // Puts some more rows into their order.
   InvokeResult OrderStep(QueryState& query) {
@@ -1128,9 +1238,10 @@ class SortState {
   void KeepIndex(uint64_t rows) {
     try {
       if (keys_) {
-        keys_->Keep(rows);
+        if (rows < keys_->size()) keys_->Keep(static_cast<std::size_t>(rows));
       } else if (order_.rows.size() > rows) {
-        std::pmr::vector<SortRow>(order_.rows.begin(), order_.rows.begin() + rows, resource_.get()).swap(order_.rows);
+        const auto keep = static_cast<std::size_t>(rows);
+        std::pmr::vector<SortRow>(order_.rows.begin(), order_.rows.begin() + keep, resource_.get()).swap(order_.rows);
       }
     } catch (const EngineError& error) {
       // The output may not fit either. The sort starts again if a heap of 64 bytes for each row takes less than this index
@@ -1193,8 +1304,7 @@ class SortState {
         const auto& field = plan_->schema.fields[c];
         const auto& col = cols[c];
         if (field.type.has_byte_offsets()) {
-          sampled_bytes += static_cast<uint64_t>(
-              StringOffset(col, col.offset + rows) - StringOffset(col, col.offset));
+          sampled_bytes += AboutTextBytes(col, rows);
           sampled_bytes += rows * col.offset_width;
         } else if (field.type.is_nested()) {
           sampled_bytes += ColumnRangeBytes(field.type, col, 0, rows);
@@ -1234,7 +1344,7 @@ class SortState {
   EmitMode StartEmit(QueryState& query) {
     const auto rows = keys_ ? keys_->size() : order_.rows.size();
     emit_output_rows_ = std::min<uint64_t>(plan_->row_limit.value_or(UINT64_MAX), rows);
-    const std::size_t remaining = emit_output_rows_ > position_ ? emit_output_rows_ - position_ : 0;
+    const std::size_t remaining = emit_output_rows_ > position_ ? static_cast<std::size_t>(emit_output_rows_ - position_) : 0;
     // A sort above this one must not take these rows for its own.
     if (external_ && remaining) output_->Hold(resource_, claims_.has());
     sources_.Drop();
@@ -1272,7 +1382,7 @@ class SortState {
         emit_resources_.push_back(std::make_shared<BudgetResource>(budget_));
       emit_workers_ = workers;
       emit_chunk_rows_ = chunk;
-      emit_start_pos_ = position_;
+      emit_start_pos_ = static_cast<std::size_t>(position_);
       emit_total_chunks_ = chunks;
       emit_in_flight_ = 0;
       emit_serial_fallback_ = false;
@@ -1288,7 +1398,7 @@ class SortState {
       } else {
         const std::size_t ring_size = std::clamp<std::size_t>(budget_slots, workers, std::min(chunks, workers * 2));
         emit_ring_.assign(ring_size, EmitSlot{});
-        emit_next_pos_ = position_;
+        emit_next_pos_ = static_cast<std::size_t>(position_);
         emit_next_ordinal_ = 0;
         emit_drain_ordinal_ = 0;
         emit_rewind_ordinal_ = UINT64_MAX;
@@ -1363,6 +1473,7 @@ class SortState {
       const auto& column = columns[c];
       if (!column.ChargedTo(*budget_)) continue;
       if (type.is_nested()) bytes += ColumnRangeBytes(type, column, 0, rows);
+      else if (Dictionary(column)) bytes += rows * sizeof(uint32_t);  // The entries are not its own.
       else if (type.has_byte_offsets())
         bytes += StringOffset(column, column.offset + rows) - StringOffset(column, column.offset) + rows * column.offset_width;
       else bytes += rows * (column.value_width ? column.value_width : (ValueBitWidth(type) + 7) / 8);
@@ -1371,6 +1482,7 @@ class SortState {
   }
 
   uint64_t OwnBytes(std::span<const Batch> batches) const {
+    BatchesAddedUp().fetch_add(batches.size(), std::memory_order_relaxed);
     uint64_t bytes = 0;
     for (const auto& batch : batches) bytes += OwnBytes(batch);
     return bytes;
@@ -1394,8 +1506,9 @@ class SortState {
 
   // They make a run like any other, and the last one. So it only has to be read. The rows before an offset are not in it.
   void WriteRest() {
-    external_->run_position = position_;
+    external_->run_position = static_cast<std::size_t>(std::min<uint64_t>(position_, emit_output_rows_));
     offset_ = 0;
+    if (split_.active) EndKeeping(batches_.size());
     external_->flush = true;
     run_batches_ = batches_.size();
     position_ = emit_output_rows_ = 0;
@@ -1412,6 +1525,7 @@ class SortState {
       std::lock_guard lock(emit_mutex_);
       const auto mode = emit_mode_.load(std::memory_order_acquire);
       if (mode == EmitMode::Done) return InvokeResult::Waiting;
+      if (mode == EmitMode::Files) return index == 0 ? InvokeResult::Ready : InvokeResult::Waiting;
       if (mode == EmitMode::Serial) return index == 0 ? InvokeResult::Ready : InvokeResult::Waiting;
       if (output_->failed) return InvokeResult::Cancelled;
       if (emit_finishing_) return InvokeResult::Waiting;
@@ -1570,6 +1684,11 @@ class SortState {
       }
       ReleaseEmitInputs();
       if (query.IsTerminal()) return InvokeResult::Cancelled;
+      if (external_ && !external_->runs.empty()) {
+        emit_mode_.store(EmitMode::Files, std::memory_order_release);
+        query.Wake();
+        return InvokeResult::Waiting;
+      }
       auto table = MakeTable(plan_->schema, collected_resource_, std::move(collected_));
       {
         std::lock_guard lock(output_->mutex);
@@ -1666,6 +1785,11 @@ class SortState {
   InvokeResult FinishParallelStream(QueryState& query) {
     ReleaseEmitInputs();
     if (query.IsTerminal()) return InvokeResult::Cancelled;
+    if (external_ && !external_->runs.empty()) {
+      emit_mode_.store(EmitMode::Files, std::memory_order_release);
+      query.Wake();
+      return InvokeResult::Waiting;
+    }
     {
       std::lock_guard lock(output_->mutex);
       if (output_->failed) return InvokeResult::Cancelled;
@@ -1691,6 +1815,7 @@ class SortState {
       std::lock_guard lock(emit_mutex_);
       const auto mode = emit_mode_.load(std::memory_order_acquire);
       if (mode == EmitMode::Done) return InvokeResult::Finished;
+      if (mode == EmitMode::Files) return index == 0 ? InvokeResult::Ready : InvokeResult::Waiting;
       if (mode == EmitMode::Serial) return index == 0 ? InvokeResult::Ready : InvokeResult::Waiting;
       if (emit_finishing_) return InvokeResult::Waiting;
       DrainRingLocked(drained_any, output_blocked, output_failed);
@@ -2002,10 +2127,10 @@ class SortState {
     most_below_ = std::max(most_below_, below);
     beyond_third_ = memory.Short(cut_.rows) || (more && used + more >= budget_->state()->limit / 3);
     if (!beyond_third_) return false;
-    if (budget_->state()->on_disk.load(std::memory_order_relaxed)) return true;
+    if (budget_->state()->on_disk.load(std::memory_order_relaxed)) return true;  // The last rows of a split do not count.
     // With long texts one batch can be most of what the stages below have. They make the next one out of another, and it takes a
     // copy to write one. With twice a batch, such queries failed.
-    const auto kept = std::max({kept_free_, BelowCanTake(below), 4 * OwnBytes(batches_.back())});
+    const auto kept = std::max({kept_free_, BelowCanTake(below), 4 * OwnBytes(batches_.empty() ? split_.last.back() : batches_.back())});
     const auto free = memory.Free(claims_.OthersNeed());
     if (BytesToOrder() + more + kept <= free) return false;
     if (!ranks_ || 2 * cut_.rows * sizeof(SortRow) + kept > free + index) return true;
@@ -2013,6 +2138,59 @@ class SortState {
     TakeIndex();
     claims_.Needs(BytesToOrder());
     return false;
+  }
+
+  // What a batch takes beside its buffers.
+  uint64_t NoteBytes() const { return 64 + plan_->schema.fields.size() * sizeof(Column); }
+
+  // Calls `visit` with each allocation of a batch that counts towards the memory of the query, and its bytes. A view without any bytes
+  // keeps its allocation, too.
+  template <class Visit>
+  void VisitAllocations(std::span<const Column> columns, const Visit& visit) const {
+    for (const auto& column : columns) {
+      for (const auto* buffer : {&column.values, &column.validity, &column.offsets})
+        if (buffer->capacity() && buffer->ChargedTo(*budget_)) visit(buffer->storage().origin, buffer->capacity());
+      if (!column.children) continue;
+      visit(column.children.get(), sizeof(NestedColumns) + column.children->columns.size() * sizeof(Column));
+      VisitAllocations(column.children->columns, visit);
+    }
+  }
+
+  // Notes what a new batch keeps in memory. That can be much more than its rows: a few of them can be a part of a large page.
+  void Keeps(const Batch& batch) {
+    if (!external_ || !plan_->row_limit) return;
+    kept_most_ += NoteBytes();
+    VisitAllocations(Columns(batch), [&](const void*, uint64_t bytes) { kept_most_ += bytes; });
+  }
+
+  // Whether hardly more memory would be free if the rows went to disk. The pages of a scan can take most of the memory of a query, and
+  // then a sort with a limit wrote each batch as a run, although all its rows took less than a megabyte.
+  bool FreesLittle() {
+    if (!plan_->row_limit || split_.active) return false;
+    const auto little = SortMemory{*budget_, input_->channel.get()}.Free(claims_.OthersNeed()) / 8;
+    const auto index = IndexBytes() + (ranks_ ? ranks_->bytes() : 0) + BytesToOrder();
+    // With so little memory that this is only a few blocks of a run, a query can fail for it.
+    if (index > little || little < 8 * piece_bytes_) return false;
+    // While a heap is in the middle of a batch, that stays in memory anyway.
+    if (index + kept_most_ <= little || (heap_ && pending_)) return true;
+    // Two batches can share a page, and the heap can have let go of others. To count takes a while, so there has to be room for more
+    // batches after that.
+    return GetsMemory([&] {
+      std::pmr::vector<std::pair<const void*, uint64_t>> kept(resource_.get());
+      uint64_t lists = 0;
+      const Batch* last = nullptr;
+      for (const auto& batch : batches_) {
+        if (last && Columns(*last).data() == Columns(batch).data()) continue;  // A heap has a batch once for each row.
+        last = &batch;
+        lists += NoteBytes();
+        VisitAllocations(Columns(batch), [&](const void* origin, uint64_t bytes) { kept.emplace_back(origin, bytes); });
+      }
+      BatchesAddedUp().fetch_add(batches_.size(), std::memory_order_relaxed);
+      std::ranges::sort(kept);
+      kept_most_ = lists;
+      for (std::size_t i = 0; i < kept.size(); ++i)
+        if (!i || kept[i].first != kept[i - 1].first) kept_most_ += kept[i].second;
+    }) && index + kept_most_ <= little / 2;
   }
 
   // What the stages below hold, apart from the batches that wait for this one.
@@ -2040,12 +2218,12 @@ class SortState {
 
   // Writes all rows to disk. The memory to order them comes in this step, before a stage below can take more. If there is not
   // enough for all of them, some go first. WriteRun begins again with the others.
-  void BeginRun() {
-    FinishIndex();
+  void BeginRun(std::size_t batches = SIZE_MAX) {
+    if (batches == SIZE_MAX) FinishIndex();
     external_->flush = true;
     external_->together = false;
     if (heap_) return;
-    run_batches_ = batches_.size();
+    run_batches_ = std::min(batches, batches_.size());
     if (ranks_ && !GetsMemory([&] { ranks_->Reserve(cut_.rows); })) DropRanks();
     if (ranks_) return;
     ReserveLargestRun();
@@ -2063,7 +2241,7 @@ class SortState {
         return ReserveLargestRun();
       }
       run_batches_ = half;
-      if (!ReserveRun()) return;
+      ReserveLargestRun();
     }
   }
   // Takes the memory to order as many of the batches as possible.
@@ -2089,6 +2267,7 @@ class SortState {
   // The batches that are ordered now.
   std::span<const Batch> RunBatches() const { return std::span(batches_).first(external_ && external_->flush ? run_batches_ : batches_.size()); }
   static uint64_t RowsOf(std::span<const Batch> batches) {
+    BatchesAddedUp().fetch_add(batches.size(), std::memory_order_relaxed);
     uint64_t rows = 0;
     for (const auto& batch : batches) rows += batch.num_rows();
     return rows;
@@ -2111,11 +2290,13 @@ class SortState {
   // help, it goes on with a heap, which is slow for a large limit.
   struct Bound {
     explicit Bound(std::pmr::memory_resource* resource) : keys(resource) {}
+    Bound(Bound&&) = default;  // No copies: their keys would not count as memory of the query.
+    Bound& operator=(Bound&&) = default;
     std::pmr::vector<Column> keys;  // One row. Only the columns of the sort keys have it, the others are empty.
     uint64_t number = 0, row = 0;   // Its place in the input, which decides among rows with equal keys.
   };
   struct Cut {
-    enum class Phase : uint8_t { None, Count, Copy, Drop };
+    enum class Phase : uint8_t { None, Count, Copy, Drop, Split, Take };
     Phase phase = Phase::None;
     std::optional<Bound> bound, candidate;
     uint64_t rows = 0, before = 0;  // The rows that the sort has, and those before the candidate.
@@ -2127,6 +2308,36 @@ class SortState {
     bool for_room = false;          // Memory is short. So a pass has to leave out a fifth of the rows at least.
   };
   static constexpr uint64_t kCopyRows = 10;
+
+  // A sort that is short of memory can write a run each time before it has enough rows to look for a bound among them. So each run
+  // leaves marks: rows at even distances, which stand for themselves and for the rows since the mark before. Once all marks up to
+  // one stand for as many rows as the limit, no later row can be in the result.
+  struct Mark {
+    Bound row;
+    uint64_t rows = 0, bytes = 0;  // `bytes` is what the mark itself takes.
+  };
+  static constexpr uint64_t kMarksOfRun = 16;
+
+  // A sort that just misses its memory. It writes the rows to disk that come last in the order, and keeps the others. These go
+  // out as if nothing was on disk, and the files follow after them. All rows of a file come after those in memory, and equal
+  // ones too, because the bound between them also has a place. If memory gets short once more and few rows after the bound
+  // are there, the input is so large that all rows go to disk.
+  struct Split {
+    bool active = false, tried = false;
+    // Of a pass: the rows after the bound, for each batch. If that are all of its rows, the batch itself is not changed.
+    struct Part { std::optional<Batch> rows; uint64_t number = 0; bool whole = false; };
+    std::pmr::vector<Part> parts;
+    std::pmr::vector<Batch> batches;               // The lists after a pass. They have their memory before it begins.
+    std::pmr::vector<uint64_t> numbers;
+    std::pmr::vector<Batch> last;                  // Rows after the bound that are not on disk yet.
+    std::pmr::vector<uint64_t> last_numbers;
+    std::size_t writes = 0;  // How many of the first batches go to disk now, as runs of their own.
+    // Once the sort does not keep rows any more, those that it has kept become runs too. They come before the others.
+    std::size_t front_runs = 0;
+    explicit Split(std::pmr::memory_resource* resource) : parts(resource), batches(resource), numbers(resource), last(resource), last_numbers(resource) {}
+  };
+  // At most how many times as many rows as fit may come, if the sort knows that, for a split to pay. It copies each row once.
+  static constexpr double kMostToSplit = 2;
   // The number of a batch of which no row comes before the bound.
   static constexpr uint64_t kDropped = UINT64_MAX;
 
@@ -2143,8 +2354,8 @@ class SortState {
 
   // Lets go of rows after the limit if memory is short. Then a pass of all contexts has begun, or the rest of the rows goes
   // through a heap, after those that the sort has. That can take many times as long as to sort all rows, so it is only for the
-  // case that nothing else helps. A sort that can write to disk does that, unless the heap is small. The last batch has no index
-  // yet.
+  // case that nothing else helps. A sort that can write to disk only does it for a limit that is not too large, as the heap is small
+  // then. The last batch has no index yet.
   bool MakeRoom(QueryState& query) {
     const auto limit = *plan_->row_limit;
     if (cut_.rows <= limit || cut_.rows - limit <= limit) return false;
@@ -2152,6 +2363,7 @@ class SortState {
     if (external_) {
       const auto more = batches_.back().num_rows() * (sizeof(SortRow) + (ranks_ ? sizeof(uint64_t) : 0));
       if (limit > spill_heap_ || !budget_->state()->StaysShort([&] { return GoesToDisk(more); })) return false;
+      if (StartCutForRoom(query)) return true;
     } else {
       // The codes of the keys and the index take up to 96 bytes for a row while they grow and at the end. Without them the
       // sort needs no more than the batches until it has all rows.
@@ -2159,16 +2371,24 @@ class SortState {
       // The batches of a table take little themselves, but there can be so many that what the sort notes about them fills
       // the memory. It has all of them until it looks for a bound. Then up to one for each row of the limit has a row that
       // can win, and more than twice as many until it looks again.
-      const auto note = double(64 + plan_->schema.fields.size() * sizeof(Column)), batches = double(batches_.size());
+      const auto note = double(NoteBytes()), batches = double(batches_.size());
       const auto expected = note * double(limit) * std::max(1.0, double(cut_times_) * batches / double(cut_.rows));
-      const bool many = batches * note >= double(state.limit) / 16 && expected > double(state.limit) / 4;
-      if (!many && (state.Used() < state.limit / 3 ||
-                    std::ranges::none_of(batches_, [&](const Batch& batch) { return TakesMemory(batch); }))) return false;
+      const bool many = batches * note >= double(state.limit) / 16 && expected > double(state.limit) / 4 && !AllFit();
+      if (!many && (state.Used() < state.limit / 3 || !AnyTakesMemory())) return false;
       if (!many && StartCutForRoom(query)) return true;
     }
     StartHeap();
     query.Wake();
     return true;
+  }
+
+  // Whether the sort knows how many rows come at most, and has room for all of them and an index, if the others take as much as those
+  // that it has.
+  // To order them can take as much again as the index. If that fails, the rows still go through a heap, see RetryWithHeap().
+  bool AllFit() const {
+    const auto& state = *budget_->state();
+    const auto all = double(input_->channel->most_rows), share = std::max(all / double(cut_.rows), 1.0);
+    return all && share * (double(state.Used()) + double(cut_.rows) * sizeof(SortRow)) <= double(state.limit);
   }
 
   bool StartCutForRoom(QueryState& query) {
@@ -2188,6 +2408,14 @@ class SortState {
   // Whether any column of a batch counts towards the memory of the query. Those of a table in memory do not.
   bool TakesMemory(const Batch& batch) const {
     return std::ranges::any_of(Columns(batch), [&](const Column& column) { return column.ChargedTo(*budget_); });
+  }
+
+  // The same for all batches. This is asked for each new one, so it looks at each only once.
+  bool AnyTakesMemory() {
+    const auto from = foreign_batches_;
+    while (foreign_batches_ < batches_.size() && !TakesMemory(batches_[foreign_batches_])) ++foreign_batches_;
+    BatchesAddedUp().fetch_add(foreign_batches_ - from, std::memory_order_relaxed);
+    return foreign_batches_ < batches_.size();
   }
 
   // Goes on with a heap, which takes the rows that the sort has first.
@@ -2247,17 +2475,24 @@ class SortState {
     const auto place = size_t(size * share + 3 * std::sqrt(size * share * (1 - share))) + 1;
     if (place >= sample.size()) return {};
     std::ranges::nth_element(sample, sample.begin() + place, [this](SortRow a, SortRow b) { return BeforeWinner(a, b); });
-    const auto [batch, row] = sample[place];
-    if (row > UINT32_MAX) return {};
-    const auto selected = static_cast<uint32_t>(row);
+    if (sample[place].row > UINT32_MAX) return {};
+    return BoundAt(sample[place]);
+  }
+
+  Bound BoundAt(SortRow at) const {
+    const auto selected = static_cast<uint32_t>(at.row);
     Bound found(resource_.get());
-    found.number = batch_numbers_[batch];
-    found.row = row;
+    found.number = batch_numbers_[at.batch];
+    found.row = at.row;
     found.keys.resize(plan_->schema.fields.size());
     for (const auto& key : plan_->order)
-      found.keys[key.column] = GatherColumn(budget_, plan_->schema.fields[key.column], Columns(batches_[batch])[key.column],
+      found.keys[key.column] = GatherColumn(budget_, plan_->schema.fields[key.column], Columns(batches_[at.batch])[key.column],
                                             std::span(&selected, 1), true);
     return found;
+  }
+
+  bool BeforeBound(const Bound& a, const Bound& b) const {
+    return Before(a.keys, 0, b.keys, 0, std::tie(a.number, a.row) < std::tie(b.number, b.row));
   }
 
   // Calls `visit` for each row of a batch that comes before the bound.
@@ -2366,6 +2601,7 @@ class SortState {
       auto& number = batch_numbers_[cut_.first + available - 1];
       rows += batch.num_rows();
       if (cut_.phase == Cut::Phase::Count) before += CountBeforeCandidate(batch, number);
+      else if (cut_.phase >= Cut::Phase::Split) SplitBatch(batch, number, split_.parts[available - 1]);
       else if (!KeepBefore(batch, number)) number = kDropped;
       ++done;
     }
@@ -2385,7 +2621,7 @@ class SortState {
         StartCutPass(query, Cut::Phase::Count, batches_.size());
         return InvokeResult::Ready;
       }
-      cut_.bound.swap(cut_.candidate);
+      if (!cut_.bound || BeforeBound(*cut_.candidate, *cut_.bound)) cut_.bound.swap(cut_.candidate);
       if (auto* cutoff = input_->channel->cutoff.get())
         PublishCutoff(*cutoff, *plan_, cut_.bound->keys, 0, cut_.bound->number + cut_.bound->row);
       // To copy the rows that stay takes longer than to sort all, if they are many. The scan drops rows in any case.
@@ -2397,6 +2633,7 @@ class SortState {
       StartCutPass(query, Cut::Phase::Copy, batches_.size());
       return InvokeResult::Ready;
     }
+    if (cut_.phase >= Cut::Phase::Split) return EndSplit(query);
     auto kept = cut_.first;
     for (size_t b = kept; b < batches_.size(); ++b) {
       if (batch_numbers_[b] == kDropped) continue;
@@ -2408,8 +2645,9 @@ class SortState {
     batches_.erase(batches_.begin() + kept, batches_.end());
     batch_numbers_.resize(kept);
     if (external_) claims_.Has(OwnBytes(batches_));
+    kept_most_ = kUnknownBytes;  // The texts of the caller count only once they are copied.
     if (cut_.phase == Cut::Phase::Copy) {
-      indexed_batches_ = 0;
+      indexed_batches_ = foreign_batches_ = 0;
       cut_.next = 2 * cut_.rows;
       if (cut_.rows <= cut_.had / 5 * 4) cut_.for_room = false;
       return EndCut(query);
@@ -2422,20 +2660,23 @@ class SortState {
   // Whether all contexts drop the rows of new batches after the bound. While they do, the query holds a few batches more.
   // A sort that can go to disk takes no more rows at once than it can order.
   bool DropsTogether() const {
+    if (split_.active) return !batches_.empty() && 2 * contexts_ * OwnBytes(batches_.back()) <= kept_free_ && contexts_ * batches_.back().num_rows() <= RowsWithRoom();
     return cut_.drops && !external_ && contexts_ > 1 && !ScanDropped() && !SortMemory{*budget_, input_->channel.get()}.Short();
   }
 
-  // Adds a batch and those that wait behind it, one for each context at most. The caller has the lock of the source.
-  void TakeAll(OutputState& source, Batch first, uint64_t ordinal, bool* wake_producer) {
+  // Adds a batch and those that wait behind it, one for each context at most, but none without rows: a run must not get one. The
+  // caller has the lock of the source.
+  void TakeAll(OutputState& source, std::optional<Batch> batch, uint64_t ordinal, bool* wake_producer) {
     cut_.first = batches_.size();
-    batches_.push_back(std::move(first));
-    batch_numbers_.push_back(ordinal);
-    while (batches_.size() - cut_.first < contexts_) {
-      auto batch = source.TakeBatch(wake_producer, &ordinal);
+    for (std::size_t taken = 1;; ++taken) {
+      if (batch->num_rows()) {
+        batches_.push_back(std::move(*batch));
+        batch_numbers_.push_back(ordinal);
+      }
+      if (taken == contexts_) return;
+      batch = source.TakeBatch(wake_producer, &ordinal);
       if (!batch) return;
       if (output_->op) output_->op->Input(batch->num_rows());
-      batches_.push_back(std::move(*batch));
-      batch_numbers_.push_back(ordinal);
     }
   }
 
@@ -2445,7 +2686,8 @@ class SortState {
       if (output_->totals) output_->totals->Add(batches_[b]);
       if (!unordered_input_) batch_numbers_[b] = NextNumber(batches_[b].num_rows());
     }
-    StartCutPass(query, Cut::Phase::Drop, batches_.size() - cut_.first);
+    if (split_.active) StartTake(query);
+    else StartCutPass(query, Cut::Phase::Drop, batches_.size() - cut_.first);
   }
 
   uint64_t CountBeforeCandidate(const Batch& batch, uint64_t number) const {
@@ -2465,8 +2707,8 @@ class SortState {
       query.Wake();
       return InvokeResult::Ready;
     }
-    if (input_finished_) cut_.bound.reset();  // As at the end of the input.
-    MaybeFlush();  // The search took the place of a look at the memory after the last batch.
+    if (input_finished_) ForgetBound();
+    MaybeFlush(query);  // The search took the place of a look at the memory after the last batch.
     return InvokeResult::Ready;
   }
 
@@ -2474,7 +2716,7 @@ class SortState {
   // of a text only the statistics.
   bool ScanDropped() const {
     const auto* cutoff = input_->channel->cutoff.get();
-    return cutoff && cutoff->only_key && !cutoff->is_text();
+    return cutoff && cutoff->drops_all();
   }
 
   // Drops the rows of a new batch that do not come before the bound. False if none are left.
@@ -2513,6 +2755,11 @@ class SortState {
         return double(StringOffset(column, column.offset + start + count) - StringOffset(column, column.offset + start) +
                       count * column.offset_width);
       };
+      if (Dictionary(column)) {
+        for (const auto [_, row] : rows) copied += double(TextBytes(column, row) + column.offset_width);
+        if (column.ChargedTo(*budget_)) freed += double(batch.num_rows() * sizeof(uint32_t));
+        continue;
+      }
       if (type.is_nested() || type.has_byte_offsets()) for (const auto [_, row] : rows) copied += bytes(row, 1);
       else copied += bytes(0, rows.size());
       if (column.ChargedTo(*budget_)) freed += bytes(0, batch.num_rows());
@@ -2525,10 +2772,211 @@ class SortState {
     return used + result * 64 < limit / 4 && used + result * (64 + copied / double(rows.size())) < limit * 3 / 4;
   }
 
-  void MaybeFlush() {
-    if (!external_ || !Collected()) return;
-    if (heap_ ? SortMemory{*budget_, input_->channel.get()}.StaysShort(order_.rows.size())
-              : budget_->state()->StaysShort([&] { return GoesToDisk(); })) BeginRun();
+  void MaybeFlush(QueryState& query) {
+    if (!external_ || (!Collected() && split_.last.empty())) return;
+    if (!(heap_ ? SortMemory{*budget_, input_->channel.get()}.StaysShort(order_.rows.size())
+                : budget_->state()->StaysShort([&] { return GoesToDisk(); }))) return;
+    if (FreesLittle()) return;
+    if (!split_.last.empty() && 16 * RowsOf(split_.last) >= cut_.rows) WriteLast();
+    else if (!StartSplit(query)) WriteAll();
+  }
+
+  // Whether the contexts have begun to take the last rows out of the batches.
+  bool StartSplit(QueryState& query) {
+    // A file with all rows, or with those of a limit, does not get shorter by that. And the rows of a table take no memory
+    // that would be free without them.
+    if (std::exchange(split_.tried, true) || !external_->runs.empty() || !HasRoomForParts() || heap_ || plan_->row_limit || batches_.size() < contexts_ ||
+        !KeyOrder::Supports(order_keys_)) return false;
+    // So many of the rows stay that those of the whole input fit, beside the ones that wait to be written. If nobody knows how many
+    // will come, it is half of them.
+    const auto all = double(input_->channel->all_rows), have = double(cut_.rows);
+    if (all > kMostToSplit * have) return false;
+    const auto stays = uint64_t(have * (all ? std::min(0.75, 0.75 * have / all) : 0.5));
+    uint64_t largest = 0, bytes = 0;
+    for (const auto& batch : batches_) {
+      if (!std::ranges::all_of(Columns(batch), [&](const Column& column) { return column.ChargedTo(*budget_); })) return false;
+      const auto own = OwnBytes(batch);
+      largest = std::max(largest, own);
+      bytes += own;
+    }
+    if (bytes < divided_bytes_ * batches_.size()) return false;
+    ForgetOrder();
+    std::pmr::vector<SortRow>(resource_.get()).swap(order_.rows);
+    if (2 * contexts_ * largest > SortMemory{*budget_, input_->channel.get()}.Free(claims_.OthersNeed())) return false;
+    if (!GetsMemory([&] {
+          cut_.candidate = FindCandidate(stays);
+          split_.parts.resize(std::max(contexts_, batches_.size()));
+          split_.batches.reserve(2 * batches_.size());
+          split_.numbers.reserve(2 * batches_.size());
+        }) || !cut_.candidate) return false;
+    cut_.bound.swap(cut_.candidate);
+    cut_.candidate.reset();
+    split_refused_.store(false, std::memory_order_relaxed);
+    StartCutPass(query, Cut::Phase::Split, batches_.size());
+    return true;
+  }
+
+  // Room for some more entries. A list at least doubles, so that it is not copied for every few of them.
+  template <class T>
+  static void MakeListRoom(std::pmr::vector<T>& list, std::size_t more) {
+    if (const auto all = list.size() + more; all > list.capacity()) list.reserve(std::max(all, 2 * list.capacity()));
+  }
+
+  // Divides the new batches too. All lists get their room before, so that EndSplit() needs none. If there is none, no row stays.
+  void StartTake(QueryState& query) {
+    const auto passed = batches_.size() - cut_.first;
+    if (GetsMemory([&] {
+          MakeListRoom(split_.last, passed), MakeListRoom(split_.last_numbers, passed);
+          MakeListRoom(batches_, passed), MakeListRoom(batch_numbers_, passed);
+        })) return StartCutPass(query, Cut::Phase::Take, passed);
+    cut_.rows = RowsOf(batches_);
+    WriteAll(cut_.first);
+    query.Wake();
+  }
+
+  // Takes the rows after the bound out of a batch. If there is no memory for that, the batch stays as it is.
+  void SplitBatch(Batch& batch, uint64_t number, Split::Part& last) {
+    if (!GetsMemory([&] { Divide(batch, number, last); })) split_refused_.store(true, std::memory_order_relaxed);
+  }
+  // `batch` keeps the rows before the bound, and `last` gets the others. Equal rows of both keep their order, because those that
+  // the batch keeps are the first of them.
+  void Divide(Batch& batch, uint64_t number, Split::Part& last) const {
+    const auto rows = batch.num_rows();
+    std::pmr::vector<SortRow> first(resource_.get()), others(resource_.get());
+    uint64_t next = 0;
+    VisitBefore(batch, number, *cut_.bound, [&](uint64_t row) {
+      for (; next < row; ++next) others.push_back({0, next});
+      first.push_back({0, next++});
+    });
+    for (; next < rows; ++next) others.push_back({0, next});
+    if (others.empty()) return;
+    last.number = spill_ordinals_ ? number + first.size() : number;
+    last.whole = first.empty();
+    if (last.whole) {
+      last.rows = batch;
+      return;
+    }
+    const auto gather = [&](const auto& list) {
+      return GatherRows(budget_, resource_.get(), plan_->schema, std::span<const Batch>(&batch, 1), std::span<const SortRow>(list), true);
+    };
+    auto kept = gather(first);
+    last.rows = gather(others);
+    batch = std::move(kept);
+  }
+
+  InvokeResult EndSplit(QueryState& query) {
+    const bool takes = std::exchange(cut_.phase, Cut::Phase::None) == Cut::Phase::Take;
+    const bool refused = split_refused_.exchange(false, std::memory_order_relaxed);
+    const auto passed = batches_.size() - cut_.first;
+    query.Wake();
+    if (takes && !refused) {
+      auto kept = cut_.first;
+      uint64_t bytes = 0;
+      for (std::size_t b = 0; b < passed; ++b) {
+        auto& batch = batches_[cut_.first + b];
+        const auto number = batch_numbers_[cut_.first + b];
+        const auto part = std::exchange(split_.parts[b], {});
+        if (part.rows) split_.last.push_back(*part.rows), split_.last_numbers.push_back(part.number), bytes += OwnBytes(*part.rows);
+        if (part.whole) continue;
+        cut_.rows += batch.num_rows();
+        bytes += OwnBytes(batch);
+        if (kept < cut_.first + b) batches_[kept] = std::move(batch);
+        batch_numbers_[kept++] = number;
+      }
+      batches_.erase(batches_.begin() + std::ptrdiff_t(kept), batches_.end());
+      batch_numbers_.resize(kept);
+      claims_.Has(claims_.has() + bytes);
+      TakeIndex();
+      MaybeFlush(query);
+      return InvokeResult::Ready;
+    }
+    if (takes) {
+      // A batch in one piece can have rows of both kinds. So none of the new ones may stay among those that the sort keeps. Each
+      // part goes right behind its own batch, because the next ones can end up in another run, and equal rows come in the order of
+      // the runs.
+      for (std::size_t b = passed; b-- > 0;) {
+        const auto part = std::exchange(split_.parts[b], {});
+        if (!part.rows || part.whole) continue;
+        const auto behind = std::ptrdiff_t(cut_.first + b + 1);
+        batches_.insert(batches_.begin() + behind, *part.rows);
+        batch_numbers_.insert(batch_numbers_.begin() + behind, part.number);
+      }
+      cut_.rows = RowsOf(batches_);
+      WriteAll(cut_.first);
+      return InvokeResult::Ready;
+    }
+    split_.batches.clear(), split_.numbers.clear();
+    for (std::size_t b = 0; b < passed && !refused; ++b)
+      if (const auto& part = split_.parts[b]; part.rows) split_.batches.push_back(*part.rows), split_.numbers.push_back(part.number);
+    split_.writes = split_.batches.size();
+    for (std::size_t b = 0; b < passed; ++b) {
+      const auto part = std::exchange(split_.parts[b], {});
+      if (refused || !part.whole) split_.batches.push_back(batches_[b]), split_.numbers.push_back(batch_numbers_[b]);
+      if (refused && part.rows && !part.whole) split_.batches.push_back(*part.rows), split_.numbers.push_back(part.number);
+    }
+    batches_.swap(split_.batches);
+    batch_numbers_.swap(split_.numbers);
+    std::pmr::vector<Batch>(resource_.get()).swap(split_.batches);
+    cut_.rows = RowsOf(batches_);
+    indexed_batches_ = 0;
+    claims_.Has(OwnBytes(batches_));
+    if (refused) {
+      WriteAll();
+      return InvokeResult::Ready;
+    }
+    split_.active = true;
+    SortsSplit().fetch_add(1, std::memory_order_relaxed);
+    BeginRun(split_.writes);
+    return InvokeResult::Ready;
+  }
+
+  // Writes the rows after the bound that have come since the last time.
+  void WriteLast() {
+    if (!GetsMemory([&] {
+          MakeListRoom(batches_, split_.last.size()), MakeListRoom(batch_numbers_, split_.last.size());
+        })) return WriteAll();
+    split_.writes = split_.last.size();
+    JoinLast();
+    ForgetOrder();
+    BeginRun(split_.writes);
+  }
+
+  // Puts these rows before the others, as batches like them.
+  void JoinLast() {
+    batches_.insert(batches_.begin(), split_.last.begin(), split_.last.end());
+    batch_numbers_.insert(batch_numbers_.begin(), split_.last_numbers.begin(), split_.last_numbers.end());
+    cut_.rows += RowsOf(split_.last);
+    split_.last.clear();
+    split_.last_numbers.clear();
+  }
+
+  // From now on, the sort treats all rows alike. The first `kept` batches are those that it has kept, and come before the rows
+  // on disk.
+  void EndKeeping(std::size_t kept) {
+    split_.active = false;
+    split_.writes = kept;
+    cut_.bound.reset();
+    budget_->state()->on_disk.store(true, std::memory_order_relaxed);
+  }
+
+  void WriteAll(std::size_t kept = SIZE_MAX) {
+    if (split_.active) EndKeeping(std::min(kept, batches_.size()));
+    if (!split_.writes) {
+      JoinLast();
+      return BeginRun();
+    }
+    ForgetOrder();
+    BeginRun(split_.writes);
+  }
+
+  // The rows in memory are out. Those in the files follow.
+  InvokeResult BeginFiles(QueryState& query) {
+    sorted_ = false;
+    emit_mode_.store(EmitMode::Pending, std::memory_order_release);
+    budget_->state()->on_disk.store(true, std::memory_order_relaxed);
+    ScheduleMerge();
+    query.Wake();
+    return InvokeResult::Ready;
   }
 
   uint64_t FrameBudget() const {
@@ -2543,6 +2991,7 @@ class SortState {
     if (!shared.file || shared.runs == ExternalSort::runs_per_file) shared = {std::make_shared<SpillFile>(resource_->ledger())};
     ++shared.runs;
     ext.destination = shared.file;
+    ext.destination->keeps_others = split_.active && split_.writes;
     ext.begin = ext.destination->size();
     ext.rows_before = ext.destination->rows();
     if (HasRoomForParts()) ext.index.emplace(resource_.get());
@@ -2569,7 +3018,7 @@ class SortState {
   Batch SliceForFrame(uint64_t batch, uint64_t row) const {
     const auto source = Columns(batches_[batch]);
     std::pmr::vector<Column> columns(source.begin(), source.end(), resource_.get());
-    for (auto& column : columns) column.offset += row;
+    GoToRow(budget_, external_->spill_schema, columns, row);
     if (spill_ordinals_) {
       auto ordinal = MutableBuffer::Allocate(budget_, sizeof(uint64_t));
       const uint64_t place = batch_numbers_[batch] + row;
@@ -2671,47 +3120,122 @@ class SortState {
     return FinishRun();
   }
 
+  // At the end of the input. Its keys can be large, and no row is compared with them any more.
+  void ForgetBound() {
+    cut_.bound.reset();
+    marks_.clear();
+    marked_rows_ = marked_bytes_ = 0;
+  }
+
+  // Keeps marks of the run that has been written, and the bound that follows from all of them.
+  void MarkRun() {
+    if (!plan_->row_limit || input_finished_) return;
+    const auto limit = *plan_->row_limit, rows = std::min<uint64_t>(keys_ ? keys_->size() : order_.rows.size(), limit);
+    // The sort can do without a bound, so the marks take little. If there is not room for many, each stands for more rows.
+    // Each has its place in a list that can be half empty, a column for each field, and for each key a buffer and what belongs to it.
+    const uint64_t room = budget_->state()->limit / 128,
+                   each = 2 * sizeof(Mark) + plan_->schema.fields.size() * sizeof(Column) + plan_->order.size() * 192;
+    const auto step = std::max<uint64_t>({1, rows / kMarksOfRun, std::min(rows, 2 * limit / std::max<uint64_t>(1, room / each))});
+    const auto later = [this](const Mark& a, const Mark& b) { return BeforeBound(a.row, b.row); };
+    GetsMemory([&] {
+      for (auto at = step; at <= rows; at += step) {
+        const auto row = WithRows(at - 1, 1, [](const auto& sorted) { return SortRow{sorted[0].batch, sorted[0].row}; });
+        auto bytes = each;
+        for (const auto& key : plan_->order)
+          if (const auto& column = Columns(batches_[row.batch])[key.column]; plan_->schema.fields[key.column].type.has_byte_offsets() && Valid(column, row.row))
+            bytes += TextBytes(column, row.row);
+        if (marked_bytes_ + bytes > room || row.row > UINT32_MAX) return;  // A long text can be most of the memory.
+        marks_.push_back({BoundAt(row), step, bytes});
+        std::ranges::push_heap(marks_, later);
+        marked_rows_ += step;
+        marked_bytes_ += bytes;
+        if (marked_bytes_ > MostBytesOfMarks().load(std::memory_order_relaxed)) MostBytesOfMarks().store(marked_bytes_, std::memory_order_relaxed);
+      }
+    });
+    // The last mark is not needed if the others stand for enough rows.
+    while (!marks_.empty() && marked_rows_ - marks_.front().rows >= limit) {
+      marked_rows_ -= marks_.front().rows;
+      marked_bytes_ -= marks_.front().bytes;
+      std::ranges::pop_heap(marks_, later);
+      marks_.pop_back();
+    }
+    if (marks_.empty() || marked_rows_ < limit || (cut_.bound && !BeforeBound(marks_.front().row, *cut_.bound))) return;
+    std::optional<Bound> found;
+    if (!GetsMemory([&] {
+          const auto& mark = marks_.front().row;
+          found.emplace(resource_.get());
+          found->keys = mark.keys;
+          found->number = mark.number;
+          found->row = mark.row;
+        })) return;
+    cut_.bound.swap(found);
+    cut_.drops = true;
+    if (auto* cutoff = input_->channel->cutoff.get()) PublishCutoff(*cutoff, *plan_, cut_.bound->keys, 0, cut_.bound->number + cut_.bound->row);
+  }
+
   // `shared` says that several contexts have written the run.
   InvokeResult FinishRun(bool shared = false) {
     auto& ext = *external_;
     ext.flush = false;
+    MarkRun();
     ForgetOrder();
     ext.run_position = 0;
     // Nobody can read the blocks of several contexts without the list of them. So the rows go first, to make room for it.
-    const auto add = [&] {
+    const auto add = [&](bool front) {
       if (shared) {
         auto [blocks, largest] = ext.writer->End(resource_.get());
         ext.index.emplace(std::move(blocks));
         ext.largest_frame = std::max(ext.largest_frame, largest);
       }
-      AddRun(0);
+      AddRun(0, front);
     };
-    if (run_batches_ && run_batches_ < batches_.size()) {
+    const bool front = split_.writes && !split_.active;  // See EndKeeping().
+    if (run_batches_ && (run_batches_ < batches_.size() || !split_.last.empty())) {
       cut_.rows -= RowsOf(std::span(batches_).first(run_batches_));
       batches_.erase(batches_.begin(), batches_.begin() + run_batches_);
       batch_numbers_.erase(batch_numbers_.begin(), batch_numbers_.begin() + run_batches_);
-      claims_.Has(OwnBytes(batches_));
-      add();
-      BeginRun();
+      claims_.Has(OwnBytes(batches_) + OwnBytes(split_.last));
+      add(front);
+      split_.writes -= std::min(split_.writes, run_batches_);
+      if (split_.writes) {
+        BeginRun(split_.writes);
+      } else if (split_.active && !split_.last.empty()) {
+        WriteLast();
+      } else {
+        if (!split_.active) JoinLast();
+        // The other rows stay: those before the bound or, after a split that was no use, as the first ones of the next run. Each
+        // run more is one that the contexts may not be able to merge together.
+        if (split_.active || (front && !input_finished_)) {
+          run_batches_ = 0;
+          if (input_finished_) FinishIndex();
+          else TakeIndex();
+        } else {
+          BeginRun();
+        }
+      }
       return InvokeResult::Ready;
     }
+    split_.writes = 0;
     run_batches_ = 0;
     beyond_third_ = false;
+    kept_most_ = 0;
+    pending_kept_ = false;  // The heap can take more rows of that batch.
     claims_.Has(0);
     output_->ReleaseBatches();
     std::pmr::vector<Batch>(resource_.get()).swap(batches_);
     std::pmr::vector<uint64_t>(resource_.get()).swap(batch_numbers_);
     cut_.rows = cut_.next = 0;
-    add();
+    add(front);
     ScheduleMerge();
     return InvokeResult::Ready;
   }
 
-  // What has been written becomes a run.
-  void AddRun(unsigned level) {
+  // What has been written becomes a run. Equal rows come in the order of the runs, and some of a split belong to the front.
+  void AddRun(unsigned level, bool front = false) {
     auto& ext = *external_;
-    ext.runs.push_back({ext.destination, ext.begin, ext.destination->size(), level, SpillReader(ext.begin)});
-    ext.runs.back().index = std::move(ext.index);
+    const auto place = front ? ext.runs.begin() + std::ptrdiff_t(split_.front_runs++) : ext.runs.end();
+    const auto run = ext.runs.insert(place, {ext.destination, ext.begin, ext.destination->size(), level, SpillReader(ext.begin)});
+    run->index = std::move(ext.index);
     ext.destination.reset();
     ext.index.reset();
     // All runs of lower levels are merged now. The next ones get new files, so that the space of the old ones is free.
@@ -2857,12 +3381,25 @@ class SortState {
     return true;
   }
 
+  // A merge that cannot begin again got no memory. Another step of the query can have it just now and give it back when it ends. So
+  // the next steps try the same once more, but not for ever, because nobody may have any to give.
+  bool TriesAgain() { return ++external_->refused <= 8; }
+
   // The rows of the last merge go to the next stage, which needs some memory for its own batches. A merge that only just fits
   // would let that one fail, although the query works with less memory, where the merge does not fit and takes fewer runs.
   bool LeavesNothingAbove() const {
     return budget_->state()->StaysShort([&] {
       return budget_->state()->Available() < output_->reader_bytes + std::min(4 * external_->largest_frame, budget_->state()->limit / 8);
     });
+  }
+
+  // The same for a merge while rows still come, which has the first blocks of `have` runs. A scan lets a thread read if all that it needs has room
+  // at that moment. If the merge took this room later, that thread would fail. Returns how many of the runs leave an eighth of the limit.
+  size_t RunsBesideInput(size_t have) const {
+    auto& state = *budget_->state();
+    if (input_finished_ || !state.StaysShort([&] { return state.Available() < state.limit / 8; })) return have;
+    const auto kept = state.limit / 8, missing = kept - std::min(kept, state.Available());
+    return have - std::min<uint64_t>(have, (missing + external_->largest_frame - 1) / external_->largest_frame);
   }
 
   // Whether the index of a merge can take one more row. If there is no memory for that, a smaller frame goes out first.
@@ -2889,12 +3426,18 @@ class SortState {
             try {
               run.head = run.Next(external_->spill_schema, budget_);
             } catch (const EngineError& error) {
-              if (error.code() != ErrorCode::ResourceLimit || !MergeFewer(have)) throw;
+              if (error.code() != ErrorCode::ResourceLimit || (!MergeFewer(have) && !TriesAgain())) throw;
               return;
             }
+            external_->refused = 0;
             run.eof = !run.head;
             run.row = 0;
-            if (external_->final_merge && !external_->emitted && LeavesNothingAbove()) MergeFewer(have + 1);
+            if (external_->emitted) return;
+            if (external_->final_merge) {
+              if (LeavesNothingAbove()) MergeFewer(have + 1);
+            } else if (const auto fit = RunsBesideInput(have + 1); fit <= have) {
+              MergeFewer(2 * std::max<size_t>(fit, 1));  // It takes half of these.
+            }
           });
           return InvokeResult::Ready;
         }
@@ -2904,31 +3447,37 @@ class SortState {
       std::array<MergeHead, ExternalSort::max_fan_in> heads;
       std::array<ExternalSort::Run*, ExternalSort::max_fan_in> run_of;
       size_t active = 0;
-      for (auto& run : runs) {
-        if (!run.head) continue;
-        heads[active].Open(ext.words, ext.sizes, *run.head, spill_ordinals_, run.row, run.head->num_rows());
-        run_of[active++] = &run;
-        batches_.push_back(*run.head);
-      }
-      MergeRows<ExternalSort::max_fan_in>(std::span(heads).first(active), ext.words, std::min<uint64_t>(ExternalSort::max_frame_rows, limit - ext.emitted),
-                                          FrameBudget(), [&] { return RoomForRow(); }, order_.rows);
-      for (size_t i = 0; i < active; ++i) run_of[i]->row = heads[i].row.row;
-      if (!order_.rows.empty()) {
+      std::optional<Batch> batch;
+      try {
+        for (auto& run : runs) {
+          if (!run.head) continue;
+          heads[active].Open(ext.words, ext.sizes, *run.head, spill_ordinals_, run.row, run.head->num_rows());
+          run_of[active++] = &run;
+          batches_.push_back(*run.head);
+        }
+        MergeRows<ExternalSort::max_fan_in>(std::span(heads).first(active), ext.words, std::min<uint64_t>(ExternalSort::max_frame_rows, limit - ext.emitted),
+                                            FrameBudget(), [&] { return RoomForRow(); }, order_.rows);
+        for (size_t i = 0; i < active; ++i) run_of[i]->row = heads[i].row.row;
         auto rows = std::span<const SortRow>(order_.rows);
         // Intermediate runs keep the whole candidate prefix. Only a final
         // merge knows which ranks belong before the requested page.
         if (ext.final_merge && ext.emitted < offset_)
           rows = rows.subspan(std::min<uint64_t>(rows.size(), offset_ - ext.emitted));
-        std::optional<Batch> batch;
-        const auto mode = (ext.final_merge || !spill_ordinals_) ? MaterializeMode::Public : MaterializeMode::SpillFromRuns;
-        try {
-          if (!rows.empty()) batch.emplace(Materialize(rows, mode));
-        } catch (const EngineError& error) {
-          if (error.code() != ErrorCode::ResourceLimit || !MergeFewer(runs.size())) throw;
-          order_.rows.clear();
-          batches_.clear();
-          return InvokeResult::Ready;
+        if (!rows.empty()) batch.emplace(Materialize(rows, (ext.final_merge || !spill_ordinals_) ? MaterializeMode::Public : MaterializeMode::SpillFromRuns));
+        // The batch has its place before the merge goes on, because Publish() cannot be tried again.
+        if (batch && ext.final_merge && collect_ && collected_.size() == collected_.capacity()) collected_.reserve(2 * collected_.size() + 1);
+      } catch (const EngineError& error) {
+        if (error.code() != ErrorCode::ResourceLimit) throw;
+        if (!MergeFewer(runs.size())) {
+          if (!TriesAgain()) throw;
+          for (size_t i = order_.rows.size(); i--;) run_of[order_.rows[i].batch]->row = order_.rows[i].row;  // These rows come again.
         }
+        order_.rows.clear();
+        batches_.clear();
+        return InvokeResult::Ready;
+      }
+      if (!order_.rows.empty()) {
+        ext.refused = 0;
         ext.emitted += order_.rows.size();
         order_.rows.clear();
         batches_.clear();
@@ -2966,6 +3515,7 @@ class SortState {
     const auto columns = Columns(batch);
     const auto before = [this](SortRow a, SortRow b) { return BeforeWinner(a, b); };
     auto& heap = order_.rows;
+    bool takes = false;  // any row of this batch
     const auto comes_before = [&](uint64_t row, SortRow kept) {
       return std::tie(batch_number_, row) < std::tie(batch_numbers_[kept.batch], kept.row);
     };
@@ -2990,8 +3540,10 @@ class SortState {
       batches_.push_back(batch);
       batch_numbers_.push_back(batch_number_);
       std::push_heap(heap.begin(), heap.end(), before);
+      takes = true;
     }
     const auto replace = [&](uint64_t row) {
+      takes = true;
       std::pop_heap(heap.begin(), heap.end(), before);
       const auto slot = heap.back().batch;
       batches_[slot] = batch;
@@ -3016,11 +3568,50 @@ class SortState {
       const auto worst = heap.front();
       PublishCutoff(*cutoff, *plan_, Columns(batches_[worst.batch]), worst.row, batch_numbers_[worst.batch] + worst.row);
     }
+    if (takes && !std::exchange(pending_kept_, true)) Keeps(batch), taken_.Add(batch, *budget_);
     next_row_ += end - step.begin;
     if (next_row_ == rows) {
+      pending_kept_ = false;
       pending_.reset();
       next_row_ = 0;
+      if (taken_.AreMany(*budget_, SortMemory{*budget_, input_->channel.get()}.Short(), heap.size())) CopyBest();
     }
+  }
+
+  // Copies the rows of the heap out of each batch that keeps much more memory than they take, and lets go of the batch.
+  void CopyBest() {
+    taken_.Reset();
+    auto& heap = order_.rows;
+    try {
+      // The rows of a batch one after another, in its order. The same order is that of their places in the input.
+      std::pmr::vector<std::size_t> places(heap.size(), resource_.get());
+      std::iota(places.begin(), places.end(), std::size_t{0});
+      std::ranges::sort(places, {}, [&](std::size_t place) { return std::pair(batch_numbers_[heap[place].batch], heap[place].row); });
+      std::pmr::vector<SortRow> rows(resource_.get());
+      const RowSizes sizes(plan_->schema);
+      for (std::size_t begin = 0, end = 0; begin < places.size(); begin = end) {
+        const Batch batch = batches_[heap[places[begin]].batch];
+        const auto size = sizes(batch);
+        uint64_t bytes = 0;
+        rows.clear();
+        for (; end < places.size() && Columns(batches_[heap[places[end]].batch]).data() == Columns(batch).data(); ++end) {
+          rows.push_back({0, heap[places[end]].row});
+          bytes += size(rows.back().row);
+        }
+        if (!TakenBytes::PaysToCopy(bytes, TakenBytes::Of(batch, *budget_))) continue;
+        const auto copy = GatherRows(budget_, resource_.get(), plan_->schema, std::span(&batch, 1), std::span<const SortRow>(rows), true);
+        for (std::size_t i = 0; i < rows.size(); ++i) {
+          auto& kept = heap[places[begin + i]];
+          batches_[kept.batch] = copy;
+          // The sum of both is the place of the row, also beside other rows of the batch that are on disk already.
+          if (spill_ordinals_) batch_numbers_[kept.batch] += kept.row - i;
+          kept.row = i;
+        }
+      }
+    } catch (const EngineError& error) {
+      if (error.code() != ErrorCode::ResourceLimit) throw;
+    }
+    kept_most_ = kUnknownBytes;
   }
 
   enum class MaterializeMode { Public, SpillFromInput, SpillFromRuns };
@@ -3051,12 +3642,14 @@ class SortState {
   std::shared_ptr<const BoundPlan> plan_;
   std::shared_ptr<OutputState> output_;
   bool collect_, unordered_input_, spill_ordinals_, input_finished_ = false, sorted_ = false, published_ = false;
-  const std::size_t contexts_, order_rows_, sample_rows_, cut_times_, spill_heap_, piece_bytes_;
+  const std::size_t contexts_, order_rows_, sample_rows_, cut_times_, spill_heap_, piece_bytes_, divided_bytes_;
   const double addresses_;
   // What a sort that can write to disk leaves free while it takes in rows, for the stages below it.
   const uint64_t kept_free_;
   SortClaims claims_;
   uint64_t most_below_ = 0;  // The most that these stages have taken.
+  uint64_t kept_most_ = 0;   // What the batches keep in memory at most, of a sort with a limit. See Keeps().
+  static constexpr uint64_t kUnknownBytes = UINT64_MAX / 2;
   // Whether it has stayed in memory with more than a third of it. And what the query used when the output began.
   bool beyond_third_ = false;
   size_t run_batches_ = 0;  // How many of the batches the run has that goes to disk.
@@ -3064,6 +3657,7 @@ class SortState {
   std::pmr::vector<Batch> batches_;
   RowOrder order_;
   std::size_t indexed_batches_ = 0;
+  std::size_t foreign_batches_ = 0;  // So many batches from the first on take no memory of the query.
   std::shared_ptr<ExternalSort> external_;
   std::atomic<bool> merges_in_parts_{false};
   std::atomic<bool> writes_run_{false};
@@ -3082,7 +3676,13 @@ class SortState {
   size_t buffered_index_ = 0;
   bool heap_ = false;
   std::optional<Batch> pending_;
+  bool pending_kept_ = false;  // Whether the heap has a row of it.
+  TakenBytes taken_;           // since the heap looked which batches to copy its rows out of
   Cut cut_;
+  std::pmr::vector<Mark> marks_;  // A heap with the last one in the order on top. Together they stand for these rows:
+  uint64_t marked_rows_ = 0, marked_bytes_ = 0;
+  Split split_;
+  std::atomic<bool> split_refused_{false};
   // Of a pass over the batches: how many nobody has claimed yet, how many are not done, and the rows before the candidate.
   std::atomic<size_t> cut_available_{0}, cut_remaining_{0};
   std::atomic<uint64_t> cut_before_{0};
@@ -3090,7 +3690,8 @@ class SortState {
   bool from_end_ = false;  // KeepBest takes the rows of the pending batch from its end.
   std::shared_ptr<BudgetResource> collected_resource_;
   std::pmr::vector<Batch> collected_;
-  std::size_t position_, heap_size_ = 0;
+  uint64_t position_;
+  std::size_t heap_size_ = 0;
   uint64_t offset_;  // How many rows the last merge has to leave out at the start.
   // Parallel materialization state. Protected by emit_mutex_ once emit_mode_
   // transitions from Pending to ParallelCollect or ParallelStream.
@@ -3124,6 +3725,7 @@ struct LocalTopKHeap {
   bool from_end = false;  // The rows of the pending batch are taken from its end.
   uint32_t pending_batch_id = UINT32_MAX;
   uint32_t batches_since_compact = 0;
+  TakenBytes taken_since_compact;
 
   LocalTopKHeap(std::shared_ptr<BudgetResource> res, const SortMemory& memory)
       : resource(std::move(res)), memory(&memory), batches(resource.get()), heap(resource.get()) {}
@@ -3133,6 +3735,7 @@ struct LocalTopKHeap {
     next_row = 0;
     pending_batch_id = UINT32_MAX;
     batches_since_compact = 0;
+    taken_since_compact.Reset();
     std::pmr::vector<HeapEntry>(resource.get()).swap(heap);
     batches.clear();
     std::pmr::vector<Batch>(resource.get()).swap(batches);
@@ -3140,6 +3743,7 @@ struct LocalTopKHeap {
 
   void DropUnreferenced() {
     batches_since_compact = 0;
+    taken_since_compact.Reset();
     if (heap.empty()) {
       batches.clear();
       return;
@@ -3165,10 +3769,11 @@ struct LocalTopKHeap {
     std::pmr::vector<uint32_t> live_counts(kept, 0, resource.get());
     for (const auto& entry : heap) ++live_counts[entry.batch];
 
-    // 2. Retain externally owned (borrowed) batches by reference so compaction
-    //    never converts 0-byte borrowed rows into budget-charged copies.
-    //    Compact only sparse charged batches (and coalesce many tiny dense
-    //    charged batches only when their combined copy fits in headroom).
+    // 2. Copy the rows out of each batch that keeps much more memory than they
+    //    take, and with little memory out of each that has other rows too. Keep
+    //    the rest by reference, above all batches that take no memory of the
+    //    query. Many tiny batches of its own become one only when their
+    //    combined copy fits in headroom.
     auto headroom = [&]() -> uint64_t {
       return budget->state()->Room();
     };
@@ -3176,30 +3781,23 @@ struct LocalTopKHeap {
 
     std::pmr::vector<uint8_t> mode(kept, 0, resource.get());  // 0=keep, 1=sparse, 2=dense-charged
     std::pmr::vector<uint64_t> live_bytes(kept, 0, resource.get());
+    const RowSizes sizes(plan.schema);
+    for (const auto& entry : heap) live_bytes[entry.batch] += sizes(batches[entry.batch])(entry.row);
     uint32_t sparse_count = 0, dense_charged_count = 0;
+    uint64_t sparse_live_bytes = 0, dense_live_bytes = 0;
     for (uint32_t b = 0; b < kept; ++b) {
-      if (BatchHasBorrowedBuffers(batches[b], *budget)) continue;
-      if (live_counts[b] < batches[b].num_rows()) {
-        if (pressure || live_counts[b] * 2 <= batches[b].num_rows()) {
-          mode[b] = 1;
-          ++sparse_count;
-        }
-      } else {
+      const bool dense = live_counts[b] == batches[b].num_rows(), borrowed = BatchHasBorrowedBuffers(batches[b], *budget);
+      if (TakenBytes::PaysToCopy(live_bytes[b], TakenBytes::Of(batches[b], *budget)) || (pressure && !dense && !borrowed)) {
+        mode[b] = 1;
+        ++sparse_count;
+        sparse_live_bytes += live_bytes[b];
+      } else if (dense && !borrowed) {
         mode[b] = 2;
         ++dense_charged_count;
+        dense_live_bytes += live_bytes[b];
       }
     }
     if (sparse_count == 0 && dense_charged_count < 16) return;
-
-    uint64_t sparse_live_bytes = 0, dense_live_bytes = 0;
-    const RowSizes sizes(plan.schema);
-    for (const auto& entry : heap) {
-      if (mode[entry.batch] == 0) continue;
-      const auto rb = sizes(batches[entry.batch])(entry.row);
-      live_bytes[entry.batch] += rb;
-      if (mode[entry.batch] == 1) sparse_live_bytes += rb;
-      else dense_live_bytes += rb;
-    }
 
     const uint64_t avail = headroom();
     const bool coalesce_dense = dense_charged_count >= 16 &&
@@ -3307,6 +3905,7 @@ struct LocalTopKHeap {
         pending_batch_id = static_cast<uint32_t>(batches.size());
         batches.push_back(batch);
         ++batches_since_compact;
+        taken_since_compact.Add(batch, *budget);
       }
       return pending_batch_id;
     };
@@ -3352,7 +3951,8 @@ struct LocalTopKHeap {
     pending.reset();
     next_row = 0;
     pending_batch_id = UINT32_MAX;
-    if (batches_since_compact >= 16 || (batches_since_compact && memory->Short())) Compact(plan, budget);
+    if (batches_since_compact >= 16 || taken_since_compact.AreMany(*budget, false, heap.size()) ||
+        (batches_since_compact && memory->Short())) Compact(plan, budget);
     return true;
   }
 };
@@ -3611,13 +4211,13 @@ class ParallelTopKState {
         ? std::min<uint64_t>(limit_, locals_[merge_target_].heap.size()) : 0;
     if (position_ < output_rows) {
       auto& dst = locals_[merge_target_];
-      const auto count = std::min<size_t>(emit_chunk_rows_, output_rows - position_);
+      const auto count = std::min<size_t>(emit_chunk_rows_, static_cast<size_t>(output_rows - position_));
       std::optional<Batch> batch;
       try {
         std::pmr::vector<SortRow> rows(resource_.get());
         rows.reserve(count);
         for (size_t i = 0; i < count; ++i) {
-          const auto& e = dst.heap[position_ + i];
+          const auto& e = dst.heap[static_cast<size_t>(position_) + i];
           rows.push_back({e.batch, e.row});
         }
         batch.emplace(MaterializeRows(budget_, resource_.get(), plan_->schema, dst.batches, rows));
@@ -3746,7 +4346,7 @@ class ParallelTopKState {
       const auto& e = local.heap[idx];
       const auto src_cols = Columns(local.batches[e.batch]);
       std::pmr::vector<Column> columns(src_cols.begin(), src_cols.end(), resource_.get());
-      for (auto& col : columns) col.offset += e.row;
+      GoToRow(budget_, spill_schema, columns, e.row);
       auto ordinals = MutableBuffer::Allocate(budget_, sizeof(uint64_t));
       std::memcpy(ordinals.data(), &e.ordinal, sizeof(uint64_t));
       columns.push_back({std::move(ordinals).Freeze(), {}});
@@ -3872,7 +4472,8 @@ class ParallelTopKState {
   std::shared_ptr<OutputState> output_;
   bool collect_, unordered_input_, spill_enabled_, published_ = false;
   uint64_t limit_;
-  size_t position_ = 0, heap_size_ = 0, emit_chunk_rows_ = 32768;
+  uint64_t position_ = 0;
+  size_t heap_size_ = 0, emit_chunk_rows_ = 32768;
   std::mutex state_mutex_;
   std::atomic<Phase> phase_{Phase::Accumulate};
   std::atomic<size_t> active_workers_{1};
@@ -4075,7 +4676,7 @@ uint64_t KeyOrder::Word(const Entry& entry, uint32_t index, uint32_t part) const
       break;
     }
     case Kind::Text: {
-      const auto text = *StringAt(column, entry.row);
+      const auto text = *TextAt(column, entry.row);
       const auto left = text.size() - std::size_t{part} * 7;
       const auto take = std::min<std::size_t>(left, 7);
       const auto* bytes = reinterpret_cast<const uint8_t*>(text.data()) + std::size_t{part} * 7;
@@ -4202,7 +4803,7 @@ bool KeyOrder::Continue(Walk& walk, Entry* entries, Entry*& scratch, std::size_t
         }
         {
           const auto rest = scratch[range.end];
-          range = {range.end, rest.word, rest.batch, rest.row};
+          range = {range.end, static_cast<size_t>(rest.word), rest.batch, rest.row};
         }
         position = run_begin = range.begin;
         phase = Walk::Phase::Runs;
@@ -4670,10 +5271,11 @@ KeyOrder::Status KeyOrder::Step(std::pmr::vector<SortRow>& input_index, bool par
         if (batches_.size() > UINT32_MAX) return Status::TooLarge;
         for (; budget && position_ < batches_.size(); ++position_) {
           const auto& batch = batches_[position_];
-          if (batch.num_rows() > UINT32_MAX) return Status::TooLarge;
+          if (batch.num_rows() > UINT32_MAX || batch.num_rows() > std::numeric_limits<std::size_t>::max() - count_)
+            return Status::TooLarge;
           if (batch.num_rows()) row_bits_ = std::max(row_bits_, uint8_t(std::bit_width(batch.num_rows() - 1)));
           in_order_ &= !position_ || batch_numbers_[position_ - 1] <= batch_numbers_[position_];
-          count_ += batch.num_rows();
+          count_ += static_cast<std::size_t>(batch.num_rows());
           for (auto& state : keys_) {
             const auto& column = Columns(batch)[state.key.column];
             state.has_nulls |= column.validity.size() != 0;
@@ -5037,8 +5639,12 @@ ColumnSources SourcesOf(const Type& type, std::span<const Batch> batches, std::s
     const auto* validity = column.validity.size() ? reinterpret_cast<const uint8_t*>(column.validity.data()) : nullptr;
     all.any_nulls |= validity != nullptr;
     if (type.has_byte_offsets()) {
-      all.other_offsets |= batch.num_rows() && column.offset_width != type.offset_width();
-      all.texts.push_back({column.offsets.data(), reinterpret_cast<const char*>(column.values.data()), validity, column.offset});
+      const auto* const entries = Dictionary(column);
+      const auto& from = entries ? *entries : column;
+      all.other_offsets |= batch.num_rows() && from.offset_width != type.offset_width();
+      all.texts.push_back({from.offsets.data(), reinterpret_cast<const char*>(from.values.data()), validity, column.offset});
+      if (entries && all.numbers.empty()) all.numbers.resize(all.texts.size() - 1);
+      if (entries || !all.numbers.empty()) all.numbers.push_back(entries ? column.values.data() : nullptr);
       continue;
     }
     all.any_narrow |= column.value_width != 0;
@@ -5075,7 +5681,7 @@ std::optional<Column> TryGatherFixedColumn(const std::shared_ptr<QueryBudget>& b
     MutableBuffer validity;
     if (any_nulls && field.nullable) {
       validity = MutableBuffer::Allocate(budget, (rows.size() + 7) / 8);
-      std::memset(validity.data(), 0, validity.size());
+      std::fill_n(validity.data(), validity.size(), std::byte{});
     }
     auto* out = values.data();
     auto* valid = reinterpret_cast<uint8_t*>(validity.data());
@@ -5130,7 +5736,26 @@ std::optional<Column> TryGatherStrings(const std::shared_ptr<QueryBudget>& budge
     std::array<const std::byte*, kGatherPrefetchTile> off_ptrs;
     for (std::size_t base = 0; base < count; base += kGatherPrefetchTile) {
       const auto n = std::min(kGatherPrefetchTile, count - base);
-      if (n >= 8) {
+      if (!all.numbers.empty()) {
+        // First the number of each row, and then where its entry is.
+        for (std::size_t j = 0; j < n; ++j) {
+          const auto& r = rows[base + j];
+          if (const auto* const numbers = all.numbers[r.batch]) __builtin_prefetch(numbers + (sources[r.batch].offset + r.row) * sizeof(uint32_t), 0, 1);
+        }
+        for (std::size_t j = 0; j < n; ++j) {
+          const auto& r = rows[base + j];
+          const auto& s = sources[r.batch];
+          auto at = s.offset + r.row;
+          if (const auto* const numbers = all.numbers[r.batch]) {
+            uint32_t entry;
+            std::memcpy(&entry, numbers + at * sizeof(entry), sizeof(entry));
+            // Under a NULL is any number, and nothing reads the offsets of that.
+            at = entry;
+          }
+          off_ptrs[j] = s.offsets + at * sizeof(Offset);
+          __builtin_prefetch(off_ptrs[j], 0, 1);
+        }
+      } else if (n >= 8) {
         for (std::size_t j = 0; j < n; ++j) {
           const auto& r = rows[base + j];
           const auto& s = sources[r.batch];
@@ -5172,12 +5797,12 @@ std::optional<Column> TryGatherStrings(const std::shared_ptr<QueryBudget>& budge
     // Release per-batch source table before allocating output string payload buffer.
     own.reset();
 
-    auto values = MutableBuffer::Allocate(budget, static_cast<std::size_t>(ends[count]));
+    auto values = MutableBuffer::Allocate(budget, CheckedSize(static_cast<uint64_t>(ends[count])));
     auto* out = values.data();
     MutableBuffer validity;
     if (has_null) {
       validity = MutableBuffer::Allocate(budget, (count + 7) / 8);
-      std::memset(validity.data(), 0, validity.size());
+      std::fill_n(validity.data(), validity.size(), std::byte{});
     }
     auto* valid = reinterpret_cast<uint8_t*>(validity.data());
 
@@ -5272,7 +5897,7 @@ Batch GatherRows(const std::shared_ptr<QueryBudget>& budget, std::pmr::memory_re
       }
       columns.push_back(MakeStrings(budget, count, field.type.offset_width(), [&](size_t i) {
         const auto& row = rows[i];
-        return StringAt(Columns(batches[row.batch])[c], row.row);
+        return StringColumnView(Columns(batches[row.batch])[c]).Get(row.row);
       }));
       continue;
     }
@@ -5287,11 +5912,11 @@ Batch GatherRows(const std::shared_ptr<QueryBudget>& budget, std::pmr::memory_re
     auto values = MutableBuffer::Allocate(budget, field.type == Type::Boolean ?
         (count + 7) / 8 : CheckedSize(count, width));
     auto* out = values.data();
-    std::memset(out, 0, values.size());
+    std::fill_n(out, values.size(), std::byte{});  // Without rows there is no address, which memset() does not take.
     MutableBuffer validity;
     if (field.nullable) {
       validity = MutableBuffer::Allocate(budget, (count + 7) / 8);
-      std::memset(validity.data(), 0, validity.size());
+      std::fill_n(validity.data(), validity.size(), std::byte{});
     }
     auto* valid = validity.data();
     for (std::size_t i = 0; i < count; ++i) {
@@ -5320,6 +5945,11 @@ Batch MaterializeRows(const std::shared_ptr<QueryBudget>& budget, std::pmr::memo
                       const Schema& schema, std::span<const Batch> batches,
                       std::span<const SortRow> rows, bool preserve_narrow_decimals) {
   return GatherRows(budget, resource, schema, batches, rows, preserve_narrow_decimals);
+}
+
+std::atomic<uint64_t>& MostBytesOfMarks() {
+  static constinit std::atomic<uint64_t> most{0};
+  return most;
 }
 
 Invocation MakeSortPipeline(std::shared_ptr<Input> input, std::shared_ptr<const BoundPlan> plan,
@@ -5401,6 +6031,14 @@ Invocation MakeSortPipeline(std::shared_ptr<Input> input, std::shared_ptr<const 
     if (lazy->parallel) return lazy->parallel->Invoke(query, index);
     return lazy->serial->Invoke(query, index);
   };
+}
+std::atomic<uint64_t>& BatchesAddedUp() {
+  static constinit std::atomic<uint64_t> count{0};
+  return count;
+}
+std::atomic<uint64_t>& SortsSplit() {
+  static constinit std::atomic<uint64_t> count{0};
+  return count;
 }
 bool FusesTopK(const BoundPlan& sort, const BoundPlan& limit) {
   const auto k = limit.row_limit.value_or(0);

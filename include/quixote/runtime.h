@@ -20,6 +20,7 @@
 namespace quixote {
 class Table;
 class Query;
+class Session;
 class BatchSource;
 class AggregateFunction;
 class BindContext;
@@ -34,6 +35,7 @@ struct ExecutionOptions;
 struct CatalogEntry;
 struct SqlExecutionResult;
 namespace detail {
+class DatabaseCatalog;
 struct RuntimeState;
 struct SessionState;
 struct RuntimeAccess;
@@ -49,8 +51,9 @@ struct RuntimeOptions {
   std::filesystem::path spill_directory{};
   uint64_t max_spill_bytes = 0;
   // The most memory to keep between queries, instead of giving it back to the
-  // system at once. Zero keeps none. By default a quarter of memory_limit and
-  // at most 8 GiB. It goes back when a query or its result needs the room, and
+  // system at once. Zero keeps none once the last query has ended, and up to
+  // 4 MiB for each CPU thread while queries run. By default a quarter of
+  // memory_limit and at most 8 GiB. It goes back when a query or its result needs the room, and
   // after about two seconds without use. While queries go on, what none of them
   // has needed for about ten seconds goes back.
   // Only what fits within memory_limit beside used and held memory is kept.
@@ -86,6 +89,28 @@ class QUIXOTE_EXPORT Runtime {
   friend struct detail::CatalogAccess;
   explicit Runtime(std::shared_ptr<detail::RuntimeState> state);
   std::shared_ptr<detail::RuntimeState> state_;
+};
+
+// EXPERIMENTAL: this can still change. An in-memory database whose ordinary tables and views
+// are shared across sessions opened from it on the same runtime.
+class QUIXOTE_EXPORT Database {
+ public:
+  static std::shared_ptr<Database> Make(std::shared_ptr<Runtime> runtime);
+  ~Database();
+  Database(const Database&) = delete;
+  Database& operator=(const Database&) = delete;
+
+  // Opens a session against this database's shared `main` schema.
+  // Ordinary tables and views (including RegisterTable, RegisterParquet, and
+  // RegisterVortex) are shared across sessions; temporary objects, registered
+  // queries, host functions, external catalogs, file-format SQL hooks, and
+  // Cancel()/Close() belong to one session. Sessions can outlive this handle.
+  std::unique_ptr<Session> Connect(uint64_t query_memory_limit = 128 * 1024 * 1024) const;
+
+ private:
+  Database(std::shared_ptr<Runtime> runtime, std::shared_ptr<detail::DatabaseCatalog> catalog);
+  std::shared_ptr<Runtime> runtime_;
+  std::shared_ptr<detail::DatabaseCatalog> catalog_;
 };
 
 // EXPERIMENTAL: this can still change. What a host can say about a table that it reads itself.

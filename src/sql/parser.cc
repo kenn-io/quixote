@@ -778,16 +778,23 @@ class Parser {
   // whether FORMAT is among them.
   bool ParseCopyOptions(CopyAst& c) {
     std::vector<std::string> given;
-    Position format_at, compression_at, level_at;
+    Position format_at, compression_at, level_at, bloom_cols_at, bloom_ratio_at, bloom_bytes_at;
     do {
       const Position p = Peek().pos;
       const auto opt = detail::FoldAscii(ParseIdent());
-      if (opt != "format" && opt != "compression" && opt != "compression_level" && opt != "overwrite")
+      if (opt != "format" && opt != "compression" && opt != "compression_level" && opt != "overwrite" &&
+          opt != "bloom_filter_columns" && opt != "bloom_filter_false_positive_ratio" &&
+          opt != "bloom_filter_max_bytes")
         Fail(p, "unsupported COPY option: " + opt, ErrorCode::NotImplemented);
       if (std::ranges::find(given, opt) != given.end()) Fail(p, "COPY has the option " + opt + " twice");
       given.push_back(opt);
       if (opt == "overwrite" && (AtSym(",") || AtSym(")"))) {
         c.overwrite = true;
+        continue;
+      }
+      if (opt == "bloom_filter_columns") {
+        bloom_cols_at = p;
+        c.bloom_filter_columns = ParseColumnAliasList();
         continue;
       }
       const auto& t = Peek();
@@ -798,6 +805,22 @@ class Parser {
           Fail(t.pos, "expected an integer for COMPRESSION_LEVEL");
         c.compression_level = level;
         level_at = t.pos;
+      } else if (opt == "bloom_filter_false_positive_ratio") {
+        if (t.kind != TokKind::Number)
+          Fail(t.pos, "expected a number between 0 and 1 for BLOOM_FILTER_FALSE_POSITIVE_RATIO");
+        const double ratio = ParseSqlDouble(t.text, t.pos);
+        if (!(ratio > 0.0 && ratio < 1.0))
+          Fail(t.pos, "BLOOM_FILTER_FALSE_POSITIVE_RATIO must be between 0 and 1");
+        c.bloom_filter_false_positive_ratio = ratio;
+        bloom_ratio_at = t.pos;
+      } else if (opt == "bloom_filter_max_bytes") {
+        const auto* end = t.text.data() + t.text.size();
+        uint64_t bytes = 0;
+        if (t.kind != TokKind::Number || std::from_chars(t.text.data(), end, bytes).ptr != end ||
+            bytes < 32u || bytes > (8u << 20))
+          Fail(t.pos, "BLOOM_FILTER_MAX_BYTES must be an integer between 32 and 8388608");
+        c.bloom_filter_max_bytes = static_cast<uint32_t>(bytes);
+        bloom_bytes_at = t.pos;
       } else if (opt == "overwrite") {
         const bool word = t.kind == TokKind::String || t.kind == TokKind::Ident || t.kind == TokKind::QuotedIdent || t.kind == TokKind::Number;
         if (!word || !detail::ParseSqlBoolean(t.text, c.overwrite)) Fail(t.pos, "OVERWRITE is true or false, not " + Describe(t));
@@ -815,12 +838,19 @@ class Parser {
     if (c.format != "parquet") {
       if (!c.compression.empty() || c.compression_level)
         Fail(c.compression.empty() ? level_at : compression_at, detail::FileFormatLabel(c.format) + " files do not take a COPY compression option");
+      if (!c.bloom_filter_columns.empty() || c.bloom_filter_false_positive_ratio || c.bloom_filter_max_bytes)
+        Fail(!c.bloom_filter_columns.empty() ? bloom_cols_at : c.bloom_filter_false_positive_ratio ? bloom_ratio_at : bloom_bytes_at,
+             detail::FileFormatLabel(c.format) + " files do not take a COPY Bloom filter option");
       return true;
     }
     const auto codec = c.compression.empty() ? ParquetCompression::Zstd : detail::ParquetCodec(c.compression);
     if (!codec) Fail(compression_at, "unknown Parquet compression: " + c.compression);
     if (c.compression_level)
       if (const auto wrong = detail::WrongParquetLevel(*codec, *c.compression_level); !wrong.empty()) Fail(level_at, wrong);
+    if (c.bloom_filter_columns.empty() && (c.bloom_filter_false_positive_ratio || c.bloom_filter_max_bytes))
+      Fail(c.bloom_filter_false_positive_ratio ? bloom_ratio_at : bloom_bytes_at,
+           std::string(c.bloom_filter_false_positive_ratio ? "BLOOM_FILTER_FALSE_POSITIVE_RATIO" : "BLOOM_FILTER_MAX_BYTES") +
+               " requires BLOOM_FILTER_COLUMNS");
     return std::ranges::find(given, "format") != given.end();
   }
 
@@ -1169,7 +1199,7 @@ class Parser {
   // Parses one item inside ROLLUP(...), CUBE(...), or GROUPING SETS(...):
   // (), (e1, e2, ...), or a single expression (including parenthesized expressions like (a + 1) * 2).
   std::vector<ExprAst> ParseGroupingTuple() {
-    if (AtSym("(")) {
+    if (AtSym("(") && !AtKw("select", 1) && !AtKw("with", 1)) {  // A subquery is one expression, and the planner refuses it.
       if (AtSym(")", 1)) {
         Advance();
         Advance();
@@ -1425,8 +1455,11 @@ class Parser {
       const Position p = Peek().pos;
       std::optional<JoinType> jt;
       const bool natural = MatchKw("natural");
-      if (AtAsofOrPositionalJoin())
-        Fail(p, AtKw("asof") ? "ASOF JOIN is not supported" : "POSITIONAL JOIN is not supported", ErrorCode::NotImplemented);
+      if (AtAsofOrPositionalJoin() && (natural || AtKw("positional")))
+        Fail(p, natural ? "NATURAL cannot stand before " + detail::FoldAscii(Peek().text) + " joins" : "POSITIONAL JOIN is not supported", natural ? ErrorCode::Invalid : ErrorCode::NotImplemented);
+      const bool asof = AtAsofOrPositionalJoin() && MatchKw("asof");
+      if (asof && (AtKw("right") || AtKw("full")))
+        Fail(p, "ASOF RIGHT JOIN and ASOF FULL JOIN are not supported", ErrorCode::NotImplemented);
       if (!natural && MatchKw("cross")) {
         ExpectKw("join");
         jt = JoinType::Cross;
@@ -1471,6 +1504,7 @@ class Parser {
       j->left = std::move(left);
       j->right = std::move(right);
       j->natural = natural;
+      j->asof = asof;
       if (*jt != JoinType::Cross && !natural) {
         if (MatchKw("on")) {
           j->on = ParseExpr();

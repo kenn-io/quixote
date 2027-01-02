@@ -390,16 +390,18 @@ void RangeSearch::Free() noexcept {
 void RangeSearch::Prepare(size_t context, std::span<const Batch> build, uint32_t rows, uint64_t free, const QueryState& query) {
   const auto places = Places(rows), words = (uint64_t{rows} + 63) / 64, bytes = Bytes(terms_, rows);
   const bool fits = from_disk_ ? bytes + readers_.size() * sizeof(Bounds) <= free / kShare : bytes <= free / kShare;
-  if (places >= kPlaced || !fits) return off_.store(true, std::memory_order_relaxed);
+  if (places >= kPlaced || bytes > std::numeric_limits<std::size_t>::max() ||
+      bytes > RangeLimits().max_index_bytes.load(std::memory_order_relaxed) || !fits)
+    return off_.store(true, std::memory_order_relaxed);
   try {
     budget_->state()->AddSpare(this, [](void* self) noexcept { static_cast<RangeSearch*>(self)->GiveBack(); });
     registered_ = true;
     {
       const auto reading = Read(context);
       if (!reading) return;
-      block_ = resource_->TryAllocate(bytes, 64);
+      block_ = resource_->TryAllocate(static_cast<std::size_t>(bytes), 64);
       if (!block_) return off_.store(true, std::memory_order_relaxed);
-      block_bytes_ = bytes;
+      block_bytes_ = static_cast<std::size_t>(bytes);
       auto* at = static_cast<std::byte*>(block_);
       const auto take = [&]<class T>(T*& array, uint64_t count) { array = reinterpret_cast<T*>(std::exchange(at, at + count * sizeof(T))); };
       take(keys_, rows);
@@ -418,8 +420,8 @@ void RangeSearch::Prepare(size_t context, std::span<const Batch> build, uint32_t
       const auto reading = Read(context);
       if (!reading) return;
       const auto columns = Columns(values);
-      ReadOrdered(build_values_.schema.fields[0].type, columns[0], 0, {keys_ + begin, count});
-      if (terms_.end) ReadOrdered(build_values_.schema.fields[1].type, columns[1], 0, {ends_ + begin, count});
+      ReadOrdered(build_values_.schema.fields[0].type, columns[0], 0, {keys_ + begin, static_cast<size_t>(count)});
+      if (terms_.end) ReadOrdered(build_values_.schema.fields[1].type, columns[1], 0, {ends_ + begin, static_cast<size_t>(count)});
       // Without a begin or an end, a row fits nobody. No number can stand for that, since each can be a value.
       if (has_differences_) {
         for (size_t c = 0; c < columns.size(); ++c) {

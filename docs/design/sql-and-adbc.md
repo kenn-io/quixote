@@ -27,7 +27,7 @@ Quixote keeps its static PIC library split. Core execution stays free of
 | Arrow interchange | `Quixote::interchange` | `Quixote::core`, private nanoarrow 0.9.0 | Arrow C Data and C Stream import/export |
 | ADBC 1.1 static | `Quixote::adbc` | `Quixote::interchange`, optional `Quixote::parquet` | ADBC 1.1 C driver implementation (`QuixoteAdbcDriverInit`) |
 | ADBC 1.1 shared | `quixote_adbc_shared` (`libquixote_adbc.{so,dylib}`) | `Quixote::adbc`, optional `Quixote::parquet` | Dynamically loadable ADBC driver exporting only `AdbcDriverInit` and `QuixoteAdbcDriverInit`, with zero `libarrow` or `libpython` dependency |
-| Python package | `quixote._native`, `quixote.adbc` | `Quixote::interchange`, `Quixote::parquet`, bundled `libquixote_adbc` | `session.sql`, `session.execute`, `session.register`, `quixote.adbc.driver_path()`, `quixote.adbc.connect()` |
+| Python package | `quixote._native`, `quixote.adbc` | `Quixote::interchange`, `Quixote::parquet`, `Quixote::adbc` | `session.sql`, `session.execute`, `session.register`, `quixote.adbc.driver_path()`, `quixote.adbc.connect()` |
 
 Core SQL does not link `Quixote::parquet`. Instead, `Session` holds an optional
 `ParquetSqlHooks` callback struct (scan single/multiple paths and write Parquet).
@@ -364,6 +364,12 @@ Parquet helpers in `include/quixote/parquet.h`:
     inner join, whose tables join the inner region around it. `OutcomesWithNulls`
     decides this from a list of operators that are null for a null operand.
     Anything else, such as `coalesce` or `CASE`, counts as possibly true.
+  - A `LEFT` or `RIGHT JOIN` becomes an anti join if `WHERE` leaves only the rows without
+    a match, as in `A LEFT JOIN B ON A.k = B.k WHERE B.k IS NULL`. The columns of the
+    other side are then typed `NULL`s above it. In a row with a match, a column is not
+    `NULL` if its input has no `NULL` there, or if `ON` is not true for one. The join
+    stays as it is if that could hide an error: of `ON`, of the other side, or of the
+    condition that decides and those before it. This does not apply to `FULL` and `ASOF`.
   - A conjunct that can fail only goes below the join when it would have seen each
     row of that side above it: the join keeps them all, and no earlier conjunct
     stays above. In the same way, the `ON` of a join that `WHERE` changed to another
@@ -606,8 +612,13 @@ correlated subquery is not checked for the rows they remove.
   - `quixote_adbc_shared` (`libquixote_adbc.{so,dylib}`): exports ONLY
     `AdbcDriverInit` and `QuixoteAdbcDriverInit` (all internal dispatch
     functions stay hidden so loading beside a driver manager or a second ADBC
-    driver cannot interpose `Adbc*` symbols!). Installed under both the
-    `Development` and `Python` CMake components.
+    driver cannot interpose `Adbc*` symbols!). Installed under the `Development`
+    CMake component. The Python module `_native` is the driver as well: it
+    exports the same two entry points, and a program without Python can load it,
+    so the package holds the engine once. For that its references to Python are
+    weak on Linux and macOS. Windows has no weak references, so there they are
+    pointers of our own, which the module fills when it is loaded into a process
+    that has Python (`python/bindings/python_names.cc`).
 
 ### 4.2 ABI version negotiation, error handling, and cancellation
 
@@ -691,18 +702,17 @@ correlated subquery is not checked for the rows they remove.
 - Keep `pyproject.toml` `dependencies = []`; add `adbc-driver-manager` to the
   `interop` dependency group (and lock in `uv.lock`).
 - `python/quixote/adbc.py`:
-  - `driver_path() -> pathlib.Path` returning the bundled `libquixote_adbc.{so,dylib}`,
-    installed beside the compiled `_native` extension (also for editable installs).
+  - `driver_path() -> pathlib.Path` returning the compiled `_native` extension.
   - `connect(*, db_kwargs=None, conn_kwargs=None)` wrapping
     `adbc_driver_manager.dbapi.connect(..., autocommit=True)`; autocommit is the
     only mode. Low-level access uses `adbc_driver_manager.AdbcDatabase` with
     `driver_path()` directly.
 - Qualification updates (`tests/wheel/run.py`, `scripts/wheel_manifest.py`,
   `tests/consumer/CMakeLists.txt`):
-  - Bare wheel check audits `libquixote_adbc` exported symbols and loaded
+  - Bare wheel check audits the driver's exported symbols and loaded
     libraries (no `libarrow`, `libparquet`, `libzstd`, `libthrift`, `libpython`)
     and verifies a standalone C11 process can `dlopen` the repaired wheel's
-    `libquixote_adbc` directly.
+    driver directly.
   - Relocated C++ SDK consumers verify core-only SQL, Parquet SQL, static ADBC
     with Parquet off/on, and dynamic ADBC loading.
 

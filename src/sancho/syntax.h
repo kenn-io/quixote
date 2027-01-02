@@ -52,6 +52,9 @@ struct Files {
 // Finds the files that a program uses, and those that they use. `given` has their texts under their names. `check` is called before each text is read, and
 // throws if nobody waits for this any more.
 Files Gather(std::string_view program, const std::map<std::string, std::string>& given, const std::function<void()>& check = {});
+// The names of the files that this text itself uses, for a caller that has to read them first. It says nothing of a mistake in the text, and can then
+// leave out some: who runs the program hears of it.
+std::vector<std::string> UsedFiles(std::string_view text);
 
 // What a file declares has a name of its own among all files. Nobody sees what is added to it: messages leave it out, by Shown(). Two names that are
 // shown the same can be of two files, so what a name means is always asked of the text that has it, see Seen.
@@ -180,6 +183,7 @@ struct Node {
   NodePtr valid_for = {};          // how long a row is valid at most, or null.
   std::string_view lower_word = {}, upper_word = {};  // Of Between. Static.
   std::unique_ptr<Along> along = {};  // Of a Call, or null.
+  bool distinct = false;              // Of a Call: `count(distinct x)`.
   NodePtr condition = {};             // Of a Call or Rows: what stands behind `where`.
   NodePtr over = {};                  // Of a Call in a measure: the name of the rows that it goes over, if it is used for those of another table.
   std::string alias = {};             // Of Rows: the name of one of them in the condition, or empty.

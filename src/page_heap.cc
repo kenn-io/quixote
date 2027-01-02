@@ -160,7 +160,7 @@ uint64_t PageHeap::DefaultCap(uint64_t memory_limit) noexcept {
 
 std::unique_ptr<PageHeap> PageHeap::Make(const Options& options) {
 #if defined(__linux__)
-  if (options.cap < kSmallest || !GivesBackSinglePages() || !AddressesAreFree()) return nullptr;
+  if ((options.cap < kSmallest && !options.always) || !GivesBackSinglePages() || !AddressesAreFree()) return nullptr;
   // More than threads: those of the I/O pool and of the caller ask for memory too.
   const auto shards = std::min(kMostShards, 2 * std::bit_ceil(std::clamp<std::size_t>(options.threads, 1, kMostShards)));
   // Twice the limit for each: a thread can then fill the budget from its own part, also when
@@ -188,7 +188,8 @@ std::unique_ptr<PageHeap> PageHeap::Make(const Options& options) {
 }
 
 PageHeap::PageHeap(const Options& options, uintptr_t begin, std::size_t shards, std::size_t shard_bytes)
-    : cap_(options.cap), memory_limit_(options.memory_limit), begin_(begin), end_(begin + shards * shard_bytes),
+    : cap_(options.cap < kSmallest ? 0 : options.cap), memory_limit_(options.memory_limit),
+      while_queries_run_(std::min<uint64_t>(options.threads * kWhileQueriesRun, options.memory_limit)), begin_(begin), end_(begin + shards * shard_bytes),
       shard_count_(shards), shard_bytes_(shard_bytes), fork_epoch_(CurrentForkEpoch()),
       shards_(std::make_unique<Shard[]>(shards)),
       watch_(options.idle.count() ? std::make_unique<Watcher>(options.idle / kQuietTicks) : nullptr) {
@@ -291,7 +292,7 @@ void PageHeap::Free(void* data, std::size_t bytes) noexcept {
   }
   // Then its pages go back at once, and its addresses stay unused.
   if (!stored) return Return(at, size);
-  if (stored_.load(std::memory_order_seq_cst) > cap_) Shrink(WithSlack(cap_));
+  if (const auto most = Most(); stored_.load(std::memory_order_seq_cst) > most) Shrink(WithSlack(most));
   // Only one thread sees the count end. The others go on while it asks.
   const auto until = until_question_.fetch_sub(static_cast<int64_t>(size), std::memory_order_relaxed);
   if (until > 0 && until <= static_cast<int64_t>(size)) YieldToOthers();
@@ -363,6 +364,7 @@ void PageHeap::Shrink(uint64_t most, uint64_t uses) noexcept {
 }
 
 void PageHeap::YieldToOthers() noexcept {
+  if (!cap_) return;  // So little, and only while queries run, is not worth a question.
   const auto stored = stored_.load(std::memory_order_seq_cst);
   const int saved = errno;
   const auto available = stored ? AvailableMemory(FilePages::All) : std::nullopt;

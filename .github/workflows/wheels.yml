@@ -38,7 +38,7 @@ jobs:
           enable-cache: ${{ github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main') }}
       - name: Prepare source and test release tools
         run: |
-          uv python install --no-bin 3.14.4
+          uv python install --no-bin
           uv sync --frozen --no-install-project --group release --group docs
           uv run --no-sync pytest tests/tools/test_workspace.py tests/tools/test_wheel_manifest.py tests/tools/test_build_wheels.py tests/tools/test_macos_wheels.py tests/tools/test_windows_wheels.py tests/tools/test_release_bundle.py tests/tools/test_stage_pypi_dist.py -q
           uv run --no-sync python scripts/workspace.py check
@@ -73,25 +73,16 @@ jobs:
         include:
           - runner: ubuntu-24.04
             platform: linux
-            ccache-archive: v4.14.2/ccache-4.14.2-linux-x86_64-glibc.tar.xz
-            ccache-sha: bd1313f5316f594443dcb4113a4191c666ac6450e0cf016ff8cb8b080f46c160
-            mold-archive: v3.0.0/mold-3.0.0-x86_64-linux.tar.gz
-            mold-sha: 6c90d4a474c7c0409dfb575be03a5345878ac14fdba18de8b40fa58c60121189
+            tools: github:ccache/ccache mold
           - runner: ubuntu-24.04-arm
             platform: linux-aarch64
-            # These run with glibc 2.28, which the image of the wheels has. The usual ccache and mold 3.0.0 need a newer one on ARM.
-            ccache-archive: v4.14.2/ccache-4.14.2-linux-aarch64-musl-static.tar.xz
-            ccache-sha: b1b583cd76980b291c4a25b95d8cb2cf1637b4a58083b9c53014780c7548f8d0
-            mold-archive: v2.42.0/mold-2.42.0-aarch64-linux.tar.gz
-            mold-sha: 3c9a0a3624aac8a2007569ae50c33b3129a0f0ae8bcc974aeee2f8939d295190
+            tools: github:ccache/ccache github:rui314/mold
           - runner: macos-15
             platform: macos
-            ccache-archive: v4.14.2/ccache-4.14.2-darwin.tar.gz
-            ccache-sha: cf240009630b605b775c7c5c7b7105a3b196c79f31af322c1557969aa28003fc
+            tools: github:ccache/ccache
           - runner: windows-2025
             platform: windows
-            ccache-archive: v4.14.2/ccache-4.14.2-windows-x86_64.zip
-            ccache-sha: 6993ce645e53192cec592ee23186200b574ac4c59097ecde8d9cfd681b47ae84
+            tools: cmake ninja github:ccache/ccache github:llvm/llvm-project
     runs-on: ${{ matrix.runner }}
     env:
       CCACHE_DIR: ${{ github.workspace }}/prefix/ccache-store
@@ -142,57 +133,19 @@ jobs:
           echo "MallocDebugReport=crash" >> "$GITHUB_ENV"
           xcodebuild -version
           xcrun clang++ --version
+      # Only these tools: the SDKs for Linux and macOS are built with the CMake of the runner.
+      - uses: jdx/mise-action@v5.6.2
+        with:
+          version: 2026.12.23
+          install_args: ${{ matrix.tools }}
+          add_shims_to_path: false
+          cache: false
       - name: Prepare workspace-local tools
-        if: runner.os != 'Windows'
-        env:
-          CCACHE_ARCHIVE: ${{ matrix.ccache-archive }}
-          CCACHE_SHA: ${{ matrix.ccache-sha }}
         run: |
-          uv python install --no-bin 3.14.4
+          uv python install --no-bin
           uv sync --frozen --no-install-project --group release
-          mkdir -p prefix/ccache
-          curl -fL "https://github.com/ccache/ccache/releases/download/$CCACHE_ARCHIVE" -o prefix/ccache/archive
-          printf '%s  %s\n' "$CCACHE_SHA" prefix/ccache/archive | shasum -a 256 --check
-          tar -xf prefix/ccache/archive -C prefix/ccache --strip-components=1
-          rm prefix/ccache/archive
-          echo "$PWD/prefix/ccache" >> "$GITHUB_PATH"
           # The restored cache carries earlier runs' counts; report this run's.
-          prefix/ccache/ccache --zero-stats
-      - name: Prepare Windows workspace-local tools
-        if: runner.os == 'Windows'
-        env:
-          CCACHE_ARCHIVE: ${{ matrix.ccache-archive }}
-          CCACHE_SHA: ${{ matrix.ccache-sha }}
-        run: |
-          bsdtar=/c/Windows/System32/tar.exe
-          mkdir -p prefix/llvm prefix/ccache
-          curl -fL https://github.com/llvm/llvm-project/releases/download/llvmorg-23.1.6/clang+llvm-23.1.6-x86_64-pc-windows-msvc.tar.xz -o prefix/llvm.tar.xz
-          printf '%s  %s\n' 16af05919cf36958dfb4ddaa4fc4d9d4ff577f5daeb76bc112ea49cd8ced82b2 prefix/llvm.tar.xz | sha256sum --check
-          "$bsdtar" -xf prefix/llvm.tar.xz -C prefix/llvm --strip-components=1
-          rm prefix/llvm.tar.xz
-          curl -fL "https://github.com/ccache/ccache/releases/download/$CCACHE_ARCHIVE" -o prefix/ccache/ccache.zip
-          printf '%s  %s\n' "$CCACHE_SHA" prefix/ccache/ccache.zip | sha256sum --check
-          "$bsdtar" -xf prefix/ccache/ccache.zip -C prefix/ccache --strip-components=1
-          rm prefix/ccache/ccache.zip
-          uv python install --no-bin 3.14.4
-          uv venv prefix/tools --python 3.14.4
-          uv pip install --python prefix/tools cmake==4.4.5 ninja==1.13.2
-          uv sync --frozen --no-install-project --group release
-          for dir in prefix/llvm/bin prefix/ccache prefix/tools/Scripts; do cygpath -w "$PWD/$dir" >> "$GITHUB_PATH"; done
-          # The restored cache carries earlier runs' counts; report this run's.
-          prefix/ccache/ccache --zero-stats
-      - name: Prepare Linux linker
-        if: runner.os == 'Linux'
-        env:
-          MOLD_ARCHIVE: ${{ matrix.mold-archive }}
-          MOLD_SHA: ${{ matrix.mold-sha }}
-        run: |
-          mkdir -p prefix/mold
-          curl -fL "https://github.com/rui314/mold/releases/download/$MOLD_ARCHIVE" -o prefix/mold/archive
-          printf '%s  %s\n' "$MOLD_SHA" prefix/mold/archive | shasum -a 256 --check
-          tar -xf prefix/mold/archive -C prefix/mold --strip-components=1
-          rm prefix/mold/archive
-          echo "$PWD/prefix/mold/bin" >> "$GITHUB_PATH"
+          ccache --zero-stats
       - name: Test SDK inventory producer
         if: runner.os != 'Windows'
         run: |
@@ -224,9 +177,8 @@ jobs:
           path: |
             build/release/sdk-qualified/logs/
             build/release/sdk-qualified/native-*.json
-            build/release/sdk-qualified/native-*.tar.zst
             build/release/sdk-qualified/installed-*.json
-            build/release/sdk-qualified/relocated-*/
+            build/release/sdk-qualified/relocated-parquet/
             build/release/sdk-build/CMakeCache.txt
             build/release/sdk-build/build.ninja
             build/release/sdk-build/CMakeFiles/rules.ninja
@@ -247,10 +199,11 @@ jobs:
         if: runner.os == 'macOS'
         run: |
           uv run --no-sync pytest tests/wheel/test_deployment.py -q
-          uv python install --no-bin 3.11.18 3.12.16 3.13.18 3.14.11 3.15.3
+          # The uv above decides the patch releases. Without --upgrade, 3.14 would stay the Python that runs the tools.
+          uv python install --no-bin --upgrade 3.11 3.12 3.13 3.14 3.15
           args=()
-          for version in 3.11.18 3.12.16 3.13.18 3.14.11 3.15.3; do
-            args+=(--python "$(uv python find --managed-python "$version")")
+          for version in 3.11 3.12 3.13 3.14 3.15; do
+            args+=(--python "$(uv python find --managed-python --system --resolve-links "$version")")
           done
           mkdir -p build/release/candidates/macos
           uv run --no-sync python scripts/build_wheels.py \
@@ -262,10 +215,11 @@ jobs:
         run: |
           clang-cl --version
           uv run --no-sync pytest tests/tools/test_windows_wheels.py tests/tools/test_loaded_libraries.py -q
-          uv python install --no-bin 3.11.18 3.12.16 3.13.18 3.14.11 3.15.3
+          # The uv above decides the patch releases. Without --upgrade, 3.14 would stay the Python that runs the tools.
+          uv python install --no-bin --upgrade 3.11 3.12 3.13 3.14 3.15
           args=()
-          for version in 3.11.18 3.12.16 3.13.18 3.14.11 3.15.3; do
-            args+=(--python "$(uv python find --managed-python "$version")")
+          for version in 3.11 3.12 3.13 3.14 3.15; do
+            args+=(--python "$(uv python find --managed-python --system --resolve-links "$version")")
           done
           mkdir -p build/release/candidates/windows
           uv run --no-sync python scripts/build_wheels.py \
@@ -279,7 +233,7 @@ jobs:
         run: |
           bare=build/release/bare
           mkdir -p "$bare"
-          python=$(uv python find --managed-python 3.14.11)
+          python=$(uv python find --managed-python --system --resolve-links 3.14)
           cp -rL "$(dirname "$(cygpath -u "$python")")" "$bare/python"
           cp tests/wheel/bare_windows.py "$bare/"
           uv export --frozen --only-group interop --no-emit-project --no-hashes --output-file "$bare/constraints.txt"
@@ -304,12 +258,12 @@ jobs:
           mkdir -p build/release/validation/driver
           uv run --no-sync python -c 'import sys, zipfile; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])' \
             "$wheel" build/release/validation/driver
-          driver=$(find "$PWD/build/release/validation/driver" \( -name 'libquixote_adbc.*' -o -name 'quixote_adbc.dll' \) | head -1)
+          driver=$(find "$PWD/build/release/validation/driver" -name '_native.*' | head -1)
           test -n "$driver"
           if [ "$PLATFORM" = "windows" ]; then
             driver=$(cygpath -w "$driver")
           fi
-          uv sync --project validation --locked --python 3.14.4
+          uv sync --project validation --locked
           cd validation
           QUIXOTE_ADBC_DRIVER="$driver" uv run --no-sync pytest -q -rfEsxX \
             --junit-xml=../build/release/validation/validation-report.xml tests/
@@ -324,12 +278,14 @@ jobs:
       - name: Collect macOS crash reports and the native tests that failed
         # A report holds the stacks of a program that aborted. macOS writes it a while after the program ended.
         # Only that same program leads from its addresses to the code.
-        if: failure() && runner.os == 'macOS'
+        if: failure() && runner.os != 'Windows'
         run: |
           mkdir -p build/release/crash-reports
-          sleep 30
-          find ~/Library/Logs/DiagnosticReports -name '*.ips' -newer .git/HEAD \
-            -exec cp {} build/release/crash-reports/ \; || true
+          if [ "$RUNNER_OS" = macOS ]; then
+            sleep 30
+            find ~/Library/Logs/DiagnosticReports -name '*.ips' -newer .git/HEAD \
+              -exec cp {} build/release/crash-reports/ \; || true
+          fi
           # ctest writes this file in a build only if one of its tests failed. Keep what those tests ran: the
           # program, and a library that it loads.
           find "$PWD/build/release" -name LastTestsFailed.log | while read -r failed; do
@@ -340,7 +296,7 @@ jobs:
               done
           done
       - uses: actions/upload-artifact@v7.0.2
-        if: failure() && runner.os == 'macOS'
+        if: failure() && runner.os != 'Windows'
         with:
           # Without the prefix quixote-, by which the verify job collects the candidates.
           name: crash-reports-${{ matrix.platform }}
@@ -352,8 +308,8 @@ jobs:
         id: ccache-stats
         if: always()
         run: |
-          prefix/ccache/ccache --show-stats --verbose || true
-          writes=$( (prefix/ccache/ccache --print-stats 2>/dev/null || true) | tr -d '\r' | awk '$1 == "local_storage_write" { print $2 }')
+          ccache --show-stats --verbose || true
+          writes=$( (ccache --print-stats 2>/dev/null || true) | tr -d '\r' | awk '$1 == "local_storage_write" { print $2 }')
           if [ "${writes:-0}" -gt 0 ]; then
             echo "save=true" >> "$GITHUB_OUTPUT"
           else
@@ -390,23 +346,23 @@ jobs:
           path: build/release/artifacts
       - name: Verify complete candidate set and execution identities
         run: |
-          uv python install --no-bin 3.14.4
+          uv python install --no-bin
           uv sync --frozen --no-install-project --group release
           uv run --no-sync python scripts/release_bundle.py \
-            --artifacts build/release/artifacts --output build/release/alpha \
+            --artifacts build/release/artifacts --output build/release/bundle \
             --revision "$GITHUB_SHA" \
             --run-url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
       - uses: actions/upload-artifact@v7.0.2
         with:
           name: quixote-wheel-manifest
-          path: build/release/alpha/wheel-manifest.json
+          path: build/release/bundle/wheel-manifest.json
           if-no-files-found: error
           overwrite: true
           retention-days: 7
       - uses: actions/upload-artifact@v7.0.2
         with:
-          name: quixote-alpha-candidate
-          path: build/release/alpha/
+          name: quixote-release-bundle
+          path: build/release/bundle/
           if-no-files-found: error
           overwrite: true
           retention-days: 7

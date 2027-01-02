@@ -4,6 +4,7 @@ from __future__ import annotations
 import dataclasses
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import shutil
@@ -1085,7 +1086,12 @@ at = [["{WARM}", 8], ["{WARM}", 64]]
     engines = summary["tables"][f"{WARM}/{files}"]["engines"]
     engines[CACHED]["threads"]["64"].update(total_s=10.0, rounds_s=[9.8, 10.2])
     engines["clickhouse-local"]["threads"]["64"].update(total_s=10.4, rounds_s=[10.4, 10.4])
-    with pytest.raises(ValueError, match=f"{CACHED} and clickhouse-local take about as long in {WARM}/{files} at 64 threads"):
+    tie = publish.charts_of(summary)["two-dark.svg"]
+    assert [_texts(tie).count(text) for text in (saved, "about the same")] == [1, 1]
+    assert len([node for node in ET.fromstring(tie).iter(f"{SVG}path") if node.get("fill")]) == 1
+    engines[CACHED]["threads"]["8"].update(total_s=20.0, rounds_s=[20.0, 20.0])
+    engines["clickhouse-local"]["threads"]["8"].update(total_s=20.1, rounds_s=[20.1, 20.1])
+    with pytest.raises(ValueError, match=f"{CACHED} and clickhouse-local take about as long everywhere"):
         publish.charts_of(summary)
 
 
@@ -1196,12 +1202,24 @@ def test_the_documentation_build_checks_the_pages_without_pyarrow():
     assert done.stdout.split() == sorted(bench_client.CLIENTS)
 
 
-def test_check_fails_until_write_has_run(data: Path, tmp_path: Path, monkeypatch, capsys):
+def test_check_fails_until_write_has_run(data: Path, monkeypatch, capsys):
     describe(data, extra=CHARTS)
-    page = tmp_path / "page.md"
-    page.write_text(f"<!-- benchmarks: time tpch-100/epyc-7763/warm-session/v1 64 {CACHED} --><!-- /benchmarks -->\n")
-    for name, value in (("ROOT", tmp_path), ("ASSETS", tmp_path), ("SUMMARY", tmp_path / "summary.json"), ("PAGES", [page])):
+    page = data / "page.md"
+    page.write_text(f"<!-- benchmarks: time tpch-100/epyc-7763/warm-session/v1 64 {CACHED} --><!-- /benchmarks -->, <!-- benchmarks: summary_file --><!-- /benchmarks -->\n")
+    # Here the results and the pages are in one repository, as they are in ours on two branches.
+    for name, value in (("ROOT", data), ("ASSETS", data), ("PAGES", [page])):
         monkeypatch.setattr(publish, name, value)
+
+    for name in ("GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM"):  # Nothing of the host, such as its hooks.
+        monkeypatch.setenv(name, os.devnull)
+
+    def git(*command: str) -> str:
+        return subprocess.run(["git", "-c", "user.name=user-a", "-c", "user.email=user-a@example.com", *command], cwd=data, check=True, capture_output=True, text=True).stdout.strip()
+
+    def commit(message: str) -> str:
+        git("add", "-A")
+        git("commit", "-q", "-m", message)
+        return git("rev-parse", "HEAD")
 
     def run(*command: str) -> int:
         monkeypatch.setattr(sys, "argv", ["publish_benchmarks.py", *command])
@@ -1211,10 +1229,23 @@ def test_check_fails_until_write_has_run(data: Path, tmp_path: Path, monkeypatch
             return error.code
         return 0
 
-    with pytest.raises(ValueError, match="summary.json is missing"):
+    git("init", "-q")
+    with pytest.raises(ValueError, match="link to benchmarks.json in one commit, and not in none"):
         run("check")
-    assert (run("collect", str(data)), run("check"), run("write"), run("check")) == (0, 1, 0, 0)
-    (tmp_path / "totals-dark.svg").write_text("edited")
+    assert run("collect", str(data)) == 0
+    with pytest.raises(ValueError, match="commit .*benchmarks.json first"):
+        run("write", str(data))
+    first = commit("Add a set")
+    assert (run("write", str(data)), run("check")) == (0, 0)
+    assert f"/blob/{first}/benchmarks.json" in page.read_text()
+    # The pages belong to their commit, whatever comes later on the branch.
+    (data / "benchmarks.json").write_text("{}")
+    commit("Add another")
+    assert run("check") == 0
+    page.write_text(page.read_text().replace(" s<!--", " h<!--"))
+    assert run("check") == 1
+    page.write_text(page.read_text().replace(" h<!--", " s<!--"))
+    (data / "totals-dark.svg").write_text("edited")
     capsys.readouterr()
     assert run("check") == 1
     assert capsys.readouterr().out == "Differs from the summary: totals-dark.svg\n"

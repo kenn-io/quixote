@@ -10,6 +10,7 @@
 #include <numeric>
 #include <random>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "array_fixture.h"
@@ -22,6 +23,7 @@
 #include "run_test.h"
 #include "runtime.h"
 #include "runtime_factory.h"
+#include "shared_subplan.h"
 #include "show_row.h"
 #include "test_platform.h"
 
@@ -58,6 +60,7 @@ struct Driver {
   JoinType type = JoinType::Inner;
   size_t joins = 1, contexts = 1;
   int64_t probes = 1;  // batches of probe rows
+  bool few_probes = false;  // whether the join knows that there are few. Then its tables get no more room than they need.
   size_t turns = 1;    // of each context, one after the other
   // Before each step, with the query's budget and the build side of the first join.
   std::function<void(const std::shared_ptr<QueryBudget>&, OutputState&)> before_step = [](const auto&, OutputState&) {};
@@ -81,7 +84,8 @@ struct Driver {
     {
       Session session(runtime, limit);
       const auto empty = session.FromTable(Table::FromBatches(schema, {}));
-      const auto plan = QueryAccess::Data(empty.Join(empty, {"k"}, {"k"}, type)).input->join;
+      const auto one_row = session.FromTable(Table::FromBatches(schema, {FixtureBatch(schema, {{Cell{1}}, {Cell{1}}})}));
+      const auto plan = QueryAccess::Data((few_probes ? one_row : empty).Join(empty, {"k"}, {"k"}, type)).input->join;
       std::vector<int64_t> order(batches());
       std::iota(order.begin(), order.end(), 0);
       std::ranges::shuffle(order, std::mt19937(7));  // So the keys are not in order.
@@ -266,7 +270,7 @@ void TheIndexTakesWhatWasSaid(const std::filesystem::path& disk) {
       for (const size_t contexts : {1, 4})
         // Just before and after the arrays of one table or of four double.
         for (const int64_t rows : {60'000, 131'000, 133'000, 200'000, 260'000, 266'000}) {
-          Driver driver{.disk = disk, .limit = 256 << 20, .rows = rows, .keys = keys, .type = type, .contexts = contexts};
+          Driver driver{.disk = disk, .limit = 256 << 20, .rows = rows, .keys = keys, .type = type, .contexts = contexts, .few_probes = true};
           CHECK(!driver.Run());
           const uint64_t taken = driver.peak - rows * kRowBytes, scratch = contexts * (256 << 10);
           CHECK(driver.claimed <= uint64_t(rows) * 56);
@@ -274,6 +278,20 @@ void TheIndexTakesWhatWasSaid(const std::filesystem::path& disk) {
             throw std::runtime_error("join " + std::to_string(static_cast<int>(type)) + ", keys " + std::to_string(static_cast<int>(keys)) + ", " + std::to_string(rows) + " rows, " + std::to_string(contexts) + " contexts: said " +
                                      std::to_string(driver.claimed) + " bytes and took " + std::to_string(taken));
         }
+}
+
+// 200,000 keys use three quarters of a table. The next size takes 2 MiB, which is not a sixteenth of what the others leave.
+void RoomOfOthersIsNotForTables(const std::filesystem::path& disk) {
+  const auto taken = [&](uint64_t others) {
+    Driver driver{.disk = disk, .limit = 64 << 20, .rows = 200'000};
+    driver.before_step = [&, told = false](const std::shared_ptr<QueryBudget>& budget, OutputState&) mutable {
+      if (!std::exchange(told, true)) budget->state()->will_need += others;
+    };
+    CHECK(!driver.Run());
+    return driver.peak;
+  };
+  const auto alone = taken(0), beside_others = taken(28 << 20);
+  if (alone < beside_others + (1 << 20)) throw std::runtime_error(std::to_string(alone) + " bytes alone and " + std::to_string(beside_others) + " beside others");
 }
 
 // In KiB: a limit that is enough with the disk, and one from which on nothing is written.
@@ -334,6 +352,77 @@ void MoreMemoryNeverFails(const std::filesystem::path& disk) {
     }
   }
 }
+
+// The memory of a query that says no to one large request, and until the step ends to all others that are not smaller.
+struct Refusing final : BudgetState {
+  using BudgetState::BudgetState;
+  std::optional<uint64_t> Reserve(uint64_t bytes, bool optional) override {
+    if (bytes >= 20'000 && ++asked == refused) too_much = bytes;
+    if (bytes >= too_much) {
+      if (++times > 100) throw std::logic_error("the step asks for as much again and again");
+      if (optional) return {};
+      throw EngineError(ErrorCode::ResourceLimit, "refused by the test");
+    }
+    return BudgetState::Reserve(bytes, optional);
+  }
+  size_t asked = 0, refused = 0, times = 0;
+  uint64_t too_much = UINT64_MAX;
+};
+
+// A join plans how many rows its next batch has by what is free when it begins with a range. Another stage can take that before the
+// rows are copied. Then the batch gets fewer rows, and the query goes on.
+void FewerRowsIfMemoryIsRefused() {
+  Session tables(MakeTestRuntime({1, 1, 256 << 20}), 64 << 20);
+  const auto left = tables.Sql("SELECT range AS i, range % 500 AS k, repeat('left ', 20) || range AS t FROM range(6000)").Collect();
+  const auto right = tables.Sql("SELECT range AS k, range * 3 AS n, repeat('right ', 10) || range AS u FROM range(500)").Collect();
+  const auto run = [&](const std::string& sql, size_t refused, size_t& asked, bool& failed) {
+    const auto [runtime, order] = ChosenOrder::Make({3, 1, 256 << 20});
+    std::vector<std::string> rows;
+    {
+      Session session(runtime, 64 << 20);
+      session.RegisterTable("a", left);
+      session.RegisterTable("b", right);
+      const auto output = std::make_shared<OutputState>();
+      auto invoke = PrepareQuery(QueryAccess::Data(session.Sql(sql)), output, true, 3, 64 << 20).invoke;
+      std::shared_ptr<Refusing> state;
+      const auto query = RuntimeAccess::Start(session, [&, invoke = std::move(invoke)](QueryState& query, size_t index) mutable {
+        if (output->table) return InvokeResult::Finished;
+        if (!state) {
+          auto& own = const_cast<std::shared_ptr<BudgetState>&>(query.budget()->state());
+          state = std::make_shared<Refusing>(own->ledger, 64 << 20, own->reservation.load());
+          state->refused = refused;
+          own = state;
+        }
+        const auto result = invoke(query, index);
+        state->too_much = UINT64_MAX;
+        if (!output->table) return result;
+        query.Wake();
+        return InvokeResult::Finished;
+      }, {}, [output] { output->Fail(); }, 3);
+      order->RunAll();
+      try { query->Wait(); } catch (const EngineError& error) { failed = error.code() == ErrorCode::ResourceLimit; CHECK(failed); }
+      asked = state->asked;
+      if (output->table) for (const auto& batch : output->table->batches()) for (uint64_t row = 0; row < batch.num_rows(); ++row) rows.push_back(ShowRow(batch, row));
+      output->table.reset();
+    }
+    CHECK(runtime->stats().working_live_bytes == 0);
+    std::ranges::sort(rows);
+    return rows;
+  };
+  // The condition needs columns of both sides, so the join copies them for each pair, and again for its result.
+  const std::string sql = "SELECT a.i, a.t, b.u FROM a LEFT JOIN b ON a.k = b.k AND a.i > b.n";
+  size_t asked = 0, again = 0, failures = 0;
+  bool failed = false;
+  const auto usual = run(sql, 0, asked, failed);
+  CHECK(!failed && usual.size() == 6000 && asked > 6);
+  for (size_t refused = 1; refused <= asked; ++refused) {
+    bool ended = false;
+    const auto rows = run(sql, refused, again, ended);
+    CHECK(ended || rows == usual);
+    failures += ended;
+  }
+  CHECK(failures <= asked / 3);  // The index of the build side, for example, is needed as a whole.
+}
 }  // namespace
 
 int main() {
@@ -347,9 +436,11 @@ int main() {
     RUN(ManyThreadsLeaveHalf(disk));
     RUN(NobodyKeepsTheLastMemory(disk));
     RUN(TheIndexTakesWhatWasSaid(disk));
+    RUN(RoomOfOthersIsNotForTables(disk));
     RUN(MoreMemoryNeverFails(disk));
   } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';
     return 1;
   }
+  RUN(FewerRowsIfMemoryIsRefused());
 }

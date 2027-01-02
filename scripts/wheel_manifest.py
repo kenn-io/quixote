@@ -5,7 +5,6 @@ import hashlib
 import json
 from pathlib import Path
 import shutil
-import struct
 import sys
 import tarfile
 import tomllib
@@ -44,6 +43,15 @@ def artifact_directory(root, wheel):
     return root / f"{abi}-{wheel_platform_os(wheel.name)}{machine}"
 
 
+def engine_digest(build):
+    """The hash of all object files of the engine. They are the same for each Python: the binding to it is not among them, and
+    neither is the program quixote, which is built for one Python only."""
+    objects = sorted(path for directory in (build / "CMakeFiles").glob("quixote_*.dir") if directory.name != "quixote_command.dir"
+                     for path in directory.rglob("*.o*") if path.suffix in {".o", ".obj"})
+    lines = [f"{path.relative_to(build).as_posix()} {digest(path)}\n" for path in objects]
+    return hashlib.sha256("".join(lines).encode()).hexdigest() if lines else None
+
+
 def capture_artifacts(root, wheel, build, *, outcome, module_path=None,
                       checks_path=None, error=None):
     directory = artifact_directory(root, wheel)
@@ -71,7 +79,7 @@ def capture_artifacts(root, wheel, build, *, outcome, module_path=None,
         require(set(reports) == {"CMakeCache.txt", "build.ninja", "rules.ninja", "checks.xml"}
                 and module is not None, "passed check is missing artifacts")
     result = dict(outcome=outcome, python=sys.version,
-                  wheel=dict(name=wheel.name, sha256=digest(wheel)),
+                  wheel=dict(name=wheel.name, sha256=digest(wheel)), engine=engine_digest(build),
                   module=module, reports=reports, error=error)
     temporary = directory / "artifact.json.tmp"
     temporary.write_text(json.dumps(result, indent=2) + "\n")
@@ -123,6 +131,9 @@ WINDOWS_SKIPS = MACOS_SKIPS | {
     ("test_ergonomics", "test_fork_after_default_session_runs_cleanly_in_child",
      "requires POSIX fork"),
     ("test_cancellation", "test_sigint_while_python_producer_needs_gil", "sends SIGINT, which is POSIX-only"),
+    ("test_command", "test_ctrl_c_and_a_closed_pipe_end_it_as_a_program_and_not_as_python", "Windows has no such signals"),
+    ("test_optional_python", "test_this_python_has_every_name_that_the_module_uses",
+     "On Windows the start of the module looks for them"),
 }
 
 EXPECTED_SKIPS = {
@@ -165,6 +176,7 @@ BINDING_TESTS = (
     "test_map",
     "test_math_expr",
     "test_nested_parquet",
+    "test_optional_python",
     "test_package",
     "test_pair_aggregates",
     "test_parquet_brotli",
@@ -175,9 +187,11 @@ BINDING_TESTS = (
     "test_profiling",
     "test_quantiles",
     "test_query",
+    "test_query_shortcuts",
     "test_radix_swiss_regex_perf",
     "test_regex",
     "test_retention",
+    "test_rows",
     "test_runtime_bindings_perf",
     "test_sancho",
     "test_shutdown",
@@ -246,15 +260,6 @@ def validate_artifacts(wheel, module_name, module_hash):
     counts = validate_checks(directory / "checks.xml", platform=wheel_platform_os(wheel.name),
                              abi=wheel.name.split("-")[-3])
     return directory, record, counts
-
-
-def engine_digest(archive, driver):
-    """The hash of the ADBC driver, which holds the whole engine and nothing of Python."""
-    data = bytearray(archive.read(driver))
-    if driver.endswith(".dll") and data[:2] == b"MZ":
-        stamp = struct.unpack_from("<I", data, 0x3C)[0] + 8  # The time of the build in the PE header.
-        data[stamp:stamp + 4] = bytes(4)
-    return hashlib.sha256(data).hexdigest()
 
 
 def retire_images(output):
@@ -354,7 +359,7 @@ def write_manifest(source, artifacts, output):
             require(Version(receipt["version"]) == version, "native version mismatch")
             runtime = "cp" + receipt["python"].split()[0].rsplit(".", 1)[0].replace(".", "")
             require(runtime == abi, "receipt interpreter mismatch")
-            _, _, checks = validate_artifacts(wheel, Path(native[0]).name, module_hash)
+            _, record, checks = validate_artifacts(wheel, Path(native[0]).name, module_hash)
             require(checks == receipt["checks"], "JUnit and execution receipt differ")
             info, = [name for name in names if name.endswith(".dist-info/METADATA")]
             metadata = BytesParser().parsebytes(archive.read(info))
@@ -365,13 +370,7 @@ def write_manifest(source, artifacts, output):
             wheel_info = BytesParser().parsebytes(archive.read((Path(info).parent / "WHEEL").as_posix()))
             require(set(wheel_info.get_all("Tag", [])) == {str(tag) for tag in tags},
                     "filename and WHEEL tags disagree")
-            if platform.startswith("macosx"):
-                driver = "libquixote_adbc.dylib"
-            elif platform.startswith("win_"):
-                driver = "quixote_adbc.dll"
-            else:
-                driver = "libquixote_adbc.so"
-            required = {"quixote/__init__.pyi", "quixote/py.typed", "quixote/" + driver}
+            required = {"quixote/__init__.pyi", "quixote/py.typed"}
             required.update("quixote/licenses/" + name for name in [
                 "adbc-LICENSE.txt", "adbc-NOTICE.txt", "arrow-LICENSE.txt",
                 "arrow-NOTICE.txt", "nanoarrow-LICENSE.txt", "nanoarrow-NOTICE.txt", "nanobind.txt",
@@ -379,8 +378,8 @@ def write_manifest(source, artifacts, output):
                 "brotli-LICENSE.txt"])
             required.update((Path(info).parent / "licenses" / name).as_posix() for name in ["LICENSE", "NOTICE"])
             require(required <= set(names), "wheel is missing stubs/notices")
-            engine = engine_digest(archive, "quixote/" + driver)
-            require(engines.setdefault(platform, engine) == engine,
+            engine = record["engine"]
+            require(engine and engines.setdefault(platform, engine) == engine,
                     f"{wheel.name} holds another engine than the wheel that ran all tests")
         cells.append(dict(abi=abi, platform=platform, wheel=wheel.name,
                           sha256=hashlib.sha256(wheel.read_bytes()).hexdigest(),

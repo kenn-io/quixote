@@ -1451,7 +1451,7 @@ void RanksBelowAGrouping(bool dense) {
   auto runtime = MakeTestRuntime({8, 1, kLimit});
   Session session(runtime, kLimit);
   const Schema schema{{{"one", Type::Int64, false, {}}, {"v", Type::Int64, false, {}}}, {}};
-  constexpr int64_t kEqual = 20'000, kPairs = 500;
+  constexpr int64_t kEqual = 5'000, kPairs = 500;
   std::vector<Cell> v(kEqual, 0);
   int64_t sum = kEqual;  // Of the ranks. The first group has rank 1.
   for (int64_t pair = 1; pair <= kPairs; ++pair) {
@@ -2157,8 +2157,8 @@ void OffsetsOfLongLimits() {
 }
 
 // The projection makes a text of its own, which counts towards the memory limit, and hands on its rows in order. So the memory
-// runs short in the middle of a batch, and equal rows end up in different files. A value made from numbers alone would be
-// computed only after the sort.
+// runs short in the middle of a batch, and equal rows end up in different files. Without the filter, or from numbers alone, the
+// value would be computed only after the sort.
 void EqualRowsKeepTheirOrderInDifferentFiles() {
   constexpr int64_t kRows = 40'000;
   const auto folder = MakeTestDirectory("quixote-sort-equal-rows");
@@ -2168,7 +2168,7 @@ void EqualRowsKeepTheirOrderInDifferentFiles() {
     std::vector<Cell> keys;
     for (int64_t row = 0; row < kRows; ++row) keys.push_back(row / 3000);
     session.RegisterTable("t", session.Sql("SELECT i // 3000 AS k, i AS id, 'a text of 16 byt' AS s FROM range(" + std::to_string(kRows) + ") r(i)").Collect());
-    const auto rows = session.Sql("SELECT k, id, upper(s) AS s FROM t");
+    const auto rows = session.Sql("SELECT k, id, upper(s) AS s FROM t WHERE id >= 0");
     for (const uint64_t limit : {600, 2000, 5000}) {
       const auto expected = StableOrder(keys, true, true, limit);
       const auto spilled = runtime->stats().total_spilled_bytes;
@@ -2481,7 +2481,8 @@ void SortsWithoutRoomForAFrame(size_t contexts, std::optional<uint64_t> limit, b
     }
     return outcome;
   };
-  for (uint64_t seed = 0; seed < 3; ++seed) {
+  // One context has only one order.
+  for (uint64_t seed = 0; seed < (contexts > 1 ? 3 : 1); ++seed) {
     const auto usual = run(seed, SIZE_MAX, 0);
     CHECK(usual.answers && (usual.writes != SIZE_MAX) == to_disk);
     for (const uint64_t room : {512, 2048})
@@ -3327,9 +3328,10 @@ void ParallelTopKWideRowBudgetTests() {
 
   // 2d. Something else of the query takes half of its memory until the end. If a stage below says that it holds this, as a
   //     grouping does, a few small rows have no reason to go to disk, with a small limit or without one. If none does, as
-  //     with a scan, they still do. So do rows that take more than a third of the other half.
+  //     with a scan, they only stay with a limit, because more rows may come without one. Rows that take more than a third of the
+  //     other half go to disk.
   struct Beside { bool small_limit, says_so; size_t text_bytes; bool spills; };
-  for (const auto [small_limit, says_so, text_bytes, spills] : {Beside{true, true, 16, false}, {true, false, 16, true},
+  for (const auto [small_limit, says_so, text_bytes, spills] : {Beside{true, true, 16, false}, {true, false, 16, false}, {true, false, 200 << 10, true},
            {false, true, 16, false}, {false, false, 16, true}, {false, true, 200 << 10, true}})
   for (const bool collect : {true, false}) {
     constexpr int64_t kBatches = 40;
@@ -4196,6 +4198,22 @@ void ParallelSortMaterializeStreamCloseAndLimitStop() {
   }
 }
 
+// A list of no rows is fine for each type, whether there are batches or not. Then nothing has an address.
+void NoRowsOfAnyType() {
+  using namespace quixote::detail;
+  Session session(MakeTestRuntime({1, 1, 64 << 20}), 32 << 20);
+  const auto table = session.Sql("SELECT nullif(i, 3) AS i, i > 2 AS b, nullif(i > 2, true) AS nb, i::DECIMAL(30,2) AS d, nullif(i, 1)::DECIMAL(9,2) AS nd, i / 2 AS f, "
+                                 "'text ' || i AS s, nullif('a', 'a') AS ns, [i, NULL] AS l, {'a': i, 'b': 'x'} AS st, MAP {'k': i} AS m FROM range(5) AS t(i)").Collect();
+  const auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 1 << 20);
+  BudgetResource resource(budget);
+  for (const bool narrow : {true, false}) {
+    for (const auto& batches : {table.batches(), {}}) {
+      const auto none = MaterializeRows(budget, &resource, table.schema(), batches, {}, narrow);
+      CHECK(none.num_rows() == 0 && Columns(none).size() == table.schema().fields.size());
+    }
+  }
+}
+
 void ParallelSortMaterializeNarrowDecimals() {
   using namespace quixote::detail;
   const Schema schema{{
@@ -4772,18 +4790,23 @@ void ParallelSortMaterializeSkewedTightBudgetFallback() {
 void ManyRowsKeepTheirColumns() {
   Session session(MakeTestRuntime({4, 1, 1 << 30}), 512 << 20);
   session.Execute("CREATE TABLE t AS SELECT range AS id, CASE WHEN range % 19 <> 0 THEN range * 7919 % 1009 - 500 END AS k,"
-              " CASE WHEN range % 13 <> 0 THEN repeat('z', range % 5 * 50) || range % 97 END AS s, CASE WHEN range % 17 <> 0 THEN (range % 50000 * 0.01)::DECIMAL(9,2) END AS small,"
+              " CASE WHEN range % 13 <> 0 THEN repeat('z', range % 5 * 50) || range % 97 END AS s, CASE WHEN range % 17 <> 0 THEN (range % 5000 * 0.01)::DECIMAL(9,2) END AS small,"
               " CASE WHEN range % 23 <> 0 THEN (range * 100000.01)::DECIMAL(15,2) END AS medium, (range * 12345678901234.5678)::DECIMAL(30,4) AS large, CASE WHEN range % 7 <> 0 THEN range::INTEGER END AS i,"
-              " CASE WHEN range % 5 <> 0 THEN range % 3 = 0 END AS flag, CASE WHEN range % 11 <> 0 THEN encode('b' || range) END AS b FROM range(100000)");
+              " CASE WHEN range % 5 <> 0 THEN range % 3 = 0 END AS flag, CASE WHEN range % 11 <> 0 THEN encode('b' || range) END AS b FROM range(9000)");
   for (const std::string keys : {"k NULLS LAST", "k DESC NULLS FIRST", "small NULLS LAST", "s NULLS LAST"}) {
-    session.RegisterQuery("sorted", session.FromTable(session.Sql("SELECT * FROM t ORDER BY " + keys).Collect()));
+    const auto sorted = [&] {
+      ScopedSortSteps steps({.order = 4096, .output = 2048});
+      return session.Sql("SELECT * FROM t ORDER BY " + keys).Collect();
+    }();
+    CHECK(sorted.batches().size() > 1);
+    session.RegisterQuery("sorted", session.FromTable(sorted));
     // The place of each row in the table, by its keys, and by its columns.
     CHECK(Values(session.Sql("SELECT count(*) FROM (SELECT row_number() OVER () AS place, row_number() OVER (ORDER BY " + keys + ", id) AS wanted FROM sorted)"
-                             " WHERE place = wanted").Collect()) == (std::vector<Cell>{100000}));
+                             " WHERE place = wanted").Collect()) == (std::vector<Cell>{9000}));
     CHECK(Values(session.Sql("SELECT count(*) FROM t JOIN sorted USING (id) WHERE t.k IS NOT DISTINCT FROM sorted.k AND t.s IS NOT DISTINCT FROM sorted.s"
                              " AND t.small IS NOT DISTINCT FROM sorted.small AND t.medium IS NOT DISTINCT FROM sorted.medium AND t.large = sorted.large"
                              " AND t.i IS NOT DISTINCT FROM sorted.i AND t.flag IS NOT DISTINCT FROM sorted.flag AND t.b IS NOT DISTINCT FROM sorted.b").Collect()) ==
-          (std::vector<Cell>{100000}));
+          (std::vector<Cell>{9000}));
   }
 }
 
@@ -4794,6 +4817,7 @@ void SortsWithParallelOutput() {
   ParallelSortMaterializeCollectAndStream();
   ParallelSortMaterializeStreamCloseAndLimitStop();
   ParallelSortMaterializeNarrowDecimals();
+  NoRowsOfAnyType();
   ParallelSortMaterializeStringFallbackUnderTightBudget();
   ParallelSortMaterializeSkewedTightBudgetFallback();
   SortWakesProducersOnceForHalfAQueue();

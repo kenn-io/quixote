@@ -878,7 +878,7 @@ void DistinctFinalTaskClaimAndResume() {
     CHECK(target.size() <= before + 2);
     ++turns;
     if (done) break;
-    CHECK(distinct.ClaimFinalTask(1) == SIZE_MAX);
+    CHECK(distinct.ClaimFinalTask(0) == SIZE_MAX);
   }
   CHECK(turns >= 9 && distinct.MarkFinalTaskDone());
   CHECK(distinct.ClaimFinalTask(1) == SIZE_MAX);
@@ -1915,6 +1915,39 @@ void LateKeysShareTheMemory() {
       CHECK(std::accumulate(counts.begin(), counts.end(), int64_t{0}, [](int64_t sum, Cell n) { return sum + *n; }) == static_cast<int64_t>(contexts) * (groups + 1));
     }
     if (mib == 64) CHECK(runtime->stats().total_spilled_bytes == 0);
+    CHECK(runtime->stats().spilled_bytes == 0 && std::filesystem::is_empty(path));
+  }
+  CHECK(std::filesystem::remove(path));
+}
+
+// The sums of keys in order take little memory, and a table of them several times as much. Here all contexts meet a key out of order
+// at the same time, and there is no memory for four tables. Before that, all sums together take 5 MB at most while their arrays double,
+// so nobody goes to disk too early and waits there for the others.
+void KeysOutOfOrderShareTheMemory() {
+  using namespace quixote::detail;
+  const Schema schema{{{"k", Type::Int64, false, {}}, {"d", Type::Decimal128(12, 2), false, {}}}, {}};
+  const auto path = MakeTestDirectory("quixote-keys-out-of-order");
+  constexpr size_t contexts = 4;
+  constexpr int64_t groups = 32'000;
+  const auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 4 << 20);
+  auto keys = MutableBuffer::Allocate(budget, (groups + 1) * sizeof(int64_t)), cents = MutableBuffer::Allocate(budget, (groups + 1) * sizeof(int64_t));
+  for (int64_t i = 0; i <= groups; ++i) {
+    const int64_t key = i < groups ? i : -1;
+    std::memcpy(keys.data() + i * sizeof(key), &key, sizeof(key));
+    std::memcpy(cents.data() + i * sizeof(key), &i, sizeof(i));
+  }
+  const std::array columns{Column(std::move(keys).Freeze()), Column(std::move(cents).Freeze(), {}, 0, sizeof(int64_t))};
+  const std::vector<Batch> batches(contexts, MakeSinkBatch(budget, schema, groups + 1, columns));
+  for (const size_t mib : {14, 64}) {
+    const auto runtime = MakeTestRuntime({contexts, 1, 128 << 20, path});
+    Session session(runtime, mib << 20);
+    session.RegisterQuery("t", QueryAccess::Make(session, std::make_shared<Input>(std::make_shared<LateKeys>(batches, false))));
+    const auto sums = session.Sql("SELECT k, sum(d) AS s FROM t GROUP BY k HAVING sum(d) <> 0.04").Collect();
+    CHECK(sums.num_rows() == groups);  // All but the key 1, and one that comes late.
+    session.RegisterTable("sums", sums);
+    const auto wrong = session.Sql("SELECT count(*) AS n FROM sums WHERE s * 100 <> 4 * CASE WHEN k < 0 THEN 32000 ELSE k END").Collect();
+    CHECK(Values(wrong, 0) == std::vector<Cell>{0});
+    CHECK((runtime->stats().total_spilled_bytes == 0) == (mib == 64));
     CHECK(runtime->stats().spilled_bytes == 0 && std::filesystem::is_empty(path));
   }
   CHECK(std::filesystem::remove(path));
@@ -5488,6 +5521,7 @@ int main(int argc, char** argv) {
       RUN(SpillAtGroupMerge());
       RUN(SmallBatchesAtGroupMerge());
       RUN(LateKeysShareTheMemory());
+      RUN(KeysOutOfOrderShareTheMemory());
       RUN(TextsThatComeBackNeedPartitions());
       RUN(DistinctPrefixStreamClosedEarly());
       RUN(MergeInputsFreedBeforeOutput());
