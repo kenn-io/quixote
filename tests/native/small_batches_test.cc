@@ -480,8 +480,8 @@ void EndsWhileBatchesWait() {
   for (const std::string sql : {"SELECT id FROM t LIMIT 100", "SELECT id, k FROM (SELECT * FROM t LIMIT 1000) AS q ORDER BY k"}) CHECK(!run.Run(sql, 1).refused);
 }
 
-// A join with a small table and the sum behind it take rows in the thread that has made them. The stage before them still hands on the
-// batches that it could not copy, in a step for each, and none of them may be missing when the sum is done.
+// A stage hands on the batches that it could not copy in a step for each, through the channel. None of them may be missing when the sum
+// after a join is done. With more memory the rows would go there in the thread that has made them, see join_in_one_thread_test.
 void SumsOfBatchesThatWait() {
   Waiting run;
   // Of 3,180 rows, 455 have each of the remainders 0 and 1, and 454 each of 2, 3 and 4.

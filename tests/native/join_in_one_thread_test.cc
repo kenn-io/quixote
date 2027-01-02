@@ -98,8 +98,10 @@ struct Fixture {
     CHECK(rows.size() == 1);
     std::string counts;
     const auto profile = stream.profile();
-    for (const auto& op : profile->operators)
+    for (const auto& op : profile->operators) {
+      if (op.probe_rows && !op.probe_ns) throw std::runtime_error("the profile has no time for the " + std::to_string(op.probe_rows) + " rows that a join looked at: " + sql);
       counts += op.name + " " + std::to_string(op.rows_in) + " " + std::to_string(op.probe_rows) + " -> " + std::to_string(op.rows_out) + "; ";
+    }
     return {rows.front(), counts};
   }
   const std::pair<std::shared_ptr<Runtime>, ChosenOrder*> made;
@@ -296,17 +298,39 @@ void NobodySleepsBesideWork() {
     }, 2);
 }
 
+// The first batches come through the channel, and the others directly. All of them have to be in the sum.
+void BothWaysInOneQuery(const std::string& from) {
+  for (const auto& [sql, few_locks] : Statements(from)) {
+    if (!few_locks || !*few_locks) continue;
+    const auto expected = Fixture(1).Run(sql);
+    for (const int batches : {1, 6, 40})
+      ForEachOrder(sql, [&](size_t contexts, uint64_t seed) {
+        batches_for_channel = batches;
+        CHECK(Fixture(contexts, seed).Run(sql) == expected);
+        // One of the queries has a condition that no row passes, so nothing is handed on.
+        CHECK(batches_for_channel.exchange(0) == 0 || sql.ends_with("v < 0"));
+      }, 2);
+  }
+}
+
+// Somebody cancels while there are still rows to read. Then no context reads any more, and the session is as good as before.
 void AnEarlyEnd() {
   const auto sql = Statements("f").front().sql;
   const auto expected = Fixture(1).Run(sql).first;
   ForEachOrder("an early end", [&](size_t contexts, uint64_t seed) {
     Fixture f(contexts, seed);
+    bool over = false, cancelled = false;
+    size_t steps = 0;
     {
-      const auto stream = f.session.Sql(sql).Stream();
-      f.order.RunSteps(4 + 3 * seed);
+      const GiveWayAtOnce others;
+      auto stream = f.session.Sql(sql).Stream();
+      f.order.RunSteps(1 + seed % 4);  // A context can read 16 of the 120 batches before it gives way.
+      over = stream.WaitFor(std::chrono::milliseconds(0));
       QueryAccess::CancelHandle(stream)();
-      f.order.RunAll();
+      steps = f.order.RunSteps(SIZE_MAX);
+      try { stream.Next(); } catch (const EngineError& error) { cancelled = error.code() == ErrorCode::Cancelled; }
     }
+    CHECK(!over && cancelled && steps <= 2 * contexts);
     CHECK(f.Run(sql).first == expected);
   }, 12);
 }
@@ -335,6 +359,7 @@ void RowsOfAFile() {
   RealThreads("'" + small + "' AS f");
   FewLocks("'" + large + "' AS f", true);
   LittleMemory("'" + large + "' AS f", {3, 12});
+  BothWaysInOneQuery("'" + small + "' AS f");
   CHECK(std::filesystem::remove(small) && std::filesystem::remove(large) && std::filesystem::remove(directory));
 }
 #endif
@@ -343,6 +368,7 @@ void RowsOfAFile() {
 int main() try {
   RUN(TheSameRowsInAnyOrder());
   RUN(FewLocks("f"));
+  RUN(BothWaysInOneQuery("f"));
   RUN(LongTexts());
   RUN(ManyJoinsInARow());
   RUN(RealThreads("f"));

@@ -82,6 +82,8 @@ class TakesRows {
  protected:
   ~TakesRows() = default;
 };
+// If a test sets this, so many batches go to the channel although the next step could take them, as if it was not ready yet.
+inline std::atomic<int> batches_for_channel{0};
 struct OutputState {
   std::weak_ptr<TakesRows> taker;  // The next step, if it can be one of these. Set during planning, see LetTake.
   size_t taken_by = 0;             // How many steps before this output can take rows from each other.

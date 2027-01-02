@@ -2464,6 +2464,9 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     next->Take(query, index, rows);
     return locals_[index].goes_on = true;
   }
+  static bool ForChannel() {
+    return batches_for_channel.load(std::memory_order_relaxed) > 0 && batches_for_channel.fetch_sub(1, std::memory_order_relaxed) > 0;
+  }
   bool NextTakesRows() const {
     const auto next = output_->taker.lock();
     return next && next->Ready();
@@ -2785,7 +2788,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
                           0, count, selection, output_->internal_sink, std::move(row_positions), false, output_->stored != nullptr);
     if (output_->stored) result = StoreForTable(result);
     if (texts_) NoteScanned(scan_work, filter_input, index, local, &result);
-    if (GiveRows(query, index, result)) return InvokeResult::Ready;
+    if (!ForChannel() && GiveRows(query, index, result)) return InvokeResult::Ready;
     if (gathered && result.num_rows() < Gathered::small_batch) {
       uint64_t bytes = 0;
       // A batch that lost no row to the filter can be a view of its page, and keeps all of it.
@@ -2847,7 +2850,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       if (!rows) continue;
       if (output_->op) output_->op->Input(rows);
       auto result = Project(budget_, resource_.get(), local.scratch, *plan_, columns, work.begin, work.count, selection, true, {}, true);
-      if (GiveRows(query, index, result)) continue;
+      if (!ForChannel() && GiveRows(query, index, result)) continue;
       uint64_t bytes = 0;
       for (const auto& c : Columns(result)) bytes += c.values.capacity() + c.offsets.capacity() + c.validity.capacity();
       large = large || result.num_rows() >= Gathered::small_batch || bytes >= Gathered::max_bytes;

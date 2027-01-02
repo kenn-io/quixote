@@ -5336,10 +5336,15 @@ class JoinState {
   // this context, and the build side no longer changes.
   void TakeRows(QueryState& query, std::size_t index, const Batch& batch, OutputState& output, TakesRows& next) {
     if (filter_only_) {
-      if (output.op) output.op->ProbeInput(batch.num_rows());
+      std::optional<Batch> some;
+      {
+        ProfileScope phase(output.op, "HashJoin.Probe", ProfilePhase::Probe);
+        phase.rows = batch.num_rows();
+        if (output.op) output.op->ProbeInput(batch.num_rows());
+        if (!HandsOnAll(batch)) some = TakeColumns(batch);
+      }
       output.CountOutput(batch.num_rows());
-      if (HandsOnAll(batch)) next.Take(query, index, batch);
-      else next.Take(query, index, TakeColumns(batch));
+      next.Take(query, index, some ? *some : batch);
       return;
     }
     auto& own = takers_[index];
