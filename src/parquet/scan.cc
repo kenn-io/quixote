@@ -1970,7 +1970,7 @@ class Plan final : public ScanPlan {
     return hidden->NextVisible(at, position);
   }
   std::vector<SomeOfFile> ReadSome(const std::vector<bool>& wanted, std::span<const std::shared_ptr<const BoundExpr>> predicates, uint32_t rows,
-                                   uint64_t memory) const override {
+                                   uint64_t memory, bool inside) const override {
     if (positions || coverage || reuse || hidden || reads_host_files || (file && file->IsSlow())) return {};
     CheckFile();
     const auto survives = Survivors(predicates);
@@ -2001,7 +2001,8 @@ class Plan final : public ScanPlan {
       return one != begun.end();
     };
     for (uint64_t bytes = 0; const auto place : order) {
-      if (!all) break;
+      if (!all || (inside && groups < kFewest)) break;
+      if (inside && place != 2 && place != 5) continue;
       // The row in the middle of each eighth.
       uint64_t row = (2 * place + 1) * all / (2 * kPlaces);
       size_t g = 0;
@@ -2013,7 +2014,7 @@ class Plan final : public ScanPlan {
       const auto& group = metadata.groups[g];
       const auto& layout = Layout(group);
       // To the middle of a row group it goes from page to page, and each can be a read from the disk. With enough groups their first rows do.
-      if (groups >= kFewest) row = 0;
+      if (groups >= kFewest) row = inside ? static_cast<uint64_t>(group.rows) * (place == 2 ? 1 : 2) / 3 : 0;
       row = std::min<uint64_t>(row, std::max<int64_t>(0, group.rows - rows));
       if (again(g, row) || (out.size() >= kFewest && bytes > kMostBytes)) continue;
       const File* input = file.get();
