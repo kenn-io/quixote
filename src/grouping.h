@@ -76,10 +76,11 @@ struct EntryStrings {
 
 struct GroupScratch {
   explicit GroupScratch(std::pmr::memory_resource* r)
-      : keys(r), valid(r), hashes(r), ids(r), entries(r), short_texts(r), small_keys(r) {}
+      : keys(r), valid(r), hashes(r), rows_with_key(r), ids(r), entries(r), short_texts(r), small_keys(r) {}
   std::pmr::vector<int64_t> keys;
   std::pmr::vector<uint8_t> valid;
   std::pmr::vector<GroupHash> hashes;
+  std::pmr::vector<uint32_t> rows_with_key;  // Of a batch for AccumulateDense, if it has others too.
   // After AccumulateGroups, the group of each row that it grouped, in the order of the selection.
   std::pmr::vector<uint32_t> ids;
   std::pmr::vector<EntryStrings> entries;  // Of each key, if a scan has handed over a dictionary.
@@ -341,7 +342,7 @@ class GroupState {
   // goes on until it has enough keys. But it ends after so many words, so that others can help and a cancelled query stops
   // soon.
   static constexpr size_t kDenseStepWords = 64 * kDenseBlockWords;
-  // `begin` and `count` are words of these arrays. The arrays of the other can lack them.
+  // `begin` and `count` are words of these arrays. The arrays of the other can lack them. NULL goes with the first word.
   void MergeDistinctWords(const GroupState&, size_t begin, size_t count);
   // Counter overflow found while merging a range: key offset and amount.
   using DenseCarries = std::pmr::vector<std::pair<size_t, uint64_t>>;
@@ -358,7 +359,7 @@ class GroupState {
     return 3 * rows * (sizeof(int64_t) + sizeof(uint8_t) + sizeof(GroupHash) + aggregate_count_ * sizeof(Accumulator) + decimal_count_ * sizeof(DecimalSum)) +
         std::bit_ceil(2 * rows) * sizeof(uint32_t);
   }
-  // Whether AddToDense can take the groups of a state that has them in a hash table: no NULL and no key outside.
+  // Whether AddToDense can take the groups of a state that has them in a hash table: no key outside.
   bool FitsDense(const GroupState& hashed) const;
   void AddToDense(const GroupState& hashed);
   // What AddToDense can allocate at most for so many groups: the blocks of counters that are not there yet, and for
@@ -478,7 +479,7 @@ class GroupState {
     return partition_indexed_ ? (key_count_ ? keys_.size() / key_count_ : 0)
          : compact_sums_ ? keys_.size()
          : distinct_bits_.empty() ? hashes_.size() + packed_rows_.size()
-         : distinct_count_;
+         : distinct_count_ + null_group_;
   }
   std::span<const int64_t> Key(std::size_t id) const { return std::span(keys_).subspan(id * key_count_, key_count_); }
   std::span<const uint8_t> Valid(std::size_t id) const { return std::span(valid_).subspan(id * key_count_, key_count_); }
@@ -507,6 +508,8 @@ class GroupState {
   uint32_t Insert(std::span<const int64_t>, std::span<const uint8_t>, uint64_t hash, std::size_t slot);
   uint32_t Append(std::span<const int64_t>, std::span<const uint8_t>, uint64_t hash);
   void Grow();
+  // Enters all groups into an empty lookup.
+  void Index(std::pmr::vector<uint32_t>& slots) const;
   void MergePartialPayload(size_t id, std::string_view record, uint8_t width, size_t single_bytes,
                            size_t short_bytes, std::optional<GroupState>& full);
   std::pmr::memory_resource* resource_;
@@ -544,6 +547,13 @@ class GroupState {
   }
   int64_t distinct_base_ = 0;
   size_t distinct_count_ = 0;
+  // NULL has no place in the arrays, so its group lies beside them. Neither is in use without arrays.
+  bool null_group_ = false;
+  uint64_t null_count_ = 0;
+  // The offset under which DenseCarries have the count of NULL.
+  static constexpr size_t kNullOffset = SIZE_MAX;
+  // Whether the hash table has the group of NULL and no other.
+  bool HasOnlyNull() const { return hashes_.size() == 1 && packed_rows_.empty() && !valid_.empty() && !valid_.front(); }
   // Of the batch that these arrays were last refused for: its rows, the groups that there must be more of before it is
   // worth to ask again, and the range of all keys as far as it was known. No rows if the arrays were not tried or cannot
   // come any more.

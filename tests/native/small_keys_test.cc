@@ -392,9 +392,9 @@ void GroupsGetOtherNumbers() {
   std::vector<Cell> many;
   for (int64_t r = 0; r < 60'000; ++r) many.push_back(r * 7919 % 60'000 * 16);
   CHECK(add(many, false) && groups.DistinctWords());
-  // Only keys that had a place in the table, but there can be a NULL among them.
-  CHECK(!add(few(1000, false), true) && !groups.DistinctWords());
-  CHECK(!add(few(1000, true), true));
+  CHECK(!add({int64_t{1} << 40, 3}, false) && !groups.DistinctWords());
+  // Only keys that had a place in the table, and then a NULL among them.
+  CHECK(!add(few(1000, false), true) && !add(few(1000, true), true));
   std::map<std::string, Int128> counts;
   for (const auto& [key, values] : Result(memory, plan, groups)) counts[key.front()] = values.front();
   CHECK(counts == expected);

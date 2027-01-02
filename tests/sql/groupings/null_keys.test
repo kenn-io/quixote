@@ -1,0 +1,70 @@
+# Whole numbers as keys are counted in arrays, which have no place for NULL. The rows without a key are one group all the same.
+# `a` has no NULL, `some` a few, `late` only in the last rows, `most` nearly everywhere and `none` nothing else.
+
+statement ok
+CREATE TABLE keyed AS SELECT i, i % 700 - 300 AS a, CASE WHEN i % 97 <> 5 THEN i % 700 - 300 END AS some, CASE WHEN i < 2900 THEN i % 700 - 300 END AS late, CASE WHEN i % 97 = 5 THEN i % 700 - 300 END AS most, CASE WHEN i < 0 THEN i END AS none, CASE WHEN i % 11 <> 3 THEN i END AS v FROM range(3000) AS r(i)
+
+foreach type BIGINT INTEGER
+
+# Each way to count against one that has no arrays: a sum of ones.
+foreach key a some late most none
+
+query
+SELECT count(*) AS differ FROM (SELECT ${key}::${type} AS k, count(*) AS n FROM keyed GROUP BY 1) AS l FULL JOIN (SELECT ${key}::${type} AS k, sum(1) AS n FROM keyed GROUP BY 1) AS r ON l.k IS NOT DISTINCT FROM r.k WHERE l.n IS DISTINCT FROM r.n
+----
+differ int64
+0
+
+query
+SELECT count(*) AS differ FROM (SELECT ${key}::${type} AS k, count(v) AS n FROM keyed GROUP BY 1) AS l FULL JOIN (SELECT ${key}::${type} AS k, sum(CASE WHEN v IS NULL THEN 0 ELSE 1 END) AS n FROM keyed GROUP BY 1) AS r ON l.k IS NOT DISTINCT FROM r.k WHERE l.n IS DISTINCT FROM r.n
+----
+differ int64
+0
+
+endloop
+
+query
+SELECT count(*) AS groups, count(k) AS with_key, sum(n)::BIGINT AS all_rows, sum(CASE WHEN k IS NULL THEN n END)::BIGINT AS without FROM (SELECT some::${type} AS k, count(*) AS n FROM keyed GROUP BY 1)
+----
+groups int64  with_key int64  all_rows int64  without int64
+701           700             3000            31
+
+# The group of NULL has no value in v if only rows with a key have one.
+query
+SELECT k::BIGINT AS k, n FROM (SELECT late::${type} AS k, count(v) AS n FROM keyed WHERE i < 2900 OR v IS NULL GROUP BY 1) ORDER BY k NULLS FIRST LIMIT 2
+----
+k int64  n int64
+NULL     0
+-300     4
+
+query
+SELECT k::BIGINT AS k, n, v FROM (SELECT none::${type} AS k, count(*) AS n, count(v) AS v FROM keyed GROUP BY 1)
+----
+k int64  n int64  v int64
+NULL     3000     2727
+
+query
+SELECT count(*) AS n, count(k) AS with_key FROM (SELECT DISTINCT most::${type} AS k FROM keyed)
+----
+n int64  with_key int64
+32       31
+
+endloop
+
+query
+SELECT k, count(*) AS n FROM (SELECT CASE WHEN i % 10 > 0 THEN DATE'2020-01-01' + i % 3 END AS k FROM keyed) GROUP BY k ORDER BY k
+----
+k date32    n int64
+2020-01-01  900
+2020-01-02  900
+2020-01-03  900
+NULL        300
+
+# The same key on each side of a join, NULL with them.
+query
+SELECT l.k, l.n, r.n AS m FROM (SELECT some AS k, count(*) AS n FROM keyed GROUP BY 1) AS l JOIN (SELECT late AS k, count(*) AS n FROM keyed GROUP BY 1) AS r ON l.k IS NOT DISTINCT FROM r.k WHERE l.k IS NULL OR l.k < -298 ORDER BY 1
+----
+k int64  n int64  m int64
+-300     5        5
+-299     5        5
+NULL     31       100
