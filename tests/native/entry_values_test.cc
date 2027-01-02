@@ -113,6 +113,14 @@ void OnceForEachEntry() {
   CHECK(computed(below, key) == std::pair(uint64_t{0}, uint64_t{0}));
   // Nor if a step takes so many of the rows that the others are too few.
   CHECK(computed(Coded(table(40000, 10000), 4), key).second == 0);
+  // Each function by itself. Those of the second list can fail on a row, have no known length, or read more than one column.
+  for (const std::string function : {"lower(d)", "upper(d)", "initcap(d)", "trim(d)", "ltrim(d)", "rtrim(d)", "reverse(d)", "substr(d, 2)", "left(d, 2)", "right(d, 2)",
+                                     "split_part(d, '1', 1)", "regexp_extract(d, '[0-9]')", "replace(d, 'a', 'b')", "d || 'x'", "length(d)", "octet_length(d)", "strpos(d, '1')", "ascii(d)",
+                                     "d LIKE '%1%'", "starts_with(d, 'a')", "regexp_matches(d, '1$')", "d < 'b'", "d IN ('a', 'b')", "d BETWEEN 'a' AND 'b'", "coalesce(d, 'x')",
+                                     "nullif(d, 'a1')", "CASE WHEN d < 'b' THEN 1 ELSE 2 END", "NOT (d = 'a1' OR d = 'b2')", "d IS DISTINCT FROM 'a1'"})
+    if (computed(few, "SELECT " + function + " AS k, count(*) AS n FROM t GROUP BY k") != std::pair(uint64_t{40}, uint64_t{1})) throw std::runtime_error("not computed once for each text: " + function);
+  for (const std::string function : {"regexp_replace(d, '[0-9]', 'x')", "translate(d, 'a', 'b')", "repeat(d, 2)", "replace(d, 'a', d)", "d || e", "d || CAST(i AS VARCHAR)"})
+    if (computed(few, "SELECT " + function + " AS k, count(*) AS n FROM t GROUP BY k").first) throw std::runtime_error("computed by the scan: " + function);
   // A filter leaves too few rows for a whole dictionary. Then only the entries of these rows are computed.
   const auto [values, lists] = computed(few, "SELECT upper(d) AS k, count(*) AS n FROM t WHERE i < 30 GROUP BY k");
   CHECK(values && values <= 30 && !lists);

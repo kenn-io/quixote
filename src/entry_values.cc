@@ -22,6 +22,7 @@ namespace {
 using ExprPtr = std::shared_ptr<const BoundExpr>;
 
 // The operators that give the same value for the same text, in any query and at any time, and whose values have about the length of their operands.
+// None of them can fail on a row: see CanFailOnARow.
 // A new operator belongs here only after somebody has thought about it.
 bool IsOfItsOperands(Op op) {
   switch (op) {
@@ -31,8 +32,8 @@ bool IsOfItsOperands(Op op) {
     case Op::IfElse: case Op::SimpleCase: case Op::NullIf: case Op::Coalesce:
     case Op::StartsWith: case Op::EndsWith: case Op::Contains: case Op::Like: case Op::RegexpLike: case Op::FindText: case Op::Strpos:
     case Op::Length: case Op::ByteLength: case Op::Ascii:
-    case Op::Lower: case Op::Upper: case Op::InitCap: case Op::Trim: case Op::LTrim: case Op::RTrim: case Op::Reverse: case Op::Translate:
-    case Op::Substr: case Op::Left: case Op::Right: case Op::SplitPart: case Op::RegexpExtract: case Op::RegexpReplace: case Op::Replace:
+    case Op::Lower: case Op::Upper: case Op::InitCap: case Op::Trim: case Op::LTrim: case Op::RTrim: case Op::Reverse:
+    case Op::Substr: case Op::Left: case Op::Right: case Op::SplitPart: case Op::RegexpExtract: case Op::Replace:
     case Op::Concat:
       return true;
     default: return false;
@@ -42,7 +43,7 @@ bool IsOfItsOperands(const BoundExpr& e) {
   CheckStack();
   const auto fits = [](const auto& part) { return !part || IsOfItsOperands(*part); };
   // With a constant text in place of each find, a value has a known length at most.
-  if ((e.op == Op::Replace || e.op == Op::RegexpReplace) && (e.otherwise || !e.right || e.right->op != Op::Literal)) return false;
+  if (e.op == Op::Replace && (e.otherwise || !e.right || e.right->op != Op::Literal)) return false;
   return IsOfItsOperands(e.op) && e.part_casts.empty() && fits(e.left) && fits(e.right) && fits(e.otherwise) && std::ranges::all_of(e.fields, fits);
 }
 bool IsColumn(const BoundExpr& e) { return e.op == Op::Column; }
@@ -68,10 +69,9 @@ std::pair<double, double> Growth(const BoundExpr& e) {
     bytes += more_bytes;
   };
   add(e.left);
-  if (e.op == Op::Replace || e.op == Op::RegexpReplace) {
-    // `text` is what the first one looks for. A regular expression can find each character, and one that is not there at the end.
+  if (e.op == Op::Replace) {
     const auto length = double(e.right->text.size());
-    const auto factor = e.op == Op::Replace ? std::max(1.0, length / double(std::max<size_t>(1, e.text.size()))) : 1 + length;
+    const auto factor = std::max(1.0, length / double(std::max<size_t>(1, e.text.size())));  // `text` is what it looks for.
     return {times * factor, bytes * factor + length};
   }
   add(e.right);

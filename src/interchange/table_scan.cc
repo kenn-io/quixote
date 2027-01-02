@@ -12,6 +12,7 @@
 #include <mutex>
 #include <numeric>
 #include <optional>
+#include <set>
 #include <tuple>
 
 #include "batch.h"
@@ -101,7 +102,7 @@ struct Dictionary {
   mutable std::atomic<Offsets> offsets{kUnknown};
   mutable std::vector<std::unique_ptr<DictFilterCache>> filter_caches;
   mutable DictCharLenCache char_len_cache;
-  mutable std::vector<std::unique_ptr<SharedEntryResults>> values;  // One for each EntryValue of the scan.
+  mutable std::vector<std::unique_ptr<SharedEntryResults>> values;  // Of each EntryValue that is made of it, or null.
   // The threads that need it at the same time each look, instead of waiting for one of them.
   bool Ascends() const {
     auto known = offsets.load(std::memory_order_relaxed);
@@ -710,7 +711,8 @@ struct KeyColumn {
   std::shared_ptr<const Dictionary> MakeSharedDict(uint32_t id, std::shared_ptr<const NestedColumns> entries) const {
     auto made = std::make_shared<Dictionary>();
     made->entries = std::move(entries);
-    for (size_t i = 0; i < entry_values; ++i) made->values.push_back(std::make_unique<SharedEntryResults>(bytes_of_lists));
+    if (!entry_values.empty()) made->values.resize(*entry_values.rbegin() + 1);
+    for (const auto value : entry_values) made->values[value] = std::make_unique<SharedEntryResults>(bytes_of_lists);
     if (!filter_cache_min_ratio.empty()) {
       const uint64_t rows = slots[id].rows;
       const uint64_t n_entries = slots[id].entries;
@@ -830,7 +832,7 @@ struct KeyColumn {
   mutable std::vector<Slot> slots;
   mutable std::atomic<uint64_t> retained_dicts_{0};
   std::vector<uint64_t> filter_cache_min_ratio;
-  size_t entry_values = 0;         // How many the scan has.
+  std::set<size_t> entry_values;   // Those of the scan that are made of this column.
   SharedEntryResults::Bytes bytes_of_lists;
   std::vector<uint32_t> of_batch;  // Or kTexts, if the texts of the batch are read.
   bool has_any_dict = false;
@@ -1847,7 +1849,7 @@ class State final : public ScanState {
     for (const auto column : wanted_outputs_) {
       if (const auto source = SourceOf(column); source != column) {
         auto* const key = wanted_key(source, false);
-        if (key) key->entry_values = entry_values_.size(), key->bytes_of_lists = bytes_of_lists_;
+        if (key) key->entry_values.insert(column - table_->schema.fields.size()), key->bytes_of_lists = bytes_of_lists_;
         const Wanted texts{source, key};
         const bool text = schema_.fields[column].type.has_byte_offsets();
         const bool early = !filtering_ || find(first, texts) != first.cend();
