@@ -17,6 +17,7 @@
 
 namespace quixote {
 class Batch;
+class SourceWake;
 namespace detail {
 class ActiveStatements;
 // A context that is Resting waits too, but not for the turn of its rows, or for the caller to take some. See QueryState::WakeBusy. One that
@@ -78,10 +79,42 @@ struct ExecutionContext {
   uint64_t news = 0;
 };
 
+class QueryState;
+
+// Shared state between a PollBatchSource::PollNext() call and the SourceWake token handed to the host.
+// State transitions are atomic:
+//   InPoll -> WokenEarly      (host calls Wake() before PollNext returns)
+//   InPoll -> AbandonedEarly  (host drops SourceWake before PollNext returns)
+//   InPoll -> Waiting         (PollNext returned BatchPending{} after BeginExternalWait())
+//   InPoll -> Done            (PollNext returned Batch/BatchEnd/threw, or stage stopped/cancelled)
+//   Waiting -> Woken          (host calls Wake() after PollNext returned BatchPending{})
+//   Waiting -> Abandoned      (host drops SourceWake without Wake() after BatchPending{})
+//   Waiting -> Done           (stage stopped/cancelled before Wake())
+struct PollLease {
+  enum State : uint8_t {
+    kInPoll = 0,
+    kWokenEarly = 1,
+    kAbandonedEarly = 2,
+    kWaiting = 3,
+    kWoken = 4,
+    kAbandoned = 5,
+    kDone = 6,
+  };
+  explicit PollLease(std::weak_ptr<QueryState> q) noexcept : query(std::move(q)) {}
+  static SourceWake MakeWake(std::shared_ptr<PollLease> lease) noexcept;
+  std::weak_ptr<QueryState> query;
+  std::atomic<uint8_t> state{kInPoll};
+  std::atomic<bool> woken{false};
+};
+
+// Retires a PollLease on stage stop or cancellation. If the lease was in kWaiting,
+// releases its external wait registration on the query. Safe to call multiple times or with null.
+void RetirePollLease(const std::shared_ptr<PollLease>& lease) noexcept;
+
 // Each QueryState::Wake() calls this as the last thing, if a test sets it.
 inline constinit void (*after_wake)() noexcept = nullptr;
 
-class QueryState {
+class QueryState : public std::enable_shared_from_this<QueryState> {
  public:
   QueryState(std::shared_ptr<RuntimeState> runtime, std::shared_ptr<SessionState> session,
              uint64_t limit, uint64_t reservation, Invocation invoke,
@@ -144,6 +177,16 @@ class QueryState {
   // Whether the task that asks is the last one of the query that runs or is ready to. It may then publish the result
   // itself, without StartPublish.
   bool IsLastTask() const noexcept;
+  std::weak_ptr<QueryState> WeakSelf() noexcept { return weak_from_this(); }
+  // Registers an external non-blocking wait (PollBatchSource). Returns false if the query is no longer active.
+  bool BeginExternalWait() noexcept;
+  // Releases one external wait registered by BeginExternalWait().
+  void EndExternalWait() noexcept;
+  // Releases one external wait and wakes the query on an engine worker thread.
+  void EndExternalWaitAndWake() noexcept;
+  // Releases one external wait and fails the query asynchronously on an engine worker thread (never running
+  // cancel hooks or cleanup on the calling host thread).
+  void FailFromExternalWait(std::exception_ptr error) noexcept;
   // The contexts from `usual` on are only there to wait for requests to the application. A scan lets them rest while that
   // gains nothing. Comes before the query starts.
   void SetMostMemory(uint64_t bytes) noexcept { most_ = std::max(limit_, bytes); }  // See BudgetState::most. Before it starts.
@@ -241,6 +284,7 @@ class QueryState {
   std::atomic<std::size_t> begun_parts_{0};                      // since the caller last got rows
   std::exception_ptr error_;
   std::size_t pending_ = 0;
+  std::size_t external_waiting_ = 0;
   std::list<std::shared_ptr<QueryState>>::iterator registry_position_;
   QueryQueueLink cpu_link_, io_link_;
   std::size_t cpu_running_ = 0, cpu_ready_ = 0, io_ready_ = 0;
@@ -269,7 +313,7 @@ class QueryState {
   std::atomic<bool> terminal_{false};
   const std::atomic<bool>* complete_ = nullptr;  // see SetComplete()
   std::atomic<bool>* failed_reads_ = nullptr;    // see ForgiveReads()
-  bool hook_needed_ = false, hook_running_ = false, hook_called_ = false;
+  bool hook_needed_ = false, hook_running_ = false, hook_called_ = false, hook_on_worker_only_ = false;
   std::atomic<bool> published_{false};
   bool serial_start_;
   std::atomic<bool> waits_{false};  // In MemoryLedger::waiting. Changes under the lock.
