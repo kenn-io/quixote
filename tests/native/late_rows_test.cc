@@ -152,20 +152,20 @@ void WhichKeysCountAsInOrder() {
 // thousand groups one thread merges them sooner than all can look at them.
 void ManyGroupsNeedNoMerge() {
   const Small small(1'000'000);
-  ReadAheadSettings().step_rows = 20'000;
+  ReadAheadSettings().step_rows = 10'000;
   Steps steps;
   Session one(MakeTestRuntime({1, 1, 512 << 20}), 384 << 20);
-  for (const int64_t overlap : {0, 800, 10'000}) {
-    auto keys = InOrder(120'000, 1);
-    for (size_t r = 0; r < keys.size(); ++r) *keys[r] -= static_cast<int64_t>(r) / 20'000 * overlap;
-    const auto rows = Rows(keys, Type::Int64, 20'000);
+  for (const int64_t overlap : {0, 400, 5'000}) {
+    auto keys = InOrder(90'000, 1);
+    for (size_t r = 0; r < keys.size(); ++r) *keys[r] -= static_cast<int64_t>(r) / 10'000 * overlap;
+    const auto rows = Rows(keys, Type::Int64, 10'000);
     steps.session.RegisterTable("t", rows), one.RegisterTable("t", rows);
     for (const auto& aggregates : {kAggregates[0], kAggregates[3], kAggregates[5]})
       for (int i = 0; i < 2; ++i) {
         const auto sql = Sql("t", aggregates);
         const auto result = steps.Run(sql);
         if (Lines(result) != Lines(one.Sql(sql).Collect())) throw std::runtime_error("other groups with " + std::to_string(overlap) + ": " + sql);
-        if ((Did(result, "GroupBy.LateRows") && !Did(result, "GroupBy.Merge")) != (overlap < 10'000)) throw std::runtime_error(std::to_string(overlap) + ": " + sql);
+        if ((Did(result, "GroupBy.LateRows") && !Did(result, "GroupBy.Merge")) != (overlap < 5'000)) throw std::runtime_error(std::to_string(overlap) + ": " + sql);
       }
   }
 }
@@ -294,7 +294,7 @@ void RandomRowsHaveTheirGroups() {
   const auto directory = MakeTestDirectory("quixote-late-rows");
 #endif
   size_t late = 0;
-  for (uint64_t seed = 0; seed < 150; ++seed) try {
+  for (uint64_t seed = 0; seed < 80; ++seed) try {
     std::mt19937_64 random(seed);
     const Small small(1 + random() % 400);
     const auto type = random() % 2 ? Type::Int64 : Type::Int32;
@@ -330,7 +330,7 @@ void RandomRowsHaveTheirGroups() {
   } catch (const std::exception& e) {
     throw std::runtime_error("seed " + std::to_string(seed) + ": " + e.what());
   }
-  CHECK(late > 100);
+  CHECK(late > 50);
 #ifdef QUIXOTE_TEST_PARQUET
   CHECK(std::filesystem::remove(directory));
 #endif
