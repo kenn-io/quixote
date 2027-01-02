@@ -28,6 +28,8 @@ struct QueryStats {
   bool has_parquet_probe = false;
   // The rows are those of a table in memory, of which some may be filtered out, and the planner has looked at a few of them.
   bool looked_at = false;
+  // Of a file: how many rows the planner has seen for its first filter, and how many of them passed.
+  std::pair<uint32_t, uint32_t> seen{};
   // Full-domain NDV per output column (std::nullopt when unknown or not asked for).
   std::vector<std::optional<double>> col_ndv;
   // The least and the greatest value of an output column, if it comes from a file and holds whole numbers or dates.
@@ -51,7 +53,7 @@ struct JoinCardEstimate {
 // the NDV of the output columns named in `columns`, and reads the bounds of no others,
 // apart from those that decide how many rows there are. With `look`, it also looks at a few
 // rows of each table in memory, which has no metadata but its number of rows.
-QueryStats EstimateQueryStats(const Query& query, std::span<const std::string> columns = {}, bool look = false);
+QueryStats EstimateQueryStats(const Query& query, std::span<const std::string> columns = {}, bool look = false, bool files = false);
 double EstimateCardinality(const Query& query);
 // The same for parts of a query. What several of them read is estimated once.
 class PartEstimates {
@@ -71,6 +73,8 @@ double EstimateShare(const detail::ScanPlan& scan, std::span<const std::shared_p
 // Joins of fewer rows together are done before a better order could save the time that a look at their tables takes. Tests set
 // less.
 std::atomic<uint64_t>& RowsWorthALook();
+// How much memory a look at a file can take. Nobody counts it as memory of a query.
+std::atomic<uint64_t>& MemoryOfFileLook();
 // But among three tables or more, a bad order can first join two that have little to do with each other. Then fewer rows are worth a look
 // as well, if two of the tables have so many pairs.
 inline constexpr double kPairsWorthALook = 1e7;

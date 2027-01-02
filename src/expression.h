@@ -630,6 +630,8 @@ struct BoundPlan {
   std::vector<std::shared_ptr<const BoundExpr>> keys;
   // The statistics of a file promise very many groups. That is no more than a hint: it can be wrong, or get lost.
   bool many_groups = false;
+  // How many rows of a file the planner has seen for an estimate, and how many of them passed the predicates.
+  std::pair<uint32_t, uint32_t> seen{};
   // If there is one, the query looks at some rows and goes by that instead.
   std::shared_ptr<const GroupLook> look;
   TreePtr<const BoundPlan> upstream;

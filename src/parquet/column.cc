@@ -326,6 +326,48 @@ bool ColumnReader::Prepare(PageInput& input, std::size_t& decode_bytes, uint64_t
   return true;
 }
 
+bool ColumnReader::InPackedPage() const { return decoding_ && encoded_.type != format::PageType::DICTIONARY_PAGE; }
+
+bool ColumnReader::UnpackStart(uint32_t rows) {
+  const auto& page = encoded_;
+  const bool v2 = page.type == format::PageType::DATA_PAGE_V2;
+  const bool indices = page.encoding == format::Encoding::RLE_DICTIONARY || page.encoding == format::Encoding::PLAIN_DICTIONARY;
+  if (!decoding_ || page.type == format::PageType::DICTIONARY_PAGE || page_levels_ || type_ == Type::Boolean ||
+      (!indices && (page.encoding != format::Encoding::PLAIN || physical_.fixed))) return false;
+  const size_t all = decoded_.size();
+  // Levels of this kind are not packed with the values.
+  const size_t apart = v2 ? size_t(page.repetition_bytes) + size_t(page.definition_bytes) : 0;
+  const auto produced = [&] {
+    return codec_ == Codec::Gzip ? apart + gzip_->produced() : codec_ == Codec::Zstd ? apart + decoder_.produced()
+         : codec_ == Codec::Brotli ? all - brotli_->left() : apart + block_decoder_.produced();
+  };
+  bool done = false;
+  const auto unpack = [&](size_t end) {
+    for (end = std::min(end, all); !done && produced() < end;) {
+      size_t quantum = end - produced();
+      done = AdvanceDecoder(quantum);
+    }
+  };
+  size_t levels = apart;
+  if (!v2 && nullable_) {
+    if (page.definition_encoding == format::Encoding::RLE) {
+      unpack(sizeof(uint32_t));
+      uint32_t length = 0;
+      if (all >= sizeof(length)) std::memcpy(&length, decoded_.data(), sizeof(length));
+      levels = sizeof(length) + size_t{length};
+    } else levels = (size_t(page.num_values) * DefinitionLevels::BitsOf(definition_) + 7) / 8;
+  }
+  constexpr size_t kLargestValue = 16, kHeaders = 64;
+  size_t value = kLargestValue;
+  // Of texts, nobody knows how long these are. If they are more than twice as long as all on average, they end in the zeros.
+  if (!indices && type_.has_byte_offsets()) value = 2 * (all / std::max(1, page.num_values) + sizeof(uint32_t));
+  unpack(levels + kHeaders + (size_t(prefix_) + rows) * value);
+  unpacked_ = done ? all : produced();
+  std::memset(decoded_.data() + unpacked_, 0, all - unpacked_);
+  FinishDecoded();
+  return true;
+}
+
 void ColumnReader::FinishDecoded() {
   auto decoded = std::move(decoded_).Freeze();
   if (save_pages_) pages_->Save(page_offset_, encoded_, decoded);

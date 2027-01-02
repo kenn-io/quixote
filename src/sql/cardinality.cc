@@ -657,6 +657,7 @@ const QueryStats* FindEstimate(const Map& map, const typename Map::key_type& key
 
 struct EstimateMemo {
   bool look = false;  // at rows of tables in memory
+  bool files = false;  // and at those of files, if they do not say enough
   std::unordered_map<PlanMemoKey, Estimate, PlanMemoKeyHash> plans;
   std::unordered_map<const Input*, Estimate> compound_inputs;
 };
@@ -738,8 +739,57 @@ struct FewRows {
   detail::ScanFilterEstimate stats;  // the number of rows and the bounds of columns, as a file has them
   std::optional<double> share;       // of the rows that pass the conditions which were tried
   double error = 0.0;                // how far off the share can easily be
+  std::pair<uint32_t, uint32_t> seen{};  // as in QueryStats
   std::vector<const BoundExpr*> tried, untried;
 };
+
+// Looks at rows of a file, if a condition is on anything else than whole numbers, dates and times. Of those the footers tell the least and the
+// greatest value, and most are spread evenly between them. Prices and distances are not: 98 % of all trips would have more than 20 miles,
+// because of a single one with 832. Whatever goes wrong here, the query is planned without it. If it meets the same trouble, it fails by itself.
+std::optional<FewRows> LookInto(const Input& input, const BoundPlan& plan, const detail::ScanFilterEstimate& known) {
+  constexpr uint32_t kRowsOfPlace = 1024;
+  FewRows out;
+  BoundPlan test;
+  Columns wanted(input.schema.fields.size());
+  bool all_known = true, none_known = true;
+  for (const auto& predicate : plan.predicates) {
+    const bool safe = detail::IsNonThrowingScanExpr(*predicate);
+    FlattenAnd(*predicate, safe ? out.tried : out.untried);
+    if (!safe) continue;
+    test.predicates.push_back(predicate);
+    detail::VisitColumnRefs(*predicate, [&](size_t c) {
+      wanted[c] = true;
+      const bool even = c < known.columns.size() && known.columns[c].has_int_bounds && input.schema.fields[c].type.id() != TypeId::Decimal128;
+      (even ? none_known : all_known) = false;
+    });
+  }
+  if (all_known) return {};
+  try {
+    std::pmr::monotonic_buffer_resource memory;
+    detail::KernelScratch scratch(&memory);
+    std::pmr::vector<uint32_t> selection(&memory);
+    const auto places = input.scan->ReadSome(wanted, plan.predicates, kRowsOfPlace, MemoryOfFileLook().load(std::memory_order_relaxed));
+    double squares = 0.0, sum = 0.0;
+    for (const auto& place : places) {
+      const auto passed = detail::SelectRows(scratch, test, place.columns, 0, place.rows, selection, nullptr).size();
+      out.seen.first += place.rows;
+      out.seen.second += static_cast<uint32_t>(passed);
+      const double part = static_cast<double>(passed) / place.rows;
+      sum += part;
+      squares += part * part;
+    }
+    const double rows = out.seen.first, n = static_cast<double>(places.size());
+    if (rows < kRowsOfPlace) return {};
+    // Each place stands for the same part of the file, also if its page ends early. And if none of so many rows passes, there can still be three
+    // among as many others, and that is no rare case.
+    out.share = std::clamp(sum / n, 3.0 / rows, 1.0 - 3.0 / rows);
+    // Without any bounds there is no better estimate that could stay.
+    if (!none_known) out.error = 2.0 * std::sqrt(std::max(0.0, squares / n - sum / n * sum / n) / n);
+    return out;
+  } catch (const std::exception&) {
+    return {};
+  }
+}
 
 uint64_t TextBytes(const detail::Column& column, uint64_t row, uint64_t rows) {
   const auto offset = [&](uint64_t at) -> uint64_t {
@@ -1131,7 +1181,7 @@ QueryStats EstimatePlan(const Input& input, const BoundPlan& plan, Columns wante
   Columns needed = wanted;
   for (const auto* stage : stages) needed = NeededFromInput(*stage, needed);
   std::optional<detail::ScanFilterEstimate> scan;
-  std::optional<FewRows> seen;
+  std::optional<FewRows> seen, in_file;
   const bool in_memory = detail::IsInMemory(input);
   if (in_memory && memo.look) {
     auto bounds = needed;
@@ -1154,6 +1204,7 @@ QueryStats EstimatePlan(const Input& input, const BoundPlan& plan, Columns wante
         });
     bounds.resize(input.schema.fields.size());
     scan = input.scan->EstimateScan(bottom->predicates, bounds);
+    if (scan && memo.files && !bottom->predicates.empty()) in_file = LookInto(input, *bottom, *scan);
   }
   QueryStats stats = EstimateInput(input, scan, seen, std::move(needed), memo);
   const std::vector<ScanColumnStats> unknown;
@@ -1166,11 +1217,13 @@ QueryStats EstimatePlan(const Input& input, const BoundPlan& plan, Columns wante
     const auto& columns = is_bottom && scan ? scan->columns : unknown;
     const double before = stats.rows;
     ApplyPredicates(stats.rows, stage.predicates, columns);
-    if (is_bottom && seen && before > 0.0) {
+    if (const auto& few = in_file ? in_file : seen; is_bottom && few && before > 0.0) {
       // The estimate stays unless the rows speak against it. For a few days of a calendar it is better than they are.
-      const double guess = EstimatePredicateSelectivity(seen->tried, before, columns);
-      if (seen->share && std::abs(guess - *seen->share) > seen->error)
-        stats.rows = before * *seen->share * EstimatePredicateSelectivity(seen->untried, before, columns);
+      const double guess = EstimatePredicateSelectivity(few->tried, before, columns);
+      if (few->share && std::abs(guess - *few->share) > few->error) {
+        stats.rows = before * *few->share * EstimatePredicateSelectivity(few->untried, before, columns);
+        stats.seen = few->seen;
+      }
       // The bounds are those of a few rows, so there can be others outside of them.
       stats.rows = ClampPositive(stats.rows, before);
     }
@@ -1389,7 +1442,7 @@ JoinCardEstimate EstimateEquiJoinCardinality(
   return {out_rows, out_base};
 }
 
-QueryStats EstimateQueryStats(const Query& query, std::span<const std::string> columns, bool look) {
+QueryStats EstimateQueryStats(const Query& query, std::span<const std::string> columns, bool look, bool files) {
   const auto& data = detail::QueryAccess::Data(query);
   const auto& fields = data.plan->schema.fields;
   Columns wanted;
@@ -1398,7 +1451,13 @@ QueryStats EstimateQueryStats(const Query& query, std::span<const std::string> c
       Mark(wanted, field - fields.begin());
   EstimateMemo memo;
   memo.look = look;
+  memo.files = files;
   return EstimatePlan(*data.input, *data.plan, std::move(wanted), memo);
+}
+
+std::atomic<uint64_t>& MemoryOfFileLook() {
+  static std::atomic<uint64_t> bytes{64 << 20};
+  return bytes;
 }
 
 std::atomic<uint64_t>& RowsWorthALook() {

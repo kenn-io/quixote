@@ -787,6 +787,13 @@ Relation OrderAndExecuteInnerJoins(PlannerState& st,
   if (n > 2 ? many_rows || (in_memory && largest * second >= kPairsWorthALook) : many_rows && std::ranges::any_of(leaf_stats, filtered)) {
     for (size_t i = 0; i < n; ++i) leaf_stats[i] = EstimateQueryStats(leaves[i].query, compared[i], true);
   }
+  // To look into a file takes longer. If only one table is large, the join keeps the others anyway.
+  if (second >= static_cast<double>(RowsWorthALook().load(std::memory_order_relaxed)))
+    for (size_t i = 0; i < n; ++i) {
+      if (!leaf_stats[i].has_parquet_probe || !filtered(leaf_stats[i])) continue;
+      leaf_stats[i] = EstimateQueryStats(leaves[i].query, compared[i], true, true);
+      if (leaf_stats[i].seen.first) leaves[i].query = detail::QueryAccess::WithSeen(leaves[i].query, leaf_stats[i].seen);
+    }
   // The number of values of a column, if somebody has counted them. Otherwise it is a guess, as for the key of a grouping.
   const auto counted = [&](size_t leaf, size_t col_idx) {
     auto values = LookupLeafColMost(leaves[leaf], leaf_stats[leaf], col_idx);

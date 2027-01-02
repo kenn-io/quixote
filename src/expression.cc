@@ -2702,6 +2702,7 @@ static bool NeedsStage(const BoundPlan& input) {
 BoundPlan BindFilter(const BoundPlan& input, std::span<const Expr> predicates) {
   if (NeedsStage(input)) return BindFilter(StageInput(input), predicates);
   auto plan = input;
+  plan.seen = {};  // That was for the other conditions alone.
   for (const auto& predicate : predicates) {
     auto binding = Bind(ExprAccess::Get(predicate), input, false);
     if (binding.field.type != Type::Boolean) throw EngineError(ErrorCode::Type, "filter requires a boolean expression");
@@ -3252,6 +3253,7 @@ BoundPlan BindSelect(const BoundPlan& input, const std::vector<Expr>& expression
     return BindDistinctAggregates(input, {}, expressions);
   }
   BoundPlan plan{{{}, input.schema.metadata}, {}, input.predicates};
+  plan.seen = input.seen;
   plan.upstream = input.upstream;
   bool first = true;
   // Most selects name columns in the order they have. So the search for the next one starts there.
