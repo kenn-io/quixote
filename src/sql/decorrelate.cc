@@ -5885,7 +5885,9 @@ class JoinableSubquery {
       return;
     }
     unnested_ = UnnestSubquery(st, rel, query(), reads);
-    from_ = PlanFromClause(st, std::get<SelectAst>(unnested_->query.body).from.get());
+    const auto& unnested_sel = std::get<SelectAst>(unnested_->query.body);
+    const InfoSchemaHintsScope info_hints(st, unnested_sel, {}, std::nullopt, 0);
+    from_ = PlanFromClause(st, unnested_sel.from.get());
     columns_ = from_->columns;
   }
   const QueryAst& query() const { return unnested_ ? unnested_->query : with_parts_ ? *with_parts_ : sub_; }

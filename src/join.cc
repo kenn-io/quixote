@@ -347,28 +347,6 @@ class DictProbeCache {
   uint32_t* mutable_heads() noexcept { return heads_; }
   uint64_t* mutable_bits() noexcept { return bits_; }
 
-  static bool DictOffsetsValid(const NestedColumns& dict) noexcept {
-    if (dict.columns.empty()) return false;
-    const auto& texts = dict.columns.front();
-    const uint64_t entries = dict.length;
-    const uint8_t width = texts.offset_width;
-    if (width != 4 && width != 8) return false;
-    const uint64_t base = texts.offset;
-    if (texts.offsets.size() < (base + entries + 1) * width) return false;
-    const auto* raw = texts.offsets.data();
-    auto check = [&]<class Offset>() -> bool {
-      Offset prev = LoadOffset<Offset>(raw, base);
-      if (prev < 0) return false;
-      for (uint64_t i = 0; i < entries; ++i) {
-        const Offset next = LoadOffset<Offset>(raw, base + i + 1);
-        if (next < prev) return false;
-        prev = next;
-      }
-      return static_cast<uint64_t>(prev) <= texts.values.size();
-    };
-    return width == 8 ? check.template operator()<int64_t>() : check.template operator()<int32_t>();
-  }
-
   // Advances state from kIdle -> kBuilding once enough probe rows have arrived.
   State NoteRows(uint32_t count, const NestedColumns& dict) noexcept {
     const auto s = state_.load(std::memory_order_acquire);
@@ -387,12 +365,9 @@ class DictProbeCache {
       state_.store(kDisabled, std::memory_order_release);
       return kDisabled;
     }
-    if (!id->offsets_valid.load(std::memory_order_acquire)) {
-      if (!DictOffsetsValid(dict)) {
-        state_.store(kDisabled, std::memory_order_release);
-        return kDisabled;
-      }
-      id->offsets_valid.store(true, std::memory_order_release);
+    if (!EntriesAreValid(dict)) {
+      state_.store(kDisabled, std::memory_order_release);
+      return kDisabled;
     }
     const uint64_t bits_bytes = use_bits_ ? bit_words_ * sizeof(uint64_t) : 0;
     const uint64_t heads_bytes = !keys_only_ ? static_cast<uint64_t>(entries_) * sizeof(uint32_t) : 0;
