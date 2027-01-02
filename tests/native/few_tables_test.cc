@@ -105,18 +105,18 @@ void MoreContextsNeedLittleMore() {
     }
 }
 
-// If there are few groups, all contexts group after the first step. If there are many, as many as have room.
+// If there are few groups, all contexts group after the first step. If there are many, as many as have room. Not from a file: how many
+// contexts read a small one depends on the system. On a Mac it can be one, whatever the limit.
 void AllOfThemGroupIfTheTablesAreSmall() {
   const Small small;
-  for (const auto from : kAll) {
+  for (const auto from : {From::Table, From::Source}) {
     const auto most = [&](const std::string& sql, uint64_t limit, size_t contexts = 4) {
       size_t tables = 0;
       for (uint64_t seed = 0; seed < 6; seed += 2) tables = std::max(tables, Run(sql, contexts, limit, seed, from).tables);
       return tables;
     };
-    // With less, only one of them may read a file, because each reader has buffers. How much is less depends on the system.
-    const auto few = most(kFew, 3 << 20, 20);
-    if (few < 4) throw std::runtime_error(std::to_string(few) + " tables for few groups, from " + std::to_string(int(from)));
+    const auto few = most(kFew, 1400 << 10, 10);
+    if (few < 8) throw std::runtime_error(std::to_string(few) + " tables for few groups, from " + std::to_string(int(from)));
     const auto little = most(kMany, 400 << 10), much = most(kMany, 4 << 20);
     if (little > 2 || much < 3) throw std::runtime_error(std::to_string(little) + " tables with little memory and " + std::to_string(much) + " with more, from " + std::to_string(int(from)));
   }
