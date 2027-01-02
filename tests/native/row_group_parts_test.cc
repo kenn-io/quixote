@@ -302,7 +302,7 @@ void NobodyTakesRowsBehindALimit(const std::string& path) {
 // Six row groups are two rounds for four contexts, and in the second one two of them would have no work. With two parts of each, all have
 // three. Each part repeats the page at its boundary and the dictionaries, so only as many are made as pay for that.
 void ContextsEndTogether(const std::string& path, const std::vector<Cell>& values, const std::string& one_page, const std::string& five,
-                         const std::vector<Cell>& five_values, const std::string& three) {
+                         const std::vector<Cell>& five_values, const std::string& three, const std::string& short_end) {
   constexpr uint64_t ahead = kGroups * kGroupBytes;  // No context has to read less for its memory.
   for (const auto& [contexts, parts] : {std::pair<size_t, int64_t>{2, 0}, {3, 0}, {4, 2 * kGroups}, {5, 5 * kGroups}, {6, 0}, {8, 4 * kGroups}}) {
     const auto [read, found] = Read(path, ahead, 1, Other::None, contexts);
@@ -318,6 +318,11 @@ void ContextsEndTogether(const std::string& path, const std::vector<Cell>& value
   const auto [shared, more] = Read(three, ahead, 1, Other::None, 8);
   CHECK(shared == values && more == 3 * 8);
   CHECK(Read(three, ahead, 1, Other::Waits, 8).parts == 3 * 2);
+  // Four large row groups and the short one that ends most files. Who is done first takes that as well, so more parts would only add work.
+  // For eight contexts there are too few row groups, and the short one stays whole.
+  CHECK(Read(short_end, ahead, 1, Other::None, 4).parts == 0);
+  const auto [all, divided] = Read(short_end, ahead, 1, Other::None, 8);
+  CHECK(all == values && divided == 4 * 7);
 }
 // Row groups of the same size from two writers, one with few pages. They are divided only where that pays, whichever file comes first.
 void EachFileByItself(const std::string& many_pages, const std::string& few_pages) {
@@ -330,7 +335,21 @@ void EachFileByItself(const std::string& many_pages, const std::string& few_page
     const auto plan = parquet_scan::MakeScan(files, RuntimeAccess::Ledger(RuntimeAccess::Bind(session)), {}, 10);
     const auto result = QueryAccess::Make(session, std::make_shared<Input>(plan)).Collect({.max_contexts = 8, .profile = true});
     CHECK(result.num_rows() == 3 * kGroups * kGroupRows);
-    CHECK(std::ranges::count(result.profile()->spans, "ParquetScan.RowRange", &TraceSpan::name) == 2 * kGroups * 3);
+    CHECK(std::ranges::count(result.profile()->spans, "ParquetScan.RowRange", &TraceSpan::name) == 2 * kGroups * 2);
+  }
+}
+// One of the files does not have the column. It has no pages to read, so it says nothing about what a part costs.
+void AFileWithoutTheColumn(const std::string& path, const std::string& other) {
+  ReadAheadSettings().ahead_bytes = kGroups * kGroupBytes;
+  for (const bool first : {false, true}) {
+    auto runtime = MakeTestRuntime({1, 1, 2 * kLimit});
+    Session session(runtime, kLimit);
+    std::vector<parquet_scan::ScanFile> files{{.path = path}};
+    files.insert(first ? files.begin() : files.end(), {.path = other});
+    const auto plan = parquet_scan::MakeScan(files, RuntimeAccess::Ledger(RuntimeAccess::Bind(session)), {}, 10, {}, nullptr, {.union_by_name = true});
+    const auto result = QueryAccess::Make(session, std::make_shared<Input>(plan)).Select({Col("x")}).Collect({.max_contexts = 5, .profile = true});
+    CHECK(result.num_rows() == (kGroups + 1) * kGroupRows && std::ranges::count(Values(result), Cell{}) == kGroupRows);
+    CHECK(std::ranges::count(result.profile()->spans, "ParquetScan.RowRange", &TraceSpan::name) >= 2 * kGroups);
   }
 }
 }  // namespace
@@ -342,7 +361,7 @@ int main() {
              one_group = (dir / "one_group.parquet").string(), one_group_and_page = (dir / "one_group_and_page.parquet").string(),
              one_group_of_two = (dir / "one_group_of_two.parquet").string(),
              one_group_of_ten = (dir / "one_group_of_ten.parquet").string(), two = (dir / "two.parquet").string(),
-             three = (dir / "three.parquet").string(), eights = (dir / "eights.parquet").string(), five = (dir / "five.parquet").string(), small = (dir / "small.parquet").string(), large = (dir / "large.parquet").string();
+             three = (dir / "three.parquet").string(), short_end = (dir / "short_end.parquet").string(), other = (dir / "other.parquet").string(), eights = (dir / "eights.parquet").string(), five = (dir / "five.parquet").string(), small = (dir / "small.parquet").string(), large = (dir / "large.parquet").string();
   std::vector<Cell> values, two_values, five_values;
   for (int64_t i = 0; i < kGroups * kGroupRows; ++i) {
     values.push_back(i * 7919 % 100'003);
@@ -358,7 +377,7 @@ int main() {
     // The writer makes dictionaries for doubles, but not for integers of 64 bits.
     struct File { std::string path; uint32_t group_rows, page_rows; const std::vector<Cell>& values; Type type = Type::Int64; };
     for (const auto& [name, group_rows, page_rows, column, type] :
-         {File{path, kGroupRows, 1, values}, File{three, 2 * kGroupRows, 1, values}, File{eights, kGroupRows, 8, values}, File{small, kGroupRows, 14, values}, File{large, kGroups * kGroupRows, 14, values}, File{one_page, kGroupRows, kGroupRows, values}, File{one_group, kGroups * kGroupRows, 1, values},
+         {File{path, kGroupRows, 1, values}, File{three, 2 * kGroupRows, 1, values}, File{eights, kGroupRows, 8, values}, File{short_end, 145, 1, values}, File{small, kGroupRows, 14, values}, File{large, kGroups * kGroupRows, 14, values}, File{one_page, kGroupRows, kGroupRows, values}, File{one_group, kGroups * kGroupRows, 1, values},
           File{one_group_and_page, kGroups * kGroupRows, kGroups * kGroupRows, values}, File{one_group_of_two, kGroupRows, 5, first_two, Type::Float64},
           File{one_group_of_ten, kGroupRows, 14, first_ten, Type::Float64},
           File{two, kGroupRows, 14, two_values, Type::Float64}, File{five, kGroupRows, 14, five_values, Type::Float64}}) {
@@ -366,6 +385,7 @@ int main() {
       WriteParquet(session.FromTable(Table::FromBatches(schema, {FixtureBatch(schema, {column})})), name,
                    {.compression = ParquetCompression::Uncompressed, .row_group_rows = group_rows, .page_rows = page_rows});
     }
+    WriteParquet(session.Sql("SELECT range AS y FROM range(" + std::to_string(kGroupRows) + ")"), other);
   }
   ReadAheadSettings().query_bytes = 1 << 20;
   struct Case { uint64_t ahead; unsigned threads; Other other; int64_t parts; std::string file; size_t contexts = 4; };
@@ -429,8 +449,9 @@ int main() {
   CHECK(PartsOfUnion(one_group, kGroupBytes, false, nested) == 4 * 4);
   CHECK(PartsOfUnion(one_group, kGroupBytes, true, nested) == 4 * 6);
   PartsWithAFilter(path, values, small, large);
-  ContextsEndTogether(path, values, one_page, five, five_values, three);
+  ContextsEndTogether(path, values, one_page, five, five_values, three, short_end);
   EachFileByItself(path, eights);
+  AFileWithoutTheColumn(path, other);
   PartsShareReads(path, kGroups);
   PartsShareReads(one_group, 1);
   ALateFilterLeavesOutEachPart(one_group);
