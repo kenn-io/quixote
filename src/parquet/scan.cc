@@ -1159,7 +1159,26 @@ struct BoundMetadata {
       if (as && !filename.empty()) data.schema.fields.push_back(decoded.front().schema.fields.back());
       std::vector<Type> noted;
       for (const auto& field : data.schema.fields) noted.push_back(field.type);
-      for (const auto& file : decoded)
+      std::shared_ptr<UnreadColumns> merged_unread;
+      for (const auto& file : decoded) {
+        if (!as) {
+          if (bool(data.unread) != bool(file.unread)) return false;
+          if (data.unread) {
+            if (data.unread->size() != file.unread->size()) return false;
+            for (size_t u = 0; u < data.unread->size(); ++u) {
+              const auto& cur = (*data.unread)[u];
+              const auto& other = (*file.unread)[u];
+              if (cur.place != other.place || cur.name != other.name || cur.type != other.type) return false;
+              if (!cur.nullable && other.nullable) {
+                if (!merged_unread) {
+                  merged_unread = std::make_shared<UnreadColumns>(*data.unread);
+                  data.unread = merged_unread;
+                }
+                (*merged_unread)[u].nullable = true;
+              }
+            }
+          }
+        }
         for (size_t c = 0; c < data.schema.fields.size(); ++c) {
           auto& field = data.schema.fields[c];
           const auto& other = file.schema.fields[c];
@@ -1170,6 +1189,7 @@ struct BoundMetadata {
           field.type = std::move(*type);
           noted[c] = std::move(*length);
         }
+      }
       return true;
     };
     std::exception_ptr differs;
@@ -5908,8 +5928,9 @@ void RegisterExpandedParquet(Session& session, std::string name, std::vector<std
   if (expanded.empty()) throw EngineError(ErrorCode::Invalid, "RegisterParquet requires at least one path");
   EnableParquetSql(session);
   // First what can fail without harm. Once the name reads the new files, this must not throw.
-  const auto schema = OpenAndKeepParquet(session, expanded)->schema();
-  detail::CatalogAccess::RegisterFileEntry(session, "parquet", std::move(name), std::move(expanded), schema, false, primary_key);
+  const auto scan = OpenAndKeepParquet(session, expanded);
+  detail::CatalogAccess::RegisterFileEntry(session, "parquet", std::move(name), std::move(expanded), scan->schema(),
+                                           false, primary_key, scan->unread());
 }
 
 }  // namespace

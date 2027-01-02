@@ -234,6 +234,7 @@ struct UnreadColumn {
   bool is_struct;
   ErrorCode code = ErrorCode::NotImplemented;
   bool no_values = false;  // Its type has none, as that of a column of only None in PyArrow.
+  bool nullable = true;
   bool operator==(const UnreadColumn&) const = default;
 };
 using UnreadColumns = std::vector<UnreadColumn>;
