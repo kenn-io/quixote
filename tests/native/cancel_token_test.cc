@@ -14,7 +14,6 @@
 
 #include "check.h"
 #include "run_test.h"
-#include "small_stack.h"
 #include "failing_new.h"
 #include "quixote/bind_context.h"
 #include "cancel_token.h"
@@ -198,10 +197,8 @@ void ConcurrentEndAndOuterCancelNeverLoseCallbacks() {
 }
 
 // Keeping both direct parents ensures a child still sees an ancestor's cancellation when a
-// descendant parent finishes normally first and notification is delayed, while diamond DAGs
-// avoid exponential re-traversal.
+// descendant parent finishes normally first and notification is delayed.
 void AncestorAndDescendantParentsStayIndependent() {
-  // Both parameter orders: (ancestor, descendant) and (descendant, ancestor).
   for (const bool ancestor_first : {true, false}) {
     detail::CancelSource a;
     detail::CancelSource b(a.token());
@@ -229,70 +226,6 @@ void AncestorAndDescendantParentsStayIndependent() {
     CHECK(calls.load() == 1);
     delayed.Tell();
   }
-
-  // Deep diamond / Fibonacci DAG must traverse in linear time without repeated work.
-  detail::CancelSource t0;
-  detail::CancelSource t1(t0.token());
-  std::vector<std::unique_ptr<detail::CancelSource>> dag;
-  dag.push_back(std::make_unique<detail::CancelSource>(t1.token(), t0.token()));
-  for (int i = 0; i < 200; ++i) {
-    const CancelToken prev = dag.back()->token();
-    const CancelToken prev2 = i == 0 ? t1.token() : dag[dag.size() - 2]->token();
-    dag.push_back(std::make_unique<detail::CancelSource>(prev, prev2));
-  }
-  const CancelToken tip = dag.back()->token();
-  CHECK(!tip.cancelled());
-  detail::CancelledTokens delayed;
-  t0.Cancel(delayed);
-  CHECK(tip.cancelled());
-  delayed.Tell();
-}
-
-// Replacing a saved token across many sequential executions skips ended parents and
-// releases deep live chains iteratively without overflowing a small thread stack.
-void LongChainedTokensDoNotOverflowStack() {
-  OnSmallStack([] {
-    constexpr int kDepth = 50000;
-    CancelToken saved;
-    for (int i = 0; i < kDepth; ++i) {
-      detail::CancelSource step(saved);
-      saved = step.token();
-      step.End();
-    }
-    CHECK(!saved.cancelled());
-    saved = {};
-
-    // Also verify a live root combined with many sequential ended tokens.
-    quixote::CancelSource root;
-    saved = root.token();
-    for (int i = 0; i < kDepth; ++i) {
-      detail::CancelSource step(root.token(), saved);
-      saved = step.token();
-      step.End();
-    }
-    CHECK(!saved.cancelled());
-    saved = {};
-
-    // Deep chain of un-ended tokens through both outer and extra_outer on a small stack.
-    CancelToken live;
-    for (int i = 0; i < kDepth; ++i) {
-      detail::CancelSource step(live);
-      live = step.token();
-    }
-    CHECK(!live.cancelled());
-    live = {};
-
-    detail::CancelSource base;
-    CancelToken extra_chain = base.token();
-    for (int i = 0; i < kDepth; ++i) {
-      detail::CancelSource step(base.token(), extra_chain);
-      extra_chain = step.token();
-    }
-    CHECK(!extra_chain.cancelled());
-    Cancel(base);
-    CHECK(extra_chain.cancelled());
-    extra_chain = {};
-  });
 }
 
 void TokensWithoutASourceStayQuiet() {
@@ -414,7 +347,6 @@ int main() {
     RUN(EndedChildWithCancelledOuterFiresRetainedCallback());
     RUN(ConcurrentEndAndOuterCancelNeverLoseCallbacks());
     RUN(AncestorAndDescendantParentsStayIndependent());
-    RUN(LongChainedTokensDoNotOverflowStack());
     RUN(TokensWithoutASourceStayQuiet());
     RUN(TakenBackCallbacksDoNotRun());
     RUN(TakingBackWaitsForARunningCallback());

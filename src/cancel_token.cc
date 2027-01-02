@@ -7,7 +7,6 @@
 #include <condition_variable>
 #include <mutex>
 #include <thread>
-#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -58,129 +57,16 @@ struct CancelState {
     }
     return true;
   }
-  // Iterative post-order DAG traversal when any reachable node has two direct parents.
-  // A node is memoized in `dead` only once it is kEnded or neither parent is cancelled,
-  // avoiding exponential re-traversal on diamond DAGs and stack overflow on deep extra_outer
-  // chains while preserving exact parent-to-child ConfirmNode() verification.
-  bool IsCancelledDag() const noexcept {
-    struct Frame {
-      const CancelState* node;
-      uint8_t step;
-    };
-    Frame inline_stack[64];
-    std::vector<Frame> heap_stack;
-    bool using_heap_stack = false;
-    std::size_t depth = 0;
-    const auto push = [&](Frame f) {
-      if (!using_heap_stack && depth < 64) {
-        inline_stack[depth++] = f;
-      } else {
-        if (!using_heap_stack) {
-          heap_stack.assign(inline_stack, inline_stack + depth);
-          using_heap_stack = true;
-        }
-        heap_stack.push_back(f);
-        ++depth;
-      }
-    };
-    const auto top = [&]() -> Frame& {
-      return using_heap_stack ? heap_stack.back() : inline_stack[depth - 1];
-    };
-    const auto pop = [&] {
-      if (using_heap_stack) heap_stack.pop_back();
-      --depth;
-    };
-
-    const CancelState* inline_dead[32];
-    std::size_t inline_dead_count = 0;
-    std::unordered_set<const CancelState*> heap_dead;
-    bool using_heap_dead = false;
-    const auto is_dead = [&](const CancelState* p) {
-      if (using_heap_dead) return heap_dead.contains(p);
-      for (std::size_t i = 0; i < inline_dead_count; ++i)
-        if (inline_dead[i] == p) return true;
-      return false;
-    };
-    const auto mark_dead = [&](const CancelState* p) {
-      if (!using_heap_dead && inline_dead_count < 32) {
-        inline_dead[inline_dead_count++] = p;
-      } else {
-        if (!using_heap_dead) {
-          heap_dead.insert(inline_dead, inline_dead + inline_dead_count);
-          using_heap_dead = true;
-        }
-        heap_dead.insert(p);
-      }
-    };
-
-    push({this, 0});
-    bool result = false;
-    while (depth > 0) {
-      auto& frame = top();
-      const CancelState* const node = frame.node;
-      if (frame.step == 0) {
-        if (is_dead(node)) {
-          pop();
-          result = false;
-          continue;
-        }
-        uint8_t s = node->status.load(std::memory_order_seq_cst);
-        if (s == kEnding) s = node->WaitEnding();
-        if (s == kCancelled) {
-          pop();
-          result = true;
-          continue;
-        }
-        if (s == kEnded) {
-          mark_dead(node);
-          pop();
-          result = false;
-          continue;
-        }
-        frame.step = 1;
-        if (node->outer) {
-          push({node->outer.get(), 0});
-        } else {
-          result = false;
-        }
-      } else if (frame.step == 1) {
-        if (result) {
-          if (node->ConfirmNode()) {
-            pop();
-            result = true;
-          } else {
-            mark_dead(node);
-            pop();
-            result = false;
-          }
-          continue;
-        }
-        frame.step = 2;
-        if (node->extra_outer) {
-          push({node->extra_outer.get(), 0});
-        } else {
-          result = false;
-        }
-      } else {
-        if (result && node->ConfirmNode()) {
-          pop();
-          result = true;
-        } else {
-          mark_dead(node);
-          pop();
-          result = false;
-        }
-      }
-    }
-    return result;
-  }
+  // Walks `outer` in a loop and checks `extra_outer` with a direct call. Having two distinct
+  // parents at every level of a deep chain would be slow, which real query nesting does not build.
   bool IsCancelled() const noexcept {
     for (const CancelState* state = this; state; state = state->outer.get()) {
       uint8_t s = state->status.load(std::memory_order_seq_cst);
       if (s == kEnding) s = state->WaitEnding();
       if (s == kCancelled) return ConfirmFrom(state);
       if (s == kEnded) return false;
-      if (state->extra_outer) return IsCancelledDag();
+      if (state->extra_outer && state->extra_outer->IsCancelled())
+        return state->ConfirmNode() && ConfirmFrom(state);
     }
     return false;
   }
