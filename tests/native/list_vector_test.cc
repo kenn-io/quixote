@@ -1,0 +1,290 @@
+// SPDX-License-Identifier: MIT
+// Native tests for vector similarity, distance, inner product, and L2 norm on numeric lists:
+// layouts (sliced/offset columns, LargeList, selection vectors, scalar packed lists),
+// constant vs varying operands, Float32/Float64 edge cases, cancellation, and budget limits.
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <iostream>
+#include <memory>
+#include <span>
+#include <string>
+#include <vector>
+
+#include "batch.h"
+#include "check.h"
+#include "memory.h"
+#include "quixote/error.h"
+#include "quixote/query.h"
+#include "quixote/runtime.h"
+#include "quixote/sql.h"
+#include "run_test.h"
+
+using namespace quixote;
+
+namespace {
+
+std::shared_ptr<Runtime> MakeTestRuntime() {
+  RuntimeOptions opts;
+  opts.cpu_threads = 2;
+  opts.io_threads = 1;
+  opts.memory_limit = 256ULL << 20;
+  return Runtime::Make(opts);
+}
+
+Batch MakeFloat32ListBatch(const Type& list_type, const std::vector<std::vector<float>>& rows,
+                           const std::vector<bool>& valid_rows, uint64_t id_base = 0, uint64_t row_offset = 0) {
+  auto budget = std::make_shared<detail::QueryBudget>(std::make_shared<detail::MemoryLedger>(), 1ULL << 30);
+  const Schema schema{{{"id", Type::Int64, false}, {"v", list_type, true}}, {}};
+  const size_t n = rows.size();
+
+  std::vector<int64_t> ids(n);
+  for (size_t i = 0; i < n; ++i) ids[i] = static_cast<int64_t>(id_base + i);
+  detail::Column id_col;
+  id_col.values = detail::Buffer::Copy(budget, std::as_bytes(std::span(ids)));
+  id_col.offset = row_offset;
+
+  std::vector<float> flat;
+  std::vector<uint64_t> ends;
+  ends.reserve(n + 1);
+  ends.push_back(0);
+  bool has_nulls = false;
+  std::vector<uint8_t> validity((n + 7) / 8, 0);
+  for (size_t r = 0; r < n; ++r) {
+    if (valid_rows[r]) {
+      validity[r / 8] |= static_cast<uint8_t>(1u << (r % 8));
+      flat.insert(flat.end(), rows[r].begin(), rows[r].end());
+    } else {
+      has_nulls = true;
+    }
+    ends.push_back(flat.size());
+  }
+
+  detail::Column list_col;
+  list_col.offset = row_offset;
+  list_col.offset_width = static_cast<uint8_t>(list_type.offset_width());
+  if (list_col.offset_width == 8) {
+    list_col.offsets = detail::Buffer::Copy(budget, std::as_bytes(std::span(ends)));
+  } else {
+    std::vector<int32_t> ends32(ends.size());
+    for (size_t i = 0; i < ends.size(); ++i) ends32[i] = static_cast<int32_t>(ends[i]);
+    list_col.offsets = detail::Buffer::Copy(budget, std::as_bytes(std::span(ends32)));
+  }
+  if (has_nulls) list_col.validity = detail::Buffer::Copy(budget, std::as_bytes(std::span(validity)));
+  // Add a non-zero element child offset when row_offset > 0 to exercise nested offsets too.
+  const uint64_t elem_offset = row_offset ? 3 : 0;
+  std::vector<float> padded(elem_offset, -999.0f);
+  padded.insert(padded.end(), flat.begin(), flat.end());
+  list_col.children = detail::NestedColumns::Make(budget, list_type, flat.size(), [&](size_t) {
+    detail::Column elem;
+    elem.values = detail::Buffer::Copy(budget, std::as_bytes(std::span(padded)));
+    elem.offset = elem_offset;
+    return elem;
+  });
+
+  std::vector<detail::Column> cols;
+  cols.push_back(std::move(id_col));
+  cols.push_back(std::move(list_col));
+  return detail::MakeBatch(budget, schema, n - row_offset, cols);
+}
+
+std::vector<double> ReadDoubles(const Table& tbl, size_t col) {
+  std::vector<double> out;
+  const Type type = tbl.schema().fields[col].type;
+  for (const auto& batch : tbl.batches()) {
+    const auto cols = detail::Columns(batch);
+    for (uint64_t r = 0; r < batch.num_rows(); ++r) {
+      if (type == Type::Float32) {
+        float v;
+        std::memcpy(&v, cols[col].values.data() + (cols[col].offset + r) * sizeof(float), sizeof(float));
+        out.push_back(static_cast<double>(v));
+      } else {
+        double v;
+        std::memcpy(&v, cols[col].values.data() + (cols[col].offset + r) * sizeof(double), sizeof(double));
+        out.push_back(v);
+      }
+    }
+  }
+  return out;
+}
+
+void TestLayoutsAndLargeLists() {
+  auto rt = MakeTestRuntime();
+  Session s(rt, 64ULL << 20);
+
+  std::vector<std::vector<float>> vecs = {
+      {1.0f, 0.0f, 0.0f},
+      {0.6f, 0.8f, 0.0f},
+      {0.0f, 0.0f, 0.0f},
+      {-0.6f, -0.8f, 0.0f},
+      {3.0f, 4.0f, 0.0f},
+  };
+  std::vector<bool> valid = {true, true, false, true, true};
+
+  for (const Type& lt : {Type::List(Type::Float32), Type::LargeList(Type::Float32)}) {
+    // row_offset=1 (with child elem_offset=3) exercises non-zero list and child offsets.
+    Batch sliced = MakeFloat32ListBatch(lt, vecs, valid, /*id_base=*/0, /*row_offset=*/1);
+    s.RegisterTable("t", Table::FromBatches(sliced.schema(), {sliced}));
+
+    // Filter creates a non-trivial selection vector over the sliced batch.
+    const auto tbl = s.Sql(
+        "SELECT id, "
+        "list_cosine_similarity(v, [0.6, 0.8, 0.0]) AS cs_r, "
+        "list_cosine_similarity([0.6, 0.8, 0.0], v) AS cs_l, "
+        "list_cosine_distance(v, [0.6, 0.8, 0.0]) AS cd, "
+        "list_distance(v, [0.6, 0.8, 0.0]) AS dist, "
+        "list_norm(v) AS nrm "
+        "FROM t WHERE id <> 2 ORDER BY id").Collect();
+    const auto cs_r = ReadDoubles(tbl, 1);
+    const auto cs_l = ReadDoubles(tbl, 2);
+    const auto cd = ReadDoubles(tbl, 3);
+    const auto dist = ReadDoubles(tbl, 4);
+    const auto nrm = ReadDoubles(tbl, 5);
+    CHECK(cs_r.size() == 3);
+    CHECK(std::abs(cs_r[0] - 1.0) < 1e-6);
+    CHECK(std::abs(cs_l[0] - 1.0) < 1e-6);
+    CHECK(cd[0] == 0.0);
+    CHECK(std::abs(dist[0] - 0.0) < 1e-6);
+    CHECK(std::abs(nrm[0] - 1.0) < 1e-6);
+
+    CHECK(std::abs(cs_r[1] - (-1.0)) < 1e-6);
+    CHECK(std::abs(cd[1] - 2.0) < 1e-6);
+    CHECK(std::abs(cs_r[2] - 1.0) < 1e-6);
+    CHECK(cd[2] == 0.0);
+    CHECK(std::abs(nrm[2] - 5.0) < 1e-6);
+  }
+}
+
+void TestScalarFallbackAndCrossJoinBroadcast() {
+  auto rt = MakeTestRuntime();
+  Session s(rt, 64ULL << 20);
+
+  // 1-element ListPack hits ReadPlaces() with a scalar packed_fields[0] vector.
+  {
+    const auto tbl = s.Sql(
+        "SELECT list_inner_product(CAST([x] AS FLOAT[]), CAST([2.5] AS FLOAT[])) AS ip, "
+        "list_cosine_similarity(CAST([x] AS FLOAT[]), CAST([x] AS FLOAT[])) AS cs, "
+        "list_norm(CAST([x] AS FLOAT[])) AS n "
+        "FROM (VALUES (2.0), (-3.0)) AS t(x)").Collect();
+    const auto ip = ReadDoubles(tbl, 0);
+    const auto cs = ReadDoubles(tbl, 1);
+    const auto n = ReadDoubles(tbl, 2);
+    CHECK(ip.size() == 2);
+    CHECK(std::abs(ip[0] - 5.0) < 1e-6);
+    CHECK(std::abs(ip[1] - (-7.5)) < 1e-6);
+    CHECK(cs[0] == 1.0 && cs[1] == 1.0);
+    CHECK(std::abs(n[0] - 2.0) < 1e-6 && std::abs(n[1] - 3.0) < 1e-6);
+  }
+
+  // CROSS JOIN with a single query vector exercises CachedNormSq reuse across rows.
+  {
+    const auto tbl = s.Sql(
+        "WITH q AS (SELECT CAST([3, 4] AS DOUBLE[]) AS qv), "
+        "     d AS (SELECT x, CAST([x, x + 1] AS DOUBLE[]) AS dv FROM range(1, 5) AS r(x)) "
+        "SELECT d.x, list_cosine_similarity(d.dv, q.qv) AS cs, list_cosine_distance(d.dv, q.qv) AS cd "
+        "FROM d, q ORDER BY d.x").Collect();
+    const auto cs = ReadDoubles(tbl, 1);
+    const auto cd = ReadDoubles(tbl, 2);
+    CHECK(cs.size() == 4);
+    // Row x=3 has dv=[3,4] == qv=[3,4] -> cs == 1.0, cd == 0.0
+    CHECK(cs[2] == 1.0);
+    CHECK(cd[2] == 0.0);
+    for (size_t i = 0; i < 4; ++i) CHECK(std::abs((cs[i] + cd[i]) - 1.0) < 1e-12);
+  }
+}
+
+void TestSignbitAndClamping() {
+  auto rt = MakeTestRuntime();
+  Session s(rt, 64ULL << 20);
+
+  // list_negative_inner_product([], []) returns -0.0 in both FLOAT and DOUBLE (matching DuckDB).
+  const auto tbl = s.Sql(
+      "SELECT list_negative_inner_product(CAST([] AS FLOAT[]), CAST([] AS FLOAT[])) AS nf, "
+      "list_negative_inner_product(CAST([] AS DOUBLE[]), CAST([] AS DOUBLE[])) AS nd").Collect();
+  const auto nf = ReadDoubles(tbl, 0);
+  const auto nd = ReadDoubles(tbl, 1);
+  CHECK(nf[0] == 0.0 && std::signbit(nf[0]));
+  CHECK(nd[0] == 0.0 && std::signbit(nd[0]));
+
+  // Identical 384-d float vectors clamp cleanly to sim=1.0 and dist=0.0 (never negative cosine distance).
+  constexpr size_t kDim = 384;
+  std::vector<std::vector<float>> rows(16, std::vector<float>(kDim));
+  for (size_t r = 0; r < rows.size(); ++r) {
+    for (size_t d = 0; d < kDim; ++d) {
+      rows[r][d] = static_cast<float>(std::sin(static_cast<double>(r * 131 + d * 17 + 1)));
+    }
+  }
+  Batch batch = MakeFloat32ListBatch(Type::List(Type::Float32), rows, std::vector<bool>(rows.size(), true));
+  s.RegisterTable("emb", Table::FromBatches(batch.schema(), {batch}));
+  const auto same = s.Sql(
+      "SELECT list_cosine_similarity(v, v) AS sim, list_cosine_distance(v, v) AS dist FROM emb").Collect();
+  const auto sims = ReadDoubles(same, 0);
+  const auto dists = ReadDoubles(same, 1);
+  CHECK(sims.size() == rows.size());
+  for (size_t i = 0; i < rows.size(); ++i) {
+    CHECK(sims[i] == 1.0);
+    CHECK(dists[i] == 0.0 && !std::signbit(dists[i]));
+  }
+}
+
+void TestConstantQueryVectorDoesNotBlowMemoryBudget() {
+  auto rt = MakeTestRuntime();
+  Session s(rt, 64ULL << 20);
+
+  // Build 20,000 rows of 384-d FLOAT[] embeddings across 10 batches of 2,000 rows.
+  // Evaluating the 384-float query literal once uses ~1.5 KiB instead of gathering 2,000 copies per batch.
+  constexpr size_t kDim = 384;
+  constexpr size_t kBatchRows = 2000;
+  constexpr size_t kBatches = 10;
+  std::vector<Batch> batches;
+  batches.reserve(kBatches);
+  for (size_t b = 0; b < kBatches; ++b) {
+    std::vector<std::vector<float>> rows(kBatchRows, std::vector<float>(kDim));
+    for (size_t r = 0; r < kBatchRows; ++r) {
+      const float base = static_cast<float>((b * kBatchRows + r) % 97) * 0.01f;
+      for (size_t d = 0; d < kDim; ++d) rows[r][d] = base + static_cast<float>(d % 7) * 0.1f;
+    }
+    batches.push_back(
+        MakeFloat32ListBatch(Type::List(Type::Float32), rows, std::vector<bool>(kBatchRows, true), b * kBatchRows));
+  }
+  const Schema docs_schema = batches[0].schema();
+  s.RegisterTable("docs", Table::FromBatches(docs_schema, std::move(batches)));
+
+  std::string lit = "[";
+  for (size_t d = 0; d < kDim; ++d) {
+    if (d) lit += ",";
+    lit += (d % 2 == 0) ? "0.5" : "-0.25";
+  }
+  lit += "]";
+
+  const auto top = s.Sql(
+      "SELECT id, list_cosine_similarity(v, " + lit + ") AS score "
+      "FROM docs ORDER BY score DESC NULLS LAST, id LIMIT 10")
+                       .Collect({.memory_limit = 8ULL << 20});
+  CHECK(top.num_rows() == 10);
+}
+
+void TestCancellationOnLargeList() {
+  auto rt = MakeTestRuntime();
+  Session s(rt, 128ULL << 20);
+
+  auto stream = s.Sql("SELECT list_norm(range(100000))").Stream();
+  s.Cancel();
+  bool cancelled = false;
+  try {
+    while (stream.Next()) {}
+  } catch (const EngineError& e) {
+    cancelled = (e.code() == ErrorCode::Cancelled);
+  }
+  CHECK(cancelled);
+}
+
+}  // namespace
+
+int main() {
+  RUN(TestLayoutsAndLargeLists());
+  RUN(TestScalarFallbackAndCrossJoinBroadcast());
+  RUN(TestSignbitAndClamping());
+  RUN(TestConstantQueryVectorDoesNotBlowMemoryBudget());
+  RUN(TestCancellationOnLargeList());
+}

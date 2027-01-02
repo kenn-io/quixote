@@ -1,0 +1,207 @@
+# Vector similarity, distance, inner product, and L2 norm over numeric lists.
+
+statement ok
+CREATE TABLE vecs AS
+SELECT * FROM (VALUES
+  (1, CAST([3, 4] AS DOUBLE[]),       CAST([4, 3] AS DOUBLE[]),       CAST([3, 4] AS FLOAT[]),       CAST([4, 3] AS FLOAT[])),
+  (2, CAST([1, 2, 3] AS DOUBLE[]),    CAST([1, 2, 3] AS DOUBLE[]),    CAST([1, 2, 3] AS FLOAT[]),    CAST([1, 2, 3] AS FLOAT[])),
+  (3, CAST([1, 2, 3] AS DOUBLE[]),    CAST([-1, -2, -3] AS DOUBLE[]), CAST([1, 2, 3] AS FLOAT[]),    CAST([-1, -2, -3] AS FLOAT[])),
+  (4, CAST([] AS DOUBLE[]),           CAST([] AS DOUBLE[]),           CAST([] AS FLOAT[]),           CAST([] AS FLOAT[])),
+  (5, CAST([0, 0] AS DOUBLE[]),       CAST([3, 4] AS DOUBLE[]),       CAST([0, 0] AS FLOAT[]),       CAST([3, 4] AS FLOAT[])),
+  (6, CAST([0, 0] AS DOUBLE[]),       CAST([0, 0] AS DOUBLE[]),       CAST([0, 0] AS FLOAT[]),       CAST([0, 0] AS FLOAT[])),
+  (7, NULL,                           CAST([1, 2] AS DOUBLE[]),       NULL,                          CAST([1, 2] AS FLOAT[])),
+  (8, CAST([1, 2] AS DOUBLE[]),       NULL,                           CAST([1, 2] AS FLOAT[]),       NULL)
+) AS v(id, da, db, fa, fb)
+
+query
+SELECT id,
+       list_inner_product(da, db) AS ip,
+       list_negative_inner_product(da, db) AS nip,
+       round(list_cosine_similarity(da, db), 6) AS cos_sim,
+       round(list_cosine_distance(da, db), 6) AS cos_dist,
+       round(list_distance(da, db), 6) AS dist,
+       round(list_norm(da), 6) AS nrm
+FROM vecs
+ORDER BY id
+----
+id int64  ip float64  nip float64  cos_sim float64  cos_dist float64  dist float64  nrm float64
+1         24.0        -24.0        0.96             0.04              1.414214      5.0
+2         14.0        -14.0        1.0              0.0               0.0           3.741657
+3         -14.0       14.0         -1.0             2.0               7.483315      3.741657
+4         0.0         -0.0         NULL             NULL              0.0           0.0
+5         0.0         -0.0         nan              nan               5.0           0.0
+6         0.0         -0.0         nan              nan               0.0           0.0
+7         NULL        NULL         NULL             NULL              NULL          NULL
+8         NULL        NULL         NULL             NULL              NULL          2.236068
+
+# FLOAT[] inputs keep FLOAT output precision.
+query
+SELECT id,
+       typeof(list_inner_product(fa, fb)) AS t_ip,
+       typeof(list_negative_inner_product(fa, fb)) AS t_nip,
+       typeof(list_cosine_similarity(fa, fb)) AS t_cs,
+       typeof(list_cosine_distance(fa, fb)) AS t_cd,
+       typeof(list_distance(fa, fb)) AS t_d,
+       typeof(list_norm(fa)) AS t_n,
+       list_inner_product(fa, fb) AS ip,
+       list_negative_inner_product(fa, fb) AS nip
+FROM vecs
+WHERE id IN (1, 2, 4, 7)
+ORDER BY id
+----
+id int64  t_ip utf8  t_nip utf8  t_cs utf8  t_cd utf8  t_d utf8  t_n utf8  ip float32  nip float32
+1         FLOAT      FLOAT       FLOAT      FLOAT      FLOAT     FLOAT     24.0        -24.0
+2         FLOAT      FLOAT       FLOAT      FLOAT      FLOAT     FLOAT     14.0        -14.0
+4         FLOAT      FLOAT       FLOAT      FLOAT      FLOAT     FLOAT     0.0         -0.0
+7         FLOAT      FLOAT       FLOAT      FLOAT      FLOAT     FLOAT     NULL        NULL
+
+# All DuckDB list_* / array_* and dot_product aliases work on LISTs.
+query
+SELECT list_dot_product([3, 4], [4, 3]) AS a,
+       array_inner_product([3, 4], [4, 3]) AS b,
+       array_dot_product([3, 4], [4, 3]) AS c,
+       list_negative_dot_product([3, 4], [4, 3]) AS d,
+       array_negative_inner_product([3, 4], [4, 3]) AS e,
+       array_negative_dot_product([3, 4], [4, 3]) AS f,
+       round(array_cosine_similarity([3, 4], [4, 3]), 6) AS g,
+       round(array_cosine_distance([3, 4], [4, 3]), 6) AS h,
+       round(array_distance([3, 4], [4, 3]), 6) AS i,
+       array_norm([3, 4]) AS j
+----
+a float64  b float64  c float64  d float64  e float64  f float64  g float64  h float64  i float64  j float64
+24.0       24.0       24.0       -24.0      -24.0      -24.0      0.96       0.04       1.414214   5.0
+
+# Type resolution matches DuckDB (FLOAT[] stays FLOAT alongside INT/DECIMAL/empty/NULL literals; DOUBLE[] promotes to DOUBLE).
+query
+SELECT typeof(list_inner_product([3, 4], [4, 3])) AS ints,
+       typeof(list_inner_product([3.0, 4.0], [4.0, 3.0])) AS decs,
+       typeof(list_inner_product(CAST([3, 4] AS FLOAT[]), [4, 3])) AS float_int,
+       typeof(list_inner_product(CAST([3, 4] AS FLOAT[]), [0.6, 0.8])) AS float_dec,
+       typeof(list_inner_product(CAST([3, 4] AS FLOAT[]), CAST([4, 3] AS DOUBLE[]))) AS float_double,
+       typeof(list_inner_product(CAST([] AS FLOAT[]), [])) AS float_empty,
+       typeof(list_inner_product(CAST([3, 4] AS FLOAT[]), NULL)) AS float_null,
+       typeof(list_inner_product([], [])) AS empty_both,
+       typeof(list_inner_product(NULL, NULL)) AS null_both,
+       typeof(list_norm([3, 4])) AS norm_int,
+       typeof(list_norm(CAST([3, 4] AS FLOAT[]))) AS norm_float,
+       typeof(list_norm(NULL)) AS norm_null
+----
+ints utf8  decs utf8  float_int utf8  float_dec utf8  float_double utf8  float_empty utf8  float_null utf8  empty_both utf8  null_both utf8  norm_int utf8  norm_float utf8  norm_null utf8
+DOUBLE     DOUBLE     FLOAT           FLOAT           DOUBLE             FLOAT             FLOAT            DOUBLE           DOUBLE          DOUBLE         FLOAT            DOUBLE
+
+# Two untyped NULLs return NULL::DOUBLE, and a NULL list short-circuits NULL elements on the other side.
+query
+SELECT list_inner_product(NULL, NULL) AS nn,
+       list_cosine_similarity(NULL, [1, NULL]) AS n_bad_r,
+       list_distance([1, NULL], NULL) AS n_bad_l,
+       list_norm(NULL) AS n_norm
+----
+nn float64  n_bad_r float64  n_bad_l float64  n_norm float64
+NULL        NULL             NULL             NULL
+
+# Extreme finite scales do not produce bogus NaN in cosine similarity, while NaN/Inf still yield NaN.
+query
+SELECT list_cosine_similarity(CAST([1e200, 1e200] AS DOUBLE[]), CAST([1e200, 1e200] AS DOUBLE[])) AS big_d,
+       list_cosine_similarity(CAST([1e-200, 1e-200] AS DOUBLE[]), CAST([1e-200, 1e-200] AS DOUBLE[])) AS tiny_d,
+       list_cosine_similarity(CAST([1e20, 1e20] AS FLOAT[]), CAST([1e20, 1e20] AS FLOAT[])) AS big_f,
+       list_cosine_similarity(CAST([1e-25, 1e-25] AS FLOAT[]), CAST([1e-25, 1e-25] AS FLOAT[])) AS tiny_f,
+       list_cosine_similarity(CAST([1, 'nan'::DOUBLE] AS DOUBLE[]), CAST([1, 2] AS DOUBLE[])) AS nan_cos,
+       list_cosine_similarity(CAST([1, 'inf'::DOUBLE] AS DOUBLE[]), CAST([1, 2] AS DOUBLE[])) AS inf_cos
+----
+big_d float64  tiny_d float64  big_f float32  tiny_f float32  nan_cos float64  inf_cos float64
+1.0            1.0             1.0            1.0             nan              nan
+
+# Motivating embedding-ranking query with metadata filter and constant query vector literal.
+statement ok
+CREATE TABLE docs AS
+SELECT * FROM (VALUES
+  (1, 'en', CAST([0.6, 0.8, 0.0] AS FLOAT[])),
+  (2, 'en', CAST([0.0, 1.0, 0.0] AS FLOAT[])),
+  (3, 'fr', CAST([0.6, 0.8, 0.0] AS FLOAT[])),
+  (4, 'en', CAST([-0.6, -0.8, 0.0] AS FLOAT[])),
+  (5, 'en', NULL),
+  (6, 'en', CAST([1.0, 0.0, 0.0] AS FLOAT[]))
+) AS d(id, language, embedding)
+
+query
+SELECT id, round(CAST(list_cosine_similarity(embedding, [0.6, 0.8, 0.0]) AS DOUBLE), 4) AS score
+FROM docs
+WHERE language = 'en'
+ORDER BY score DESC NULLS LAST, id
+LIMIT 4
+----
+id int64  score float64
+1         1.0
+2         0.8
+6         0.6
+4         -1.0
+
+# Rows filtered out or skipped by CASE WHEN do not trigger unequal-length or NULL-element errors.
+statement ok
+CREATE TABLE mixed_rows AS
+SELECT * FROM (VALUES
+  (1, [3, 4], [4, 3]),
+  (2, [1, 2], [1, 2, 3]),
+  (3, [1, NULL], [1, 2])
+) AS m(id, a, b)
+
+query
+SELECT id, CASE WHEN id = 1 THEN list_inner_product(a, b) ELSE -1.0 END AS v
+FROM mixed_rows
+ORDER BY id
+----
+id int64  v float64
+1         24.0
+2         -1.0
+3         -1.0
+
+# Error cases: unequal lengths, NULL elements, non-numeric lists, wrong arity.
+statement error Invalid
+SELECT list_inner_product([1, 2], [1, 2, 3])
+----
+list_inner_product: list dimensions must be equal, got left length '2' and right length '3'
+
+statement error Invalid
+SELECT list_distance([1, 2], [])
+----
+list_distance: list dimensions must be equal, got left length '2' and right length '0'
+
+statement error Invalid
+SELECT list_cosine_similarity([1, NULL], [1, 2])
+----
+list_cosine_similarity: left argument cannot contain NULL values
+
+statement error Invalid
+SELECT list_inner_product([1, 2], [1, NULL])
+----
+list_inner_product: right argument cannot contain NULL values
+
+statement error Invalid
+SELECT list_norm([1, NULL, 3])
+----
+list_norm: argument cannot contain NULL values
+
+statement error Type
+SELECT list_inner_product(['a', 'b'], ['c', 'd'])
+----
+requires a list of numbers
+
+statement error Type
+SELECT list_norm([true, false])
+----
+requires a list of numbers
+
+statement error Type
+SELECT list_distance(1, [1])
+----
+requires a list
+
+statement error Invalid
+SELECT list_inner_product([1, 2])
+----
+requires 2 lists
+
+statement error Invalid
+SELECT list_norm([1, 2], [3, 4])
+----
+requires 1 list

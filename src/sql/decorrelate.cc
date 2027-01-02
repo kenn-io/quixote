@@ -1283,6 +1283,7 @@ bool IsFoldableScalar(const detail::ExprNode& n, size_t& seen, int64_t own = INT
     case Op::ListOrder:
     case Op::ListFlatten:
     case Op::ListMeet:
+    case Op::ListVector:
     case Op::ListZip:
     case Op::StructPack:
     case Op::Add:
@@ -3742,6 +3743,68 @@ std::optional<BoundVal> BindListOrder(PlannerState& st, const std::string& fn, c
   return BoundVal{std::move(ordered), list.type, false, nullptr, {}, list.has_param, list.untyped_parts};
 }
 
+// Vector inner product, distance, cosine similarity/distance, and L2 norm on numeric lists.
+std::optional<BoundVal> BindListVector(PlannerState& st, const std::string& fn, const ExprAst& ast,
+                                       const std::vector<ColumnRef>& cols, GroupEnv* group_env,
+                                       std::vector<WindowBinding>* windows) {
+  const auto match = [&](std::string_view suffix) {
+    return (fn.starts_with("list_") && fn.substr(5) == suffix) ||
+           (fn.starts_with("array_") && fn.substr(6) == suffix);
+  };
+  std::optional<detail::ListVectorOp> op;
+  if (match("inner_product") || match("dot_product")) op = detail::kVecInnerProduct;
+  else if (match("negative_inner_product") || match("negative_dot_product")) op = detail::kVecNegativeInnerProduct;
+  else if (match("cosine_similarity")) op = detail::kVecCosineSimilarity;
+  else if (match("cosine_distance")) op = detail::kVecCosineDistance;
+  else if (match("distance")) op = detail::kVecDistance;
+  else if (match("norm")) op = detail::kVecNorm;
+  if (!op) return std::nullopt;
+
+  const bool unary = (*op == detail::kVecNorm);
+  const size_t expected = unary ? 1 : 2;
+  if (ast.args.size() != expected) {
+    Fail(ast.pos, fn + (unary ? " requires 1 list" : " requires 2 lists"));
+  }
+
+  std::vector<BoundVal> lists;
+  lists.reserve(expected);
+  bool has_double = false;
+  bool has_float = false;
+  bool has_param = false;
+  for (size_t i = 0; i < expected; ++i) {
+    auto arg = BindExpr(st, ast.args[i], cols, group_env, windows);
+    has_param = has_param || arg.has_param;
+    if (!arg.is_untyped_null) {
+      if (!arg.type.is_list()) Fail(ast.args[i].pos, fn + " requires a list, got " + arg.type.ToString(), ErrorCode::Type);
+      const bool open_elem = HasNoType(PartOf(arg.untyped_parts, ""));
+      if (!open_elem) {
+        const auto& item = arg.type.value_field().type;
+        if (!IsNumeric(item)) Fail(ast.args[i].pos, fn + " requires a list of numbers, got " + arg.type.ToString(), ErrorCode::Type);
+        if (item == Type::Float64) has_double = true;
+        else if (item == Type::Float32) has_float = true;
+      }
+    }
+    lists.push_back(std::move(arg));
+  }
+
+  // Matches DuckDB: FLOAT[] stays FLOAT (including with integer/decimal/empty/NULL literals),
+  // DOUBLE[] promotes to DOUBLE, and integer/decimal/empty/NULL-only calls use DOUBLE.
+  const Type target = has_double ? Type::Float64 : has_float ? Type::Float32 : Type::Float64;
+  for (size_t i = 0; i < expected; ++i) {
+    const auto pos = ast.args[i].pos;
+    if (lists[i].is_untyped_null) {
+      lists[i] = CoerceTo(st, std::move(lists[i]), Type::List(target), pos);
+    } else if (HasNoType(PartOf(lists[i].untyped_parts, "")) || lists[i].type.value_field().type != target) {
+      const Type dst = lists[i].type.offset_width() == 8 ? Type::LargeList(target) : Type::List(target);
+      lists[i] = CastTo(st, std::move(lists[i]), dst, pos, false);
+    }
+  }
+
+  auto expr = unary ? detail::ExprAccess::ListVector(std::move(lists[0].expr), *op)
+                    : detail::ExprAccess::ListVector(std::move(lists[0].expr), std::move(lists[1].expr), *op);
+  return BoundVal{std::move(expr), target, false, nullptr, {}, has_param};
+}
+
 // list_zip(a, b, ...): the first elements of all lists in one struct, then the second ones, and so on.
 BoundVal BindListZip(PlannerState& st, const std::string& fn, const ExprAst& ast, const std::vector<ColumnRef>& cols,
                      GroupEnv* group_env, std::vector<WindowBinding>* windows) {
@@ -5371,6 +5434,7 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
       if (auto series = BindSeriesList(st, fn, ast, cols, group_env, windows)) return std::move(*series);
       if (auto value = BindListAggregate(st, fn, ast, cols, group_env, windows)) return std::move(*value);
       if (auto value = BindListOrder(st, fn, ast, cols, group_env, windows)) return std::move(*value);
+      if (auto value = BindListVector(st, fn, ast, cols, group_env, windows)) return std::move(*value);
       if (fn == "list_zip" || fn == "array_zip") return BindListZip(st, fn, ast, cols, group_env, windows);
       if (fn == "list_concat" || fn == "list_cat" || fn == "array_concat" || fn == "array_cat") return [&]() QUIXOTE_OWN_FRAME -> BoundVal {
         if (ast.args.empty()) Fail(ast.pos, fn + " requires at least 1 argument");

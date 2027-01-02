@@ -6,6 +6,7 @@
 #include "list_join.h"
 #include "list_order.h"
 #include "list_reduce.h"
+#include "list_vector.h"
 #include "nested_text.h"
 #include "list_search.h"
 #include "list_series.h"
@@ -298,6 +299,7 @@ void ThrowFailure(KernelScratch& scratch, const BoundExpr& expr, std::span<const
     // Without a single cause, as when two operands that are both used fail, name the first.
     if (!first) {
       if (failed->op == Op::MapPack) ThrowAt(*place, ErrorCode::Invalid, MapFailure(scratch, *failed, batch, begin, count, row));
+      if (failed->op == Op::ListVector) ThrowAt(*place, ErrorCode::Invalid, ListVectorFailure(scratch, *failed, batch, begin, count, row));
       const bool too_long = failed->op == Op::Concat || failed->op == Op::Replace || failed->op == Op::FormatNested || (failed->op == Op::ListReduce && failed->type.has_byte_offsets());
       ThrowAt(*place, too_long ? ErrorCode::ResourceLimit : ErrorCode::Invalid, FailureMessage(*failed));
     }
@@ -641,6 +643,7 @@ Vector Compute(KernelScratch& scratch, const BoundExpr& expr, std::span<const Co
   if (expr.op == Op::ListOrder) return OrderLists(scratch, slot, expr, batch, begin, count, selection);
   if (expr.op == Op::ListFlatten) return FlattenLists(scratch, slot, expr, batch, begin, count, selection);
   if (expr.op == Op::ListMeet) return MeetLists(scratch, slot, expr, batch, begin, count, selection);
+  if (expr.op == Op::ListVector) return ComputeListVector(scratch, slot, expr, batch, begin, count, selection);
   if (expr.op == Op::ListZip) return ZipLists(scratch, slot, expr, batch, begin, count, selection);
   // A map is stored as the list of its entries.
   if (expr.op == Op::MapEntries) return Evaluate(scratch, *expr.left, batch, begin, count, selection);

@@ -113,7 +113,7 @@ add_library(quixote_core STATIC src/error.cc src/value.cc src/stack_guard.cc src
   src/timeseries/asof_spill.cc src/kernels_ext.cc src/number_ops.cc src/expr_ops.cc src/expression_reuse.cc src/regex_engine.cc src/string_ops.cc src/utf8_check.cc src/grouping.cc src/distinct_group.cc src/distinct_parts.cc src/group_hash.cc src/group_choice.cc src/radix_group.cc
   src/digest.cc src/one_row.cc src/build_range.cc
   src/iterate.cc src/date_ops.cc src/time_zone.cc src/date_lanes.cc src/format_ops.cc src/text_lengths.cc src/math_ops.cc src/range_selection.cc src/simd_filter.cc src/selection.cc src/decimal_reduce.cc src/decimal_lanes.cc
-  src/cast_text.cc src/host_aggregate.cc src/host_function.cc src/flat_lists.cc src/list_apply.cc src/list_join.cc src/list_order.cc src/list_reduce.cc src/list_search.cc src/list_series.cc src/list_unnest.cc src/map_pack.cc src/nested_text.cc src/active_statement.cc src/cancel_token.cc
+  src/cast_text.cc src/host_aggregate.cc src/host_function.cc src/flat_lists.cc src/list_apply.cc src/list_join.cc src/list_order.cc src/list_reduce.cc src/list_vector.cc src/list_search.cc src/list_series.cc src/list_unnest.cc src/map_pack.cc src/nested_text.cc src/active_statement.cc src/cancel_token.cc
   src/conditional_ops.cc src/filtered_collect.cc src/page_heap.cc src/masked_projection.cc src/masked_reduce.cc
   src/column_range.cc
   src/sql/catalog.cc src/sql/types.cc src/sql/parser.cc src/sql/cardinality.cc src/sql/join_order.cc
@@ -1872,6 +1872,11 @@ if(BUILD_TESTING)
   target_link_libraries(list_reduce_test PRIVATE Quixote::core)
   add_test(NAME list_reduce COMMAND list_reduce_test)
   set_tests_properties(list_reduce PROPERTIES LABELS core TIMEOUT 60)
+  add_executable(list_vector_test tests/native/list_vector_test.cc)
+  target_include_directories(list_vector_test PRIVATE src tests/support)
+  target_link_libraries(list_vector_test PRIVATE Quixote::core)
+  add_test(NAME list_vector COMMAND list_vector_test)
+  set_tests_properties(list_vector PROPERTIES LABELS core TIMEOUT 60)
   add_executable(nested_moves_test tests/native/nested_moves_test.cc)
   target_include_directories(nested_moves_test PRIVATE src tests/support)
   target_link_libraries(nested_moves_test PRIVATE Quixote::core)
