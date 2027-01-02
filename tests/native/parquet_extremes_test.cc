@@ -8,6 +8,7 @@
 
 #include "parquet_answers.h"
 #include "parquet_field_ids.h"
+#include "parquet/file.h"
 #include "parquet_kinds.h"
 #include "quixote/sql.h"
 #include "run_test.h"
@@ -231,6 +232,29 @@ void OnlyActualExtremesCount() {
       CHECK((asked.pages == 0) == (counts && (std::string_view(name)[0] != 'U' || marks)));
     }
   }
+}
+
+// Two row groups with the keys from 1 to 4 and from 3 to 6 are not in order as a whole, and with 5 to 8 in the second one they are. That
+// goes by the extremes, whichever fields name them. Bounds that can be wider say nothing.
+void OverlappingRowGroupsShow() {
+  const auto stored = [](int64_t value) { return Raw(value); };
+  const auto type = std::ranges::find(Kinds(), std::string("BIGINT"), &Kind::name)->type;
+  enum class Fields { Old, Both, Now };
+  for (const int64_t second : {3, 5})
+    for (const auto fields : {Fields::Old, Fields::Both, Fields::Now}) {
+      std::vector<std::optional<std::string>> values;
+      for (const int64_t first : {int64_t{1}, second}) for (int64_t key = first; key < first + 4; ++key) values.push_back(stored(key));
+      const auto file = WithStatistics(MakeFile({{type, values, Coding::Plain, 0, true}}, {.group_rows = 4}), [&](format::Statistics& statistics) {
+        const auto low = statistics.min_value, high = statistics.max_value;
+        statistics = {};
+        if (fields != Fields::Now) statistics.__set_min(low), statistics.__set_max(high);
+        if (fields != Fields::Old) statistics.__set_min_value(low), statistics.__set_max_value(high);
+      });
+      const auto ledger = std::make_shared<detail::MemoryLedger>();
+      const auto plan = detail::parquet_scan::MakeScan(std::make_shared<detail::parquet_scan::HostFile>(InMemory(file, "keys").file, CancelToken{}), ledger);
+      const auto scan = plan->Open(std::make_shared<detail::QueryBudget>(ledger, 16 << 20), {.outputs = {0}}, 2, {});
+      CHECK(scan->IsOutOfOrder(0) == (second == 3 && fields != Fields::Now));
+    }
 }
 
 // Another file has the column in a type with a sign. The numbers of this one are still read without, and so are its old bounds, which
@@ -726,6 +750,7 @@ int main() {
   RUN(OtherQueries());
   RUN(ConvertedColumns());
   RUN(OnlyActualExtremesCount());
+  RUN(OverlappingRowGroupsShow());
   RUN(OldBoundsOfUnsignedNumbersInAWiderColumn());
   RUN(FloatsNeedAProof());
   RUN(FloatsUnderAFilterAndInDamagedFiles());

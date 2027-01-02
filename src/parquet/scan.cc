@@ -777,6 +777,7 @@ class State final : public ScanState {
   State(const Plan& plan, std::shared_ptr<QueryBudget> budget,
         const ScanProjection& projection, std::size_t contexts, std::span<const ScanKeyFilter> keys);
   ScanResult Next(QueryState&, std::size_t, uint64_t max_rows, ScanWork&) override;
+  bool IsOutOfOrder(size_t) const override;
   std::optional<uint64_t> NextOrdinal(std::size_t) const override;
   std::optional<uint64_t> WaitsForRow(std::size_t, uint64_t, std::size_t) const override;
   std::optional<std::span<const Column>> BorrowOutput(std::size_t, uint32_t) override;
@@ -2815,6 +2816,23 @@ bool MatchesKeys(const FileLayout& layout, const RowGroup& group, std::span<cons
         (bounds && !binding.filter->MayMatchRange(bounds->first, bounds->second))) return false;
   }
   return true;
+}
+
+bool State::IsOutOfOrder(size_t column) const {
+  const auto type = plan_.schema().fields[column].type;
+  if (plan_.positions || type.is_unsigned_integer() || !(type.integer_bits() || type.is_date() || type.has_unit())) return false;
+  std::optional<Int128> previous;
+  for (const auto& group : plan_.metadata.groups) {
+    const auto& layout = plan_.Layout(group);
+    const auto& stats = group.Column(column);
+    // A bound that is not a key can only reach too far.
+    const auto bounds = ExtremeNumbers(stats, layout.encodings[column], type);
+    // Of several sorted files a condition can leave one.
+    if (!bounds || !MayMatch(layout, group, selected_, predicates_)) continue;
+    if (previous && bounds->first < *previous) return true;
+    previous = bounds->second;
+  }
+  return false;
 }
 
 // The positions to fetch that lie in these rows of a group.

@@ -1050,6 +1050,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       near_ = filtered_ && (output_->may_stop & OutputState::kLimit) && output_->ordered_output && !plan_->aggregate && !plan_->single_row;
       if (host) scan_->SetOwner(*this);
       if (output_->reader_counts) scan_->ShareCounts(output_->reader_counts);
+      if (plan_->keys.size() == 1 && plan_->keys.front()->op == Op::Column) scan_key_ = projection.outputs[plan_->keys.front()->column];
       if (SumPredicate() && !projection.filtering && !filters && plan_->keys.front()->op == Op::Column) {
         const auto key = projection.outputs[plan_->keys.front()->column];
         const auto& value = *plan_->values.front()->left;
@@ -1228,6 +1229,57 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
                                 RadixGroupState::TableLimit(*plan_, contexts, LastCacheBytes(contexts), memory));
   }
 
+  size_t GroupsForPartitions() const {
+    const size_t set = PartitionedGroupingActivationGroups().load(std::memory_order_relaxed);
+    return set ? set : partition_limit_;
+  }
+
+  // Groups whose keys came in order need no lookup, and no merge if the next context goes on where this one ends.
+  static bool InOrder(const GroupState& groups) { return !groups.KeyRanges().empty() || !groups.OrderedKeys().empty(); }
+
+  // Whether keys that each context meets in order are not in order over the whole input, as with several sorted files. Then the groups
+  // of all contexts have to be merged after all, and until then nearly every row is a group of its own. The row groups of a file tell
+  // it, and a few keys of a table in memory. Of other inputs nobody knows it. Call it without the lock: whoever asks first looks at
+  // all of that. Until it has, the others hear that nobody knows. If any groups will do, there is no need to divide them.
+  bool OutOfOrder() {
+    auto known = Known::Nothing;
+    if (Page() || !out_of_order_.compare_exchange_strong(known, Known::Asked, std::memory_order_relaxed)) return known == Known::Yes;
+    const bool out = plan_->keys.size() == 1 && plan_->keys.front()->op == Op::Column &&
+        (scan_key_ ? scan_->IsOutOfOrder(*scan_key_) : input_->table && OutOfOrder(*input_->table, *plan_, resource_.get()));
+    out_of_order_.store(out ? Known::Yes : Known::No, std::memory_order_relaxed);
+    return out;
+  }
+  static bool OutOfOrder(const Table& table, const BoundPlan& plan, std::pmr::memory_resource* memory) try {
+    const auto& key = *plan.keys.front();
+    if (key.type.is_unsigned_integer() ||
+        !std::ranges::all_of(plan.predicates, [](const auto& e) { return IsNonThrowingScanExpr(*e, Overflow::Fails); })) return false;
+    KernelScratch scratch(memory);
+    std::pmr::vector<uint32_t> kept(memory);
+    const uint64_t step = std::max<uint64_t>(1, table.num_rows() / 512);
+    std::optional<int64_t> previous;
+    uint64_t begin = 0, next = 0;
+    for (const auto& batch : table.batches()) {
+      if (const auto end = begin + batch.num_rows(); next < end) {
+        RequireCanonicalBatch(batch);
+        const auto columns = Columns(batch);
+        const auto keys = ColumnVector(key.type, columns[key.column]);
+        for (; next < end; next += step) {
+          const auto row = next - begin;
+          // Of several sorted parts a condition can leave one.
+          if (!IsValid(keys, row) || (!plan.predicates.empty() && SelectRows(scratch, plan, columns, row, 1, kept, nullptr).empty())) continue;
+          const auto value = static_cast<int64_t>(ReadLane(keys, row));
+          if (previous && value < *previous) return true;
+          previous = value;
+        }
+      }
+      begin += batch.num_rows();
+    }
+    return false;
+  } catch (const EngineError& error) {
+    if (error.code() != ErrorCode::ResourceLimit) throw;
+    return false;  // Without memory for a row, nobody knows it.
+  }
+
   // Whether the contexts should go on with their own tables although there are many groups. All groups so far would have to
   // move to the partitions, and only the rows that still come gain from it. Near the end of the input they are too few. How
   // near is counted for all contexts together, since it is chance which of them asks and how much that one has grouped. Rows
@@ -1341,8 +1393,8 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     context.kept_rows += rows;
     if (radix_active_.load(std::memory_order_relaxed) || !context.state || census_->Done()) return false;
     const auto& state = *context.state;
-    if (&state.plan != plan_.get() || state.compact_sums() || state.DistinctWords() || !state.KeyRanges().empty() ||
-        !state.OrderedKeys().empty()) return false;
+    if (&state.plan != plan_.get() || state.compact_sums() || state.DistinctWords()) return false;
+    if (InOrder(state) && !OutOfOrder()) return false;
     census_->Add(context);
     return census_->ManyGroups(input_rows_, groups_.size());
   }
@@ -2252,6 +2304,8 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       return InvokeResult::Ready;
     }
     const bool many_groups = census_ && !reduced && CountGroups(index, rows_added);
+    // Then partitions may start below, and they depend on this.
+    if (!groups_.empty() && groups_[index].state && groups_[index].state->size() > GroupsForPartitions() && InOrder(*groups_[index].state)) (void)OutOfOrder();
     const uint64_t next_growth = numeric ? numeric->GrowthBytes(spill_->input_rows)
                                  : spillable && has_distinct_ && distinct_->Asks() ? distinct_->OwnGrowthBytes(index, spill_->input_rows) : 0;
     if (spillable && radix_active_.load(std::memory_order_acquire) && radix_->WorkerLocalFlushed(index) && groups_[index].state)
@@ -2337,11 +2391,9 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
         groups_[index].input_rows += rows_added;
         const auto batches = ++groups_[index].batches;
         const auto& g = *groups_[index].state;
-        size_t threshold = partition_limit_;
-        if (const size_t set = PartitionedGroupingActivationGroups().load(std::memory_order_relaxed))
-          threshold = set;
-        if (!g.compact_sums() && g.KeyRanges().empty() && g.OrderedKeys().empty() &&
-            (many_groups || (batches >= 2 && g.size() > threshold) || g.size() > threshold * 2) && !TablesPay() && !FewTablesPay() &&
+        const size_t threshold = GroupsForPartitions();
+        if (!g.compact_sums() && (many_groups || (batches >= 2 && g.size() > threshold) || g.size() > threshold * 2) &&
+            (!InOrder(g) || out_of_order_.load(std::memory_order_relaxed) == Known::Yes) && !TablesPay() && !FewTablesPay() &&
             std::ranges::none_of(groups_, [](const GroupContext& context) { return context.bitmap; })) {
           const auto headroom = GroupHeadroom();
           // If almost every row starts a group, the initial table buys
@@ -6757,6 +6809,9 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
   // without them than arrays of the size that so many rows allow can cost.
   static constexpr uint64_t kUnknownRows = uint64_t{1} << 23;
   bool input_rows_known_ = false;
+  std::optional<size_t> scan_key_;  // The only key of a grouping, as the scan knows it.
+  enum class Known : uint8_t { Nothing, Asked, No, Yes };
+  std::atomic<Known> out_of_order_{Known::Nothing};  // See OutOfOrder.
   // Whether the set of a distinct aggregate knows all groups but those without a value, and nothing else needs them.
   bool sets_have_groups_ = false;
   // See MayGroup. How many contexts may have a table of groups now, and how many have begun one.
