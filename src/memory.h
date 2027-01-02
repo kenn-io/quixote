@@ -282,6 +282,8 @@ class QueryBudget {
   bool TakeBack(bool what_is_there) noexcept;
   const std::shared_ptr<BudgetState>& state() const noexcept { return state_; }
  private:
+  // With the mutex of the ledger and Exact. Returns how much less the query has now.
+  uint64_t RestrictLocked(uint64_t additional_bytes) noexcept;
   std::shared_ptr<BudgetState> state_;
 };
 

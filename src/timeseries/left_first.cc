@@ -92,12 +92,15 @@ std::shared_ptr<LeftFirst> LeftFirst::Make(const JoinPlan& join, uint64_t limit,
     out->AddNumbers(from, match.right_time, first, from == to ? all->end : std::nullopt);
     if (from != to) out->AddNumbers(to, match.right_time, {}, all->end);
     if (first && all->end) out->ends_ = PieceFilter::Ends{from, to, *first, *all->end};
+    else if (all->start && all->end) out->ends_ = PieceFilter::Ends{from, to, *all->start, *all->end, PieceFilter::Ends::Beyond::Newest};
   } else {
     // Nothing on this side of the time counts, and on the other one only what is near enough, if the join says how near.
     const auto within = match.within ? std::optional(Int128{*match.within}) : std::nullopt;
     if (match.forward) out->AddNumbers(match.left_time, match.right_time, 0, within);
     else out->AddNumbers(match.left_time, match.right_time, within ? std::optional(-*within) : std::nullopt, 0);
-    if (within) out->ends_ = PieceFilter::Ends{match.left_time, match.left_time, match.forward ? Int128{0} : -*within, match.forward ? *within : Int128{0}};
+    const auto distance = within.value_or(0);
+    out->ends_ = PieceFilter::Ends{match.left_time, match.left_time, match.forward ? Int128{0} : -distance, match.forward ? distance : Int128{0},
+                                   within ? PieceFilter::Ends::Beyond::Nothing : match.forward ? PieceFilter::Ends::Beyond::Oldest : PieceFilter::Ends::Beyond::Newest};
   }
   for (const auto& number : out->numbers_) {
     if (number.add_to_first) out->time_places_.push_back(number.place);

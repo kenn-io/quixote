@@ -430,7 +430,7 @@ bool HasNoWorkForRows(const Input& input, const BoundPlan& plan) {
 }
 }  // namespace
 
-std::size_t InputContexts(const QueryData& data, ExecutionOptions options, bool collect) {
+std::size_t InputContexts(const QueryData& data, const ExecutionOptions& options, bool collect) {
   auto contexts = options.max_contexts.value_or(RuntimeAccess::CpuCapacity(data.binding));
   if (!contexts) throw EngineError(ErrorCode::Invalid, "max_contexts must be positive");
   // Tests want contexts that race, also those that find nothing to do.
@@ -503,7 +503,7 @@ struct Contexts {
   std::optional<double> seconds = {};
 };
 // What a sink does with the rows is not in the estimate. It has contexts of its own for that.
-Contexts QueryContexts(const QueryData& data, ExecutionOptions options, bool collect) {
+Contexts QueryContexts(const QueryData& data, const ExecutionOptions& options, bool collect) {
   auto usual = InputContexts(data, options, collect);
   std::optional<double> seconds;
   const bool can_take_fewer = usual > kFewestThreads && !options.max_contexts && RowsPerContext() == kRowsPerContext;
@@ -537,7 +537,7 @@ uint64_t MostMemory(const QueryData& data, const ExecutionOptions& options, bool
   return stream ? most / kMostSixteenths * (kMostSixteenths - 1) : most;
 }
 
-std::unique_ptr<StreamData> StartExecution(const std::shared_ptr<const QueryData>& source, ExecutionOptions options,
+std::unique_ptr<StreamData> StartExecution(const std::shared_ptr<const QueryData>& source, const ExecutionOptions& options,
                                            bool collect, std::function<void()> on_stop = {}, bool stored = false) {
   const auto& data = *source;
   RuntimeAccess::CheckProcess(data.binding);
@@ -562,7 +562,7 @@ std::unique_ptr<StreamData> StartExecution(const std::shared_ptr<const QueryData
   };
   execution->query = RuntimeAccess::Start(data.binding, std::move(pipeline.invoke),
       options.memory_limit, std::move(cancel), contexts, pipeline.reservation, pipeline.serial_start, execution->profiler,
-      counts.usual, &execution->output->complete, MostMemory(data, options, !collect), !collect);
+      counts.usual, &execution->output->complete, MostMemory(data, options, !collect), !collect, options.tag);
   execution->cancel->query = execution->query;
   return execution;
 }
@@ -1286,6 +1286,9 @@ std::optional<QueryProfile> ResultStream::profile() const {
     if (auto result = completion->Get()) return *result;
   return {};
 }
+uint64_t ResultStream::execution_id() const noexcept {
+  return (data_ && data_->query) ? data_->query->execution_id() : 0;
+}
 std::shared_ptr<detail::ProfileCompletion> detail::QueryAccess::Completion(const ResultStream& stream) {
   return stream.data_ ? stream.data_->completion : nullptr;
 }
@@ -1293,11 +1296,11 @@ void ResultStream::Close() { if (data_) data_->Close(); }
 }  // namespace quixote
 
 namespace quixote::detail {
-Collection QueryAccess::StartCollect(const Query& query, ExecutionOptions options, bool stored) {
+Collection QueryAccess::StartCollect(const Query& query, const ExecutionOptions& options, bool stored) {
   RuntimeAccess::CheckExternal(query.data_->binding);
   return Collection(StartExecution(query.data_, options, true, {}, stored));
 }
-ResultStream QueryAccess::StartStream(const Query& query, ExecutionOptions options, std::function<void()> on_stop) {
+ResultStream QueryAccess::StartStream(const Query& query, const ExecutionOptions& options, std::function<void()> on_stop) {
   return ResultStream(StartExecution(query.data_, options, false, std::move(on_stop)));
 }
 void QueryAccess::End(ResultStream& stream) {
@@ -1315,7 +1318,7 @@ const QueryData& QueryAccess::Data(const Query& query) { return *query.data_; }
 const std::shared_ptr<const QueryData>& QueryAccess::Share(const Query& query) { return query.data_; }
 Query QueryAccess::Of(std::shared_ptr<const QueryData> data) { return Query(std::move(data)); }
 
-SinkExecution QueryAccess::StartSink(const Query& query, SinkFactory factory, std::size_t preparations, ExecutionOptions options,
+SinkExecution QueryAccess::StartSink(const Query& query, SinkFactory factory, std::size_t preparations, const ExecutionOptions& options,
                                      SinkOverlap overlap) {
   const auto& data = *query.data_;
   RuntimeAccess::CheckProcess(data.binding);
@@ -1387,7 +1390,7 @@ SinkExecution QueryAccess::StartSink(const Query& query, SinkFactory factory, st
         ProfileScope activity(writer);
         return index < producers + preparations ? sink->Prepare(state, *output, index - producers) : sink->Write(state, index);
       }, options.memory_limit, std::move(cancel), producers + preparations + 1, {}, false, execution->profiler,
-      counts.usual, nullptr, overlap.calls_application ? 0 : MostMemory(data, options));
+      counts.usual, nullptr, overlap.calls_application ? 0 : MostMemory(data, options), false, options.tag);
   return SinkExecution(std::move(execution));
 }
 

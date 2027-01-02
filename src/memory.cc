@@ -589,25 +589,30 @@ bool QueryBudget::RestrictRemaining(uint64_t additional_bytes) {
   std::lock_guard lock(state_->ledger->mutex);
   if (!state_->active) return false;
   BudgetState::Exact exact(*state_);
+  return RestrictLocked(additional_bytes) != 0;
+}
+
+uint64_t QueryBudget::RestrictLocked(uint64_t additional_bytes) noexcept {
   // Only releases change the balance now, and they only raise it.
   auto unused = state_->remaining.load(std::memory_order_relaxed);
-  if (additional_bytes >= unused) return false;
+  if (additional_bytes >= unused) return 0;
   state_->grant_changes_.fetch_add(1, std::memory_order_seq_cst);
   while (!state_->remaining.compare_exchange_weak(unused, additional_bytes, std::memory_order_seq_cst)) {}
   state_->reservation.fetch_sub(unused - additional_bytes, std::memory_order_seq_cst);
   state_->grant_changes_.fetch_add(1, std::memory_order_seq_cst);
   state_->ledger->counters.active_reserved_bytes -= unused - additional_bytes;
-  return true;
+  return unused - additional_bytes;
 }
 
 void QueryBudget::GiveBack(uint64_t additional_bytes) noexcept {
-  const auto before = state_->reservation.load(std::memory_order_relaxed);
-  (void)RestrictRemaining(additional_bytes);
   auto& ledger = *state_->ledger;
   std::lock_guard lock(ledger.mutex);
+  BudgetState::Exact exact(*state_);
+  // Nobody may find this memory free before it counts as lent.
+  const auto lent = state_->active ? RestrictLocked(additional_bytes) : 0;
   const auto now = state_->reservation.load(std::memory_order_relaxed);
-  state_->given_back.fetch_add(before - now, std::memory_order_relaxed);
-  ledger.lent_bytes += before - now;
+  state_->given_back.fetch_add(lent, std::memory_order_relaxed);
+  ledger.lent_bytes += lent;
   state_->EndIdleLocked();
   state_->idle_ = true;
   state_->idle_bytes_ = now;
