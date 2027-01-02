@@ -1019,6 +1019,7 @@ class Parser {
     }
     if (AtKw("values")) return ParseValues();
     if (AtKw("table")) return ParseTableStatement();
+    if (AtSummarize(0)) return ParseSummarize();
     if (AtKw("by") && AtKw("name", 1)) Fail(Peek().pos, "BY NAME is only supported after UNION [ALL]");
     return ParseSelect();
   }
@@ -1031,6 +1032,25 @@ class Parser {
   }
 
   // TABLE name is SELECT * FROM name.
+  QueryAst ParseSummarize() {
+    const Position p = Peek().pos;
+    Advance();
+    const auto of = [&] {
+      if (AtQueryStart() || AtSym("(")) return ParseQuery();
+      auto table = ParseTablePrimary();
+      const auto depth = table->ast_depth;
+      return SelectAll(std::move(table), depth, p);
+    };
+    auto summary = std::make_shared<TableRefAst>();
+    summary->kind = TableRefKind::Summary;
+    summary->pos = p;
+    summary->subquery = std::make_shared<QueryAst>(of());
+    summary->ast_depth = summary->subquery->ast_depth;
+    SetNesting(*summary);
+    const auto depth = summary->ast_depth;
+    return SelectAll(std::move(summary), depth, p);
+  }
+
   QueryAst ParseTableStatement() {
     SelectAst sel;
     sel.pos = Advance().pos;
@@ -1660,7 +1680,7 @@ class Parser {
   }
 
   bool AtQueryStart(size_t k = 0) const {
-    return AtKw("select", k) || AtKw("with", k) || AtKw("values", k) || AtFromFirst(k) || AtTableStatement(k);
+    return AtKw("select", k) || AtKw("with", k) || AtKw("values", k) || AtFromFirst(k) || AtTableStatement(k) || AtSummarize(k);
   }
 
   // Whether token k is an operator or starts a join or alias, so that the word before it
@@ -1676,6 +1696,13 @@ class Parser {
   // FROM and a table, a file, or a parenthesis.
   bool AtFromFirst(size_t k) const {
     if (!AtKw("from", k) || AtContinuation(k + 1)) return false;
+    const auto kind = Peek(k + 1).kind;
+    return kind == TokKind::Ident || kind == TokKind::QuotedIdent || kind == TokKind::String || AtSym("(", k + 1);
+  }
+
+  // SUMMARIZE and a table, a file or a query, where a column or table could also have this name.
+  bool AtSummarize(size_t k) const {
+    if (!AtKw("summarize", k) || AtContinuation(k + 1)) return false;
     const auto kind = Peek(k + 1).kind;
     return kind == TokKind::Ident || kind == TokKind::QuotedIdent || kind == TokKind::String || AtSym("(", k + 1);
   }

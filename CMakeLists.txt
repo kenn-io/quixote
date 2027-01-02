@@ -116,7 +116,7 @@ add_library(quixote_core STATIC src/error.cc src/value.cc src/stack_guard.cc src
   src/conditional_ops.cc src/filtered_collect.cc src/page_heap.cc src/masked_projection.cc src/masked_reduce.cc
   src/column_range.cc
   src/sql/catalog.cc src/sql/types.cc src/sql/parser.cc src/sql/cardinality.cc src/sql/join_order.cc
-  src/sql/select_names.cc src/sql/decorrelate.cc src/sql/planner.cc src/sql/rewrite.cc src/sql/series.cc src/sql/table_functions.cc
+  src/sql/select_names.cc src/sql/decorrelate.cc src/sql/planner.cc src/sql/rewrite.cc src/sql/series.cc src/sql/summarize.cc src/sql/table_functions.cc
   # Last, because most linkers keep the first copy.
   ${quixote_compiled_for_size})
 add_library(Quixote::core ALIAS quixote_core)
