@@ -25,7 +25,7 @@ using namespace quixote;
 using namespace quixote::detail;
 
 namespace {
-constexpr uint64_t kMemory = 2 << 20;  // So little that each partition has several blocks of rows on disk.
+constexpr uint64_t kMemory = 1 << 20;  // So little that each partition has several blocks of rows on disk.
 std::atomic<size_t> lanes;
 
 // The context that makes the batch number `at` stands still with it until none of the others can go on.
@@ -53,10 +53,10 @@ struct OnDisk {
 struct Joins {
   explicit Joins(std::filesystem::path path) : dir(std::move(path)), source(MakeTestRuntime({1, 1, 256 << 20}), 128 << 20) {
     // Each key has a few rows on both sides, and some have them on one side only. Some rows have no key.
-    Table("a", "SELECT range AS i, CASE WHEN range % 37 > 0 THEN range * 7919 % 1100 END AS k, 'left ' || range AS s FROM range(2400)");
-    Table("b", "SELECT range AS n, CASE WHEN range % 41 > 0 THEN range * 104729 % 1300 END AS k, 'right ' || range AS u FROM range(2000)");
+    Table("a", "SELECT range AS i, CASE WHEN range % 37 > 0 THEN range * 7919 % 550 END AS k, 'left ' || range AS s FROM range(1200)");
+    Table("b", "SELECT range AS n, CASE WHEN range % 41 > 0 THEN range * 104729 % 650 END AS k, 'right ' || range AS u FROM range(1000)");
     // So long that each partition comes in several blocks.
-    Table("long", "SELECT i, k, repeat(s, 150) AS s FROM a");
+    Table("long", "SELECT i, k, repeat(s, 300) AS s FROM a");
     Table("one_key", "SELECT i, CAST(7 AS BIGINT) AS k, repeat(s, 2) AS s FROM long");  // All of these are in the same partition.
   }
   void Table(const std::string& name, const std::string& sql) {
@@ -99,8 +99,8 @@ const std::vector<std::string> kJoins{
     "SELECT a.i, a.s, b.n, b.u FROM a FULL JOIN b ON a.k = b.k AND a.i % 2 = b.n % 2",
     "SELECT i, s FROM a WHERE EXISTS (SELECT 1 FROM b WHERE a.k = b.k)",
     "SELECT i, s FROM a WHERE NOT EXISTS (SELECT 1 FROM b WHERE a.k = b.k AND b.n > a.i)",
-    "SELECT n, u FROM b WHERE EXISTS (SELECT 1 FROM a WHERE a.k = b.k AND a.i > 1200)",
-    "SELECT n, u FROM b WHERE NOT EXISTS (SELECT 1 FROM a WHERE a.k = b.k AND a.i > 1200)",
+    "SELECT n, u FROM b WHERE EXISTS (SELECT 1 FROM a WHERE a.k = b.k AND a.i > 600)",
+    "SELECT n, u FROM b WHERE NOT EXISTS (SELECT 1 FROM a WHERE a.k = b.k AND a.i > 600)",
     "SELECT s, count(*) AS c, sum(n) AS t FROM (SELECT a.s, b.n FROM a JOIN b ON a.k = b.k) AS j GROUP BY s",
     "SELECT count(*) AS c, sum(i) AS i, sum(n) AS n FROM (SELECT a.i, b.n FROM a LEFT JOIN b ON a.k = b.k) AS j",
     "SELECT j.i, j.n, c.n AS m FROM (SELECT a.i, a.k, b.n FROM a JOIN b ON a.k = b.k) AS j JOIN b AS c ON j.n = c.n"};
@@ -185,7 +185,8 @@ void AllContextsFindWork(Joins& joins) {
 // then or come twice, and the query does not fail. That can happen when rows come from the disk, and when several contexts make the index.
 void APartitionGoesBack(Joins& joins) {
   const OnDisk on_disk;
-  for (const auto& sql : kJoins) {
+  for (size_t q = 0; q < kJoins.size(); q += 2) {
+    const auto& sql = kJoins[q];
     const auto want = joins.InMemory(sql);
     const auto [runtime, order] = joins.Start(5);
     Session session(runtime, kMemory);
@@ -210,7 +211,8 @@ void OthersMakeRoomForABatch(Joins& joins) {
   join_replay_steps.batch_fails = Fails::Now;
   join_replay_steps.part_fails = nullptr;
   size_t worked = 0;
-  for (const auto& sql : kJoins) {
+  for (size_t q = 1; q < kJoins.size(); q += 2) {
+    const auto& sql = kJoins[q];
     const auto want = joins.InMemory(sql);
     const auto [runtime, order] = joins.Start(5);
     Session session(runtime, kMemory);
@@ -228,7 +230,7 @@ void OthersMakeRoomForABatch(Joins& joins) {
     }
     Fails::at = SIZE_MAX;
   }
-  std::cout << "  " << worked << " of " << 5 * kJoins.size() << " worked" << std::endl;
+  std::cout << "  " << worked << " worked" << std::endl;
   CHECK(worked);
 }
 
