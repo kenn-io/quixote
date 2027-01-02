@@ -1161,7 +1161,7 @@ struct RuntimeState : MemoryObserver {
       submitted = waiting->Submit([this] {
         std::unique_lock l(mutex);
         waiting_handover = false;
-        Pump(l, nullptr);
+        Pump(l, nullptr, nullptr, /*allow_waiting_handover=*/true);
         l.lock();
         if (--waiting_handovers == 0) changed.notify_all();
       });
@@ -1303,7 +1303,8 @@ struct RuntimeState : MemoryObserver {
 
   // Before this thread runs a hook or a cleanup. Threads in Release() can have counted on it to look for contexts. If it
   // has claimed one already, it gives that back.
-  [[gnu::noinline]] void GoAwayLocked(std::unique_lock<std::mutex>& lock, bool cpu_task, NextCpuTask* claimed) noexcept {
+  [[gnu::noinline]] void GoAwayLocked(std::unique_lock<std::mutex>& lock, bool cpu_task, NextCpuTask* claimed,
+                                      bool allow_waiting_handover) noexcept {
     cpu_away += cpu_task;
     if (claimed && claimed->query) {
       auto& query = *claimed->query;
@@ -1321,7 +1322,7 @@ struct RuntimeState : MemoryObserver {
     (void)PumpLocked(lock, false, call_hook);
     if (CleanupDueLocked()) {
       HandOverLocked();
-      if (!handed_over) HandOverWaitingLocked(lock);
+      if (allow_waiting_handover && !handed_over) HandOverWaitingLocked(lock);
     }
   }
 
@@ -1337,13 +1338,14 @@ struct RuntimeState : MemoryObserver {
   // Each task ends in here with the lock held. As a function of its own, it cost queries of 0.1 ms with 8 users
   // 2 to 3 % more time, and GCC decides that by the size of the rare parts.
   [[gnu::always_inline]]
-  void Pump(std::unique_lock<std::mutex>& lock, std::size_t* slots, NextCpuTask* claimed = nullptr) noexcept {
+  void Pump(std::unique_lock<std::mutex>& lock, std::size_t* slots, NextCpuTask* claimed = nullptr,
+            bool allow_waiting_handover = false) noexcept {
     for (;;) {
       bool call_hook = false;
       auto cleanup = PumpLocked(lock, true, call_hook);
       if (cleanup && slots) ++*slots;
       // A hook or a destructor of the host can go on for long, and a hook can even wait for another query.
-      if (cleanup) GoAwayLocked(lock, slots == &cpu_inflight, claimed);
+      if (cleanup) GoAwayLocked(lock, slots == &cpu_inflight, claimed, allow_waiting_handover);
       assert(EachDueIsToldLocked());
       lock.unlock();
       QUIXOTE_TRACE(task_trace::Mark(task_trace::Kind::complete_unlocked);)

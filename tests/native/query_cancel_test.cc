@@ -873,8 +873,27 @@ void WriteParquetOutputFileAndPathCancellation() {
   {
     CancelSource pre;
     pre.Cancel();
-    const auto path = std::filesystem::temp_directory_path() / "quixote_precancelled_test.parquet";
-    std::filesystem::remove(path);
+    std::filesystem::path dir;
+    const auto base = std::filesystem::temp_directory_path();
+    const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+    for (int attempt = 0; attempt < 100; ++attempt) {
+      auto candidate = base / ("quixote_precancelled_test_" + std::to_string(stamp) + "_" + std::to_string(attempt));
+      std::error_code ec;
+      if (std::filesystem::create_directory(candidate, ec)) {
+        dir = std::move(candidate);
+        break;
+      }
+    }
+    CHECK(!dir.empty());
+    struct CleanupDir {
+      std::filesystem::path path;
+      ~CleanupDir() {
+        std::error_code ec;
+        std::filesystem::remove_all(path, ec);
+      }
+    } cleanup{dir};
+    const auto path = dir / "out.parquet";
+    CHECK(!std::filesystem::exists(path));
     CHECK(ExpectError([&] { WriteParquet(query, path.string(), {}, {.cancel = pre.token()}); }) == ErrorCode::Cancelled);
     CHECK(!std::filesystem::exists(path));
   }
