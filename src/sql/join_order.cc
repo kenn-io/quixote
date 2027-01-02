@@ -288,7 +288,7 @@ struct EquivMember {
   size_t col_idx = 0;
   std::optional<double> ndv;
   std::optional<Range> range;
-  bool repeats = false;  // Whether neighbours often have the same value, see QueryStats::col_run.
+  Neighbours neighbours;
 };
 
 struct LookupFilter {
@@ -346,6 +346,13 @@ constexpr double kOutputCost = 0.5;
 // each key, and no hash table. With 200,000 rows, that takes a seventh of the cycles. This is no lower all the same: with 1,
 // twelve queries of TPC-H got another order, and took 13 % more cycles together.
 constexpr double kArrayBuildCost = 2.0;
+// Of a table whose keys also stand in order without gaps. The join only reads them once to see that, which takes a fifth of the cycles of a lookup
+// for each. If one of them is elsewhere, the join finds out and makes the array.
+constexpr double kInOrderCost = 0.2;
+// But the other columns of such a table then come from places all over it, for each row of the other side. One column took as long as 3 lookups, and
+// 14 as long as 45. The planner does not know yet how many the query reads, and the other side can have many more rows than it expects. So it takes
+// the table for a wide one, and the order of the keys only counts if the other side has less than about a twentieth of its rows.
+constexpr double kFetchCost = 30.0;
 constexpr double kMaxArrayBytes = 4 << 20;
 constexpr double kResidualSel = 0.5;
 constexpr double kUnknownValues = 10.0;
@@ -800,7 +807,7 @@ Relation OrderAndExecuteInnerJoins(PlannerState& st,
       m.ndv = LookupLeafColNdv(leaves[m.leaf], leaf_stats[m.leaf], m.col_idx);
       m.range = LookupLeafColRange(leaves[m.leaf], leaf_stats[m.leaf], m.col_idx);
       const auto field = LeafField(leaves[m.leaf], m.col_idx);
-      m.repeats = field < leaf_stats[m.leaf].col_run.size() && leaf_stats[m.leaf].col_run[field].value_or(1.0) > 1.1;
+      if (const auto& known = leaf_stats[m.leaf].col_neighbours; field < known.size()) m.neighbours = known[field].value_or(Neighbours{});
     }
     for (const auto& m : ec.members) {
       const double dom = m.ndv.value_or(std::max(1.0, leaf_stats[m.leaf].base_rows));
@@ -1060,14 +1067,16 @@ Relation OrderAndExecuteInnerJoins(PlannerState& st,
         if (leaf.looked_at && filtered(leaf)) with_condition |= uint32_t{1} << li;
       }
       // What a row costs on the side that a join keeps.
-      const auto cost_to_keep = [&](uint32_t side, const DpEntry& kept, const std::optional<Range>& keys, bool repeats, double probe_rows) {
+      const auto cost_to_keep = [&](uint32_t side, const DpEntry& kept, const std::optional<Range>& keys, const Neighbours& neighbours, double probe_rows) {
         // The lines of orders can have as many rows as there are places between the first and the last order, and still leave most of these empty.
-        if (!keys || repeats || !std::has_single_bit(side) || !(side & looked_at)) return kBuildCost;
+        if (!keys || neighbours.alike > 1.1 || !std::has_single_bit(side) || !(side & looked_at)) return kBuildCost;
         const double places = keys->second - keys->first + 1.0;
         // With as many rows as places, hardly any key is there twice then. The rest is what the join asks.
         const bool array = kept.base_rows >= 0.9 * places && kept.base_rows <= 1.1 * places &&
                            (places <= 2.0 * kept.rows || 4.0 * places <= std::min(probe_rows, kMaxArrayBytes));
-        return array ? kArrayBuildCost : kBuildCost;
+        if (!array) return kBuildCost;
+        const bool in_order = neighbours.count_up && kept.rows >= kept.base_rows;
+        return in_order ? std::min(kArrayBuildCost, kInOrderCost + kFetchCost * probe_rows / kept.rows) : kArrayBuildCost;
       };
 
       // Nine tables with one common key have 18,000 pairs to look at, so they share this list.
@@ -1084,7 +1093,7 @@ Relation OrderAndExecuteInnerJoins(PlannerState& st,
         key_ndvs.clear();
         double part1 = 1.0, part2 = 1.0;
         std::optional<Range> range1, range2;
-        bool repeats1 = false, repeats2 = false;
+        Neighbours neighbours1{.count_up = true}, neighbours2 = neighbours1;
         for (const auto& ec : equiv_classes) {
           if ((ec.leaf_mask & g1) && (ec.leaf_mask & g2)) {
             SideKey key1, key2;
@@ -1092,7 +1101,8 @@ Relation OrderAndExecuteInnerJoins(PlannerState& st,
               const bool first = g1 & (uint32_t{1} << m.leaf);
               if (!first && !(g2 & (uint32_t{1} << m.leaf))) continue;
               auto& key = first ? key1 : key2;
-              (first ? repeats1 : repeats2) |= m.repeats;
+              auto& neighbours = first ? neighbours1 : neighbours2;
+              neighbours = {std::max(neighbours.alike, m.neighbours.alike), neighbours.count_up && m.neighbours.count_up};
               if (!key.ndv) key = {m.ndv, m.range};
               else if (in_shared_range) key.Narrow(m.range);
             }
@@ -1136,8 +1146,8 @@ Relation OrderAndExecuteInnerJoins(PlannerState& st,
         }
         out.bounded = P.bounded && B.bounded && (one1 || one2);
         if (key_ndvs.size() == 1) {
-          out.keep_first = cost_to_keep(s1, P, range1, repeats1, B.rows);
-          out.keep_second = cost_to_keep(s2, B, range2, repeats2, P.rows);
+          out.keep_first = cost_to_keep(s1, P, range1, neighbours1, B.rows);
+          out.keep_second = cost_to_keep(s2, B, range2, neighbours2, P.rows);
         }
         return out;
       };

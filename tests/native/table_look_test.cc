@@ -32,7 +32,7 @@ void MakeTables(Session& session) {
       "CREATE TABLE days AS SELECT range AS day, range // 365 AS year FROM range(73000)",
       "CREATE TABLE items AS SELECT range AS item, 'kind ' || (range % 150)::VARCHAR AS kind, range % 10 AS size FROM range(1000)",
       "CREATE TABLE buyers AS SELECT range AS buyer, 20 + range % 50 AS age, 'buyer ' || range::VARCHAR AS name FROM range(4000)",
-      "CREATE TABLE receipts AS SELECT range AS receipt, range % 3 AS till FROM range(20000)",
+      "CREATE TABLE receipts AS SELECT range * 7 % 20000 AS receipt, range % 3 AS till FROM range(20000)",
       "CREATE TABLE far_receipts AS SELECT range * 100003 AS receipt, range % 3 AS till FROM range(20000)"});
 }
 
@@ -135,6 +135,39 @@ void ConsecutiveKeys(const std::shared_ptr<Runtime>& runtime) {
                   {.sql = "SELECT sum(till) AS n FROM sales, far_receipts AS r WHERE sales.receipt * 100003 = r.receipt AND price < 38", .built = std::vector<uint64_t>{7600}}});
 }
 
+// A join of numbers that stand in order without gaps, such as those of customers, has nothing to make: where a number stands follows from the
+// number. So it keeps them even if the other side has very few rows. The planner takes that for granted if it is so wherever it looks. It is
+// not for numbers in any other order, with gaps, without a few, or if a condition drops some or the join computes them. With more rows on the other side,
+// what the query reads beside the numbers comes from too many places.
+void NumbersInOrder(const std::shared_ptr<Runtime>& runtime) {
+  Session session(runtime, 128 << 20);
+  Run(session, {"CREATE TABLE sales AS SELECT range * 7919 % 40000 AS customer, range % 2 AS year FROM range(400)", "CREATE TABLE many_sales AS SELECT range * 7919 % 40000 AS customer, range % 2 AS year FROM range(12000)",
+                "CREATE TABLE numbers AS SELECT range AS i, range % 7 AS country FROM range(40000)"});
+  for (const auto& [id, in_order] : std::vector<std::pair<std::string, bool>>{
+           {"i", true}, {"i - 12345", true}, {"i::INTEGER", true}, {"DATE '1990-01-01' + i::INTEGER", true},
+           // The planner does not look at these two rows.
+           {"CASE i WHEN 39970 THEN 39971 WHEN 39971 THEN 39970 ELSE i END", true},
+           {"i * 7 % 40000", false}, {"39999 - i", false}, {"i + i // 50", false}, {"i // 2", false}, {"CASE WHEN i > 0 THEN i END", false}, {"CASE WHEN i < 39999 THEN i END", false}}) {
+    Run(session, {"CREATE OR REPLACE TABLE customers AS SELECT " + id + " AS id, country FROM numbers",
+                  "CREATE OR REPLACE TABLE some AS SELECT " + id + " AS customer, year FROM numbers JOIN sales ON i = customer"});
+    for (const std::string from : {"customers AS c JOIN some AS s", "some AS s JOIN customers AS c"})
+      Check(session, {{.sql = "SELECT sum(country) AS n FROM " + from + " ON c.id = s.customer WHERE year = 1", .built = std::vector<uint64_t>{in_order ? 40000u : 200u}}});
+  }
+  Check(session, {{.sql = "SELECT sum(country) AS n FROM many_sales, numbers WHERE year = 1 AND i = customer", .built = std::vector<uint64_t>{6000}}});
+  // The planner looks at 16 rows at a time, which are in several batches here, and at some of them twice.
+  Run(session, {"CREATE TABLE two_sales AS SELECT 77 + range AS customer, range AS year FROM range(2)"});
+  std::vector<Batch> parts;
+  for (int i = 0; i < 90; i += 3) {
+    const auto three = session.Sql("SELECT i AS id, country FROM numbers WHERE i BETWEEN " + std::to_string(i) + " AND " + std::to_string(i + 2)).Collect();
+    parts.insert(parts.end(), three.batches().begin(), three.batches().end());
+  }
+  CHECK(parts.size() == 30);
+  session.RegisterTable("in_parts", Table::FromBatches(parts.front().schema(), parts));
+  Check(session, {{.sql = "SELECT sum(country) AS n FROM in_parts, two_sales WHERE year = 1 AND id = customer", .built = std::vector<uint64_t>{90}}});
+  for (const std::string condition : {"i = customer AND country < 6", "i + 1 = customer + 1", "i::INTEGER = customer"})
+    Check(session, {{.sql = "SELECT sum(country) AS n FROM sales, numbers WHERE year = 1 AND " + condition, .built = std::vector<uint64_t>{200}}});
+}
+
 // As in TPC-H, each order has four lines, and three of four order numbers are left out. So there are as many lines as numbers from the first to
 // the last order. That looks like a key with a row for each number, which the join could look up in an array that is quick to fill. But it is
 // not, and the lines would only fill the memory. So the join keeps the small side, whatever the order of the tables. Of a table with such a key
@@ -194,6 +227,7 @@ int main() {
   RUN(AYearOfTheCalendar(runtime));
   RUN(ColumnsWithAConstantAdded(runtime));
   RUN(ConsecutiveKeys(runtime));
+  RUN(NumbersInOrder(runtime));
   RUN(ManyLinesOfAnOrder(runtime));
   RUN(NothingFailsWhilePlanning(runtime));
   RUN(FilesAsBefore(runtime, dir.generic_string()));
