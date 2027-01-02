@@ -144,6 +144,11 @@ restored; the execution stays `Admitted` even while waiting to get its memory ba
 Entries in one list are read as active queries are walked and do not represent a
 single simultaneous instant.
 
+To let SQL on a session read runtime-wide diagnostics (`quixote_memory()`,
+`quixote_spill()`, and runtime rows of `quixote_settings()`), call
+`session.SetRuntimeDiagnostics(true)`. By default (`false`), a session can inspect
+only its own settings in `quixote_settings()`, and SQL cannot change this setting.
+
 ## Share an in-memory database
 
 Use `Database::Make(runtime)` and `db->Connect()` to open several sessions

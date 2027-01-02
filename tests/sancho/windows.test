@@ -246,14 +246,14 @@ A         2026-01-05 14:30:10+00  11.5             NULL          10.0
 A         2026-01-05 14:31:00+00  13.0             10.0          15.0
 B         2026-01-05 14:30:10+00  NULL             NULL          5.0
 
-# Without a time there is no order, but rows with something in common there are.
+# Without a time there is no order, but rows with something in common there are. The shares are eighths: their sum is the same in any order.
 program
 input trades
   sym : text
   price : float
   size : int
 
-table shares: each row of trades
+table shares: each row of trades where size != 2
   keep sym
   share = size / sum(size within sym)
   every = count(this within all)
@@ -263,8 +263,8 @@ table result: each group of shares by sym
   rows  = max(every)
 ----
 sym utf8  total float64  rows int64
-A         1.0             5
-B         1.0             5
+A         1.0             4
+B         1.0             4
 
 program error Invalid
 input trades

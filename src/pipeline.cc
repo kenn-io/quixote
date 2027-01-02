@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "set_ops.h"
 #include "window.h"
+#include "partition_totals.h"
 #include "host_aggregate.h"
 #include "host_function.h"
 #include "list_unnest.h"
@@ -9110,6 +9111,7 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
     if (forward) return;
     input = std::make_shared<Input>(join->schema, joined);
   }
+  std::shared_ptr<PartitionTotals> totals;  // In front of the sort before a window, until the window has its output.
   for (auto it = plans.rbegin(); it != plans.rend(); ++it) {
     auto stage = *it;
     const auto next = std::next(it);
@@ -9182,6 +9184,27 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
         destination->ordered_output = false;
       }
     }
+    if (stage->window && totals) totals->SetOutput(destination);
+    totals.reset();
+    if (input->channel && next != plans.rend() && (totals = PartitionTotals::For(input->schema, *stage, *next, contexts))) {
+      auto rows = Channel(output->profiler);
+      rows->ordered_output = false;
+      rows->most_rows = input->channel->most_rows;
+      rows->all_rows = input->channel->all_rows;
+      rows->below[0] = input->channel;
+      if (output->profiler) {
+        rows->op = output->profiler->Operator("PartitionTotals");
+        Connect(input->channel->op, rows->op);
+      }
+      input->channel->consumer = stages.size();
+      if (contexts > 1 && limit / contexts >= (64U << 20)) {
+        input->channel->max_buffered = std::min<size_t>(contexts, 32);
+        input->channel->max_buffered_rows = std::min<size_t>(contexts, 8) * 32768;
+      }
+      totals->Connect(input->channel, rows);
+      stages.push_back({[totals](QueryState& query, size_t index) { return totals->Invoke(query, index); }, rows, begin});
+      input = std::make_shared<Input>(input->schema, rows);
+    }
     if (input->channel) {
       input->channel->consumer = stages.size();
       if ((stage->window || stage->call) && contexts > 1 && limit / contexts >= (64U << 20)) {
@@ -9193,6 +9216,10 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
                  contexts > 1 && limit / contexts >= (64U << 20)) {
         input->channel->max_buffered = std::min<size_t>(contexts, 32);
         input->channel->max_buffered_rows = std::min<size_t>(contexts, 8) * 32768;
+      }
+      if (totals) {
+        input->channel->max_buffered = 1024;  // At most, see Totals::MostForSort().
+        input->channel->max_buffered_rows = 0;
       }
     }
     if ((*it)->row_limit == 0)

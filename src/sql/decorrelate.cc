@@ -1037,8 +1037,8 @@ bool IsFieldAccess(const ExprAst& ast) {
          ast.args.size() == 2 && ast.args[1].kind == ExprKind::String;
 }
 
-// The column that `ast` reads and the fields it takes of it, so that t.s.a, s.a, (s).a and s['a'] give the
-// same. Empty for any other expression.
+}  // namespace
+
 std::vector<std::string> ColumnPath(const ExprAst& ast, const std::vector<ColumnRef>& cols) {
   std::vector<const std::string*> names;  // the last field first
   const ExprAst* at = &ast;
@@ -1072,7 +1072,6 @@ std::vector<std::string> ColumnPath(const ExprAst& ast, const std::vector<Column
   }
   return path;
 }
-}  // namespace
 
 bool SameWindowKeys(const WindowAst& a, const WindowAst& b, const std::vector<ColumnRef>* cols) {
   return std::ranges::equal(a.partition_by, b.partition_by, [&](const auto& x, const auto& y) {
@@ -1100,6 +1099,11 @@ std::string ComparedText(const ExprAst& a) {
 }  // namespace
 
 bool AstStructurallyEqual(const ExprAst& a, const ExprAst& b, const std::vector<ColumnRef>* cols) {
+  // Two names that end in another word are two columns, or fields, whatever their qualifiers are, and so are two physical names. A query that groups
+  // by the columns of a wide table compares each with each, and to look all of them up takes long.
+  if (a.kind == ExprKind::Column && b.kind == ExprKind::Column && a.physical.empty() == b.physical.empty()) {
+    if (!a.physical.empty() ? a.physical != b.physical : a.text.size() != b.text.size() || detail::FoldAscii(a.text) != detail::FoldAscii(b.text)) return false;
+  }
   if (cols && (a.kind == ExprKind::Column || IsFieldAccess(a)) && (b.kind == ExprKind::Column || IsFieldAccess(b))) {
     if (const auto path = ColumnPath(a, *cols); !path.empty() && path == ColumnPath(b, *cols)) return true;
   }
@@ -1127,7 +1131,8 @@ bool AstStructurallyEqual(const ExprAst& a, const ExprAst& b, const std::vector<
     if (detail::FoldAscii(a.window->ref_name) != detail::FoldAscii(b.window->ref_name)) return false;
     if (!SameWindowKeys(*a.window, *b.window, cols) || !SameWindowFrame(*a.window, *b.window, cols)) return false;
   }
-  for (size_t i = 0; i < a.args.size(); ++i) {
+  // In x + 1 and x + 2, the last parts tell them apart.
+  for (size_t i = a.args.size(); i-- > 0;) {
     if (!AstStructurallyEqual(a.args[i], b.args[i], cols)) return false;
   }
   return true;
@@ -1217,11 +1222,29 @@ bool AggregateReadsOuter(const ExprAst& ast, const std::vector<ColumnRef>& inner
   return false;
 }
 
-Type InferExprType(const std::vector<ColumnRef>& cols, const Expr& expr) {
+Schema ColumnsFor(const std::vector<ColumnRef>& cols, const Expr& expr) {
+  constexpr size_t kFew = 16;
+  bool all = cols.size() <= kFew;
+  std::vector<std::string_view> names;
+  const auto read = [&](const auto& self, const detail::ExprNode& node) -> void {
+    detail::CheckStack();
+    detail::ChargePlanWork();
+    if (node.op == detail::Op::Column) names.push_back(node.name), all |= node.value != 0;  // by its place and not by its name
+    for (const auto* child : {node.left.get(), node.right.get(), node.otherwise.get()})
+      if (child) self(self, *child);
+    for (const auto& field : node.fields) self(self, *field.second);
+  };
+  if (!all) read(read, detail::ExprAccess::Get(expr));
+  std::ranges::sort(names);
   Schema schema;
-  schema.fields.reserve(cols.size());
-  for (const auto& c : cols) schema.fields.push_back({c.physical, c.type, c.nullable, {}});
-  auto plan = detail::BindSelect(detail::BindInput(schema), {expr});
+  if (all) schema.fields.reserve(cols.size());
+  for (const auto& c : cols)
+    if (all || std::ranges::binary_search(names, std::string_view(c.physical))) schema.fields.push_back({c.physical, c.type, c.nullable, {}});
+  return schema;
+}
+
+Type InferExprType(const std::vector<ColumnRef>& cols, const Expr& expr) {
+  auto plan = detail::BindSelect(detail::BindInput(ColumnsFor(cols, expr)), {expr});
   return plan.schema.fields.front().type;
 }
 
@@ -2657,8 +2680,8 @@ BoundVal BindAggregateCall(PlannerState& st, const ExprAst& ast, const std::vect
                            GroupEnv& group_env, std::optional<Type> expected_type = std::nullopt) {
   const std::string fn = detail::FoldAscii(ast.text);
   const std::string sig = AstSignature(ast);
-  for (const auto& existing : group_env.aggs) {
-    if (existing.signature == sig && AstStructurallyEqual(existing.ast, ast)) {
+  for (auto [at, last] = group_env.places.equal_range(sig); at != last; ++at) {
+    if (const auto& existing = group_env.aggs[at->second]; AstStructurallyEqual(existing.ast, ast)) {
       st.CountPart(existing.whole);
       if (existing.untyped_null && st.inferred_params && st.params.empty()) {
         ++st.param_refs_seen;
@@ -2708,7 +2731,8 @@ BoundVal BindAggregateCall(PlannerState& st, const ExprAst& ast, const std::vect
   if (ast.host_aggregate) {
     auto [call, type] = BindHostAggregate(st, ast, std::move(filter_cond), bind_arg);
     const std::string physical = st.FreshCol("__agg");
-    group_env.aggs.push_back({sig, ast, physical, call.Alias(physical), type, false, false, {}, true});
+    group_env.places.emplace(sig, group_env.aggs.size());
+    group_env.aggs.push_back({ast, physical, call.Alias(physical), type, false, false, {}, true});
     st.whole_parts = false;  // The host has declared the type.
     return {Col(physical), type, false, nullptr};
   }
@@ -2883,16 +2907,15 @@ BoundVal BindAggregateCall(PlannerState& st, const ExprAst& ast, const std::vect
     else Fail(ast.pos, "unsupported aggregate function: " + fn, ErrorCode::NotImplemented);
 
     // Infer exact Quixote reduction output type using BindSelect/BindGroupBy on input schema.
-    Schema sc;
-    sc.fields.reserve(cols.size());
-    for (const auto& c : cols) sc.fields.push_back({c.physical, c.type, c.nullable, {}});
+    const auto sc = ColumnsFor(cols, raw_agg);
     auto plan = ast.flag && !IsBitwiseName(fn) ? detail::BindGroupBy(detail::BindInput(sc), {}, {raw_agg})
                          : detail::BindSelect(detail::BindInput(sc), {raw_agg});
     result_type = plan.schema.fields.front().type;
   }
 
   std::string phys = st.FreshCol("__agg");
-  group_env.aggs.push_back({sig, ast, phys, raw_agg.Alias(phys), result_type, is_count, defer_type, untyped_params, false, whole});
+  group_env.places.emplace(sig, group_env.aggs.size());
+  group_env.aggs.push_back({ast, phys, raw_agg.Alias(phys), result_type, is_count, defer_type, untyped_params, false, whole});
   st.whole_parts = whole;
   if (defer_type && expected_type) {
     RecordParamTypeIndices(st, untyped_params, *expected_type);
@@ -3074,14 +3097,15 @@ BoundVal BindWindowCall(PlannerState& st, const ExprAst& ast, const std::vector<
       synth.kind = ExprKind::Call;
       synth.text = std::string("__synth_") + std::string(tag);
       synth.window = spec;
+      const auto signature = std::hash<std::string>{}(AstSignature(synth));
       for (const auto& existing : windows) {
-        if (!existing.untyped_null && existing.result_type == Type::Int64 &&
+        if (existing.signature == signature && !existing.untyped_null && existing.result_type == Type::Int64 &&
             AstStructurallyEqual(existing.key_ast, synth)) {
           return existing.physical;
         }
       }
       std::string p = st.FreshCol("__win");
-      windows.push_back({std::move(synth), p, std::move(expr).Alias(p), Type::Int64, std::move(spec), false});
+      windows.push_back({std::move(synth), signature, p, std::move(expr).Alias(p), Type::Int64, std::move(spec), false});
       return p;
     };
     if (fn == "percent_rank") {
@@ -3315,20 +3339,19 @@ BoundVal BindWindowCall(PlannerState& st, const ExprAst& ast, const std::vector<
   const auto add = [&](const Expr& raw, ExprAst key) -> BoundVal {
     std::string phys = st.FreshCol("__win");
     Expr aliased = raw.Alias(phys);
-    Schema sc;
-    sc.fields.reserve(cols.size() + (group_env ? group_env->aggs.size() : 0));
-    for (const auto& c : cols) sc.fields.push_back({c.physical, c.type, c.nullable, {}});
+    auto sc = ColumnsFor(cols, raw);
     if (group_env) {
       for (const auto& a : group_env->aggs) sc.fields.push_back({a.physical, a.result_type, !a.is_count, {}});
     }
     result_type = detail::BindWindow(detail::BindInput(sc), {}, {}, {aliased}).schema.fields.back().type;
+    const auto signature = std::hash<std::string>{}(AstSignature(key));
     if (!defer_type) {
       for (const auto& existing : windows) {
-        if (!existing.untyped_null && existing.result_type == result_type && AstStructurallyEqual(existing.key_ast, key))
+        if (existing.signature == signature && !existing.untyped_null && existing.result_type == result_type && AstStructurallyEqual(existing.key_ast, key))
           return {Col(existing.physical), existing.result_type, false, nullptr};
       }
     }
-    windows.push_back({std::move(key), phys, std::move(aliased), result_type, ast.window, defer_type, whole});
+    windows.push_back({std::move(key), signature, phys, std::move(aliased), result_type, ast.window, defer_type, whole});
     return {Col(phys), result_type, defer_type, nullptr, untyped_params};
   };
   st.whole_parts = whole;
@@ -3450,6 +3473,17 @@ WindowFrame BindWindowFrame(PlannerState& st, const WindowAst& spec, const std::
 }
 
 namespace {
+// The column that has this physical name, or null. A SELECT mostly names the results of its aggregates one after the other, so the next one is
+// tried first. To search all of them for each of thousands takes longer than the rest of the plan.
+const ColumnRef* PhysicalIn(PlannerState& st, const std::vector<ColumnRef>& cols, const std::string& name) {
+  for (const size_t at : {st.last_column + 1, st.last_column})
+    if (at < cols.size() && cols[at].physical == name) return &cols[st.last_column = at];
+  const auto found = std::ranges::find(cols, name, &ColumnRef::physical);
+  if (found == cols.end()) return nullptr;
+  st.last_column = found - cols.begin();
+  return &*found;
+}
+
 BoundVal BindColumnRef(PlannerState& st, const ColumnRef& c, std::optional<Type> expected_type, Position pos = {}) {
   RequireReadable(c, pos);
   st.CountPart(c.whole);
@@ -3755,9 +3789,7 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
   switch (ast.kind) {
     case ExprKind::Column: return [&]() QUIXOTE_OWN_FRAME -> BoundVal {
       if (!ast.physical.empty()) {
-        for (const auto& c : cols) {
-          if (c.physical == ast.physical) return BindColumnRef(st, c, expected_type, ast.pos);
-        }
+        if (const auto* c = PhysicalIn(st, cols, ast.physical)) return BindColumnRef(st, *c, expected_type, ast.pos);
         RefuseOuterRead(st, ast, cols);
         Fail(ast.pos, "internal error: missing physical column " + ast.physical, ErrorCode::Internal);
       }
