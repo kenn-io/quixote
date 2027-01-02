@@ -153,6 +153,7 @@ struct PrepareMergeTestHooks {
   std::atomic<size_t> serial_headroom_spills{0};
   std::atomic<size_t> parallel_headroom_spills{0};
   std::atomic<size_t> tables{0};  // How many contexts had groups, in the last merge.
+  std::atomic<size_t> empty_sources{0};  // How many without groups have come to a merge of all contexts.
   std::atomic<size_t> places{0};  // How many contexts could group at the same time, in the end, if that began with one.
   // All contexts begin a table, however little memory there is. For tests that say which of them gets which rows.
   std::atomic<bool> all_begin{false};
@@ -682,6 +683,8 @@ struct GroupContext {
   uint32_t settled = 0;
   uint32_t batches = 0;
   uint64_t input_rows = 0;
+  // The rows that this context has read since then, before any filter. All contexts count them once they are in its groups.
+  uint64_t new_read = 0;
   // For the GroupCensus: the groups that it has, the rows that this context has read
   // since, before any filter, and those that were left to group.
   size_t counted = 0;

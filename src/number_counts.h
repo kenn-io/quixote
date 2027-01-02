@@ -103,18 +103,18 @@ class HashCounts {
     std::pmr::vector<Slot> last(size, slots_.get_allocator());
     last.swap(slots_);
     hashes_ = 0;
-    for (const auto& slot : last) if (slot.count) Add(slot.hash, slot.count);
+    for (const auto& slot : last) if (slot.count()) Add(slot.hash, slot.count());
   }
   void Prefetch(uint32_t hash) const { __builtin_prefetch(slots_.data() + Place(hash), 1); }
   // `count` is not zero. kMany stands for that and all larger counts.
   static constexpr uint32_t kMany = UINT32_MAX >> 1;
   void Add(uint32_t hash, uint64_t count) {
     auto& slot = slots_[Find(hash)];
-    hashes_ += !slot.count;
+    hashes_ += !slot.count();
     slot.hash = hash;
-    slot.count = static_cast<uint32_t>(std::min(slot.count + count, uint64_t{kMany}));
+    slot.word = (slot.word & kMark) | static_cast<uint32_t>(std::min(slot.count() + count, uint64_t{kMany}));
   }
-  bool Marked(uint32_t hash) const { return slots_[Find(hash)].marked; }
+  bool Marked(uint32_t hash) const { return slots_[Find(hash)].word & kMark; }
 
   // The two calls below go through so many slots at most, from `at` on, and move it. Both return whether there are more.
 
@@ -122,20 +122,26 @@ class HashCounts {
   using ByCount = std::array<uint32_t, 1024>;
   bool CountHashes(size_t& at, size_t slots, ByCount& hashes) const {
     const size_t end = slots_.size() - at > slots ? at + slots : slots_.size();
-    for (; at < end; ++at) ++hashes[std::min<size_t>(slots_[at].count, hashes.size() - 1)];
+    for (; at < end; ++at) ++hashes[std::min<size_t>(slots_[at].count(), hashes.size() - 1)];
     return at < slots_.size();
   }
   // Marks each hash for which `mark` returns true for it and its count.
   bool Mark(size_t& at, size_t slots, auto mark) {
     const size_t end = slots_.size() - at > slots ? at + slots : slots_.size();
-    for (; at < end; ++at) if (slots_[at].count) slots_[at].marked = mark(slots_[at].hash, slots_[at].count);
+    for (; at < end; ++at) {
+      auto& slot = slots_[at];
+      if (const uint32_t count = slot.count()) slot.word = count | (mark(slot.hash, count) ? kMark : 0);
+    }
     return at < slots_.size();
   }
 
  private:
+  static constexpr uint32_t kMark = kMany + 1;
+  // No bit fields: to clear a table of them, GCC 14 goes over it three times at -O3, and it is often larger than the cache.
   struct Slot {
     uint32_t hash = 0;
-    uint32_t count : 31 = 0, marked : 1 = 0;  // It is free if the count is zero.
+    uint32_t word = 0;  // The count, and above it the mark. The slot is free if the count is zero.
+    uint32_t count() const { return word & kMany; }
   };
   // At most three quarters of the slots are taken.
   static size_t SlotsFor(size_t hashes) { return std::bit_ceil(std::max<size_t>(1024, hashes + hashes / 3 + 1)); }
@@ -143,7 +149,7 @@ class HashCounts {
   // The slot of a hash, or the free one where it belongs.
   size_t Find(uint32_t hash) const {
     size_t at = Place(hash);
-    while (slots_[at].count && slots_[at].hash != hash) at = (at + 1) & (slots_.size() - 1);
+    while (slots_[at].count() && slots_[at].hash != hash) at = (at + 1) & (slots_.size() - 1);
     return at;
   }
   std::pmr::vector<Slot> slots_;

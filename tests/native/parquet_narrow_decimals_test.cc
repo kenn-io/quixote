@@ -87,9 +87,31 @@ void JoinedOnDisk(unsigned threads) {
     CHECK(files.runtime->stats().total_spilled_bytes > before);
   }
 }
+// A join on disk reads many small pieces as one batch. It can write these rows once more, so they get no wider than the widest piece.
+void JoinedPiecesStayNarrow() {
+  const auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 1 << 20);
+  const Schema schema{{{"d", Type::Decimal128(18, 2), true}}};
+  const auto piece = [&]<class Number>(Number, std::initializer_list<int64_t> values) {
+    auto numbers = MutableBuffer::Allocate(budget, values.size() * sizeof(Number));
+    std::ranges::transform(values, reinterpret_cast<Number*>(numbers.data()), [](int64_t value) { return static_cast<Number>(value); });
+    // The first value is not part of it.
+    return MakeSinkBatch(budget, schema, values.size() - 1, std::vector{Column{std::move(numbers).Freeze(), {}, 1, sizeof(Number) < 16 ? uint8_t(sizeof(Number)) : uint8_t{0}}});
+  };
+  const auto small = piece(int32_t{}, {7, -1, 2147483647}), other = piece(int32_t{}, {7, -2147483648}), medium = piece(int64_t{}, {7, -999999999999999999, 5}), wide = piece(Int128{}, {7, -3, 999999999999999999});
+  const struct { std::vector<Batch> pieces; int width; std::vector<std::string> rows; } cases[]{
+      {{small, other}, 4, {"-1", "2147483647", "-2147483648"}},
+      {{small, medium}, 8, {"-1", "2147483647", "-999999999999999999", "5"}},
+      {{medium, other, wide}, 0, {"-999999999999999999", "5", "-2147483648", "-3", "999999999999999999"}}};
+  for (const auto& [pieces, width, rows] : cases) {
+    const auto joined = JoinBatches(budget, pieces);
+    CHECK(Columns(joined)[0].value_width == width && joined.num_rows() == rows.size());
+    for (size_t row = 0; row < rows.size(); ++row) CHECK(ShowRow(joined, row) == rows[row]);
+  }
+}
 }  // namespace
 
 int main() {
+  RUN(JoinedPiecesStayNarrow());
   for (const unsigned threads : {1, 4}) {
     RUN(SortedAndReadAsAStream(threads));
     RUN(JoinedOnDisk(threads));

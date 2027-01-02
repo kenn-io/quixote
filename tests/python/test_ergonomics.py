@@ -158,7 +158,7 @@ def test_result_batch_query_interop_and_empty_truthiness():
         assert "Query(schema=[a: int64, b: utf8])" == repr(q)
 
         res = q.collect()
-        assert repr(res) == "Result(num_rows=2, schema=[a: int64, b: utf8])"
+        assert repr(res) == "    a  b\nint64  utf8\n-----  ----\n    1  x\n    2  y\n2 rows"
         arrow_tbl = res.to_arrow()
         assert isinstance(arrow_tbl, pa.Table)
         assert arrow_tbl.to_pydict() == {"a": [1, 2], "b": ["x", "y"]}

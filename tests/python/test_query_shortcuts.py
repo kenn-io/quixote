@@ -137,6 +137,13 @@ def test_text_that_is_not_unicode_says_so():
                 call()
 
 
+def test_union_all_of_columns_in_another_order_names_both(trips):
+    with pytest.raises(ValueError, match="column 1: 'zone' is utf8 in the first query, and 'fare' is int64 in the second.*Select them in the same order"):
+        trips.select("zone", "fare").union_all(trips.select("fare", "zone"))
+    both = trips.select("zone", "fare").union_all(trips.select("fare", "zone").select("zone", "fare"))
+    assert sorted(rows(both)["fare"]) == [10, 10, 20, 20, 30, 30, 40, 40, 50, 50, 60, 60]
+
+
 def test_between_checks_the_types_of_both_ends():
     """A struct with fewer fields at one end must not be read as if it had them all."""
     with qe.Session() as session:

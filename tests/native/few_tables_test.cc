@@ -238,6 +238,34 @@ void NewKeysAfterTheDiskAreNoRepeats() {
   CHECK(std::filesystem::remove(path));
 }
 
+// A source gives a few rows at a time and does not say how many there are. Its first rows repeat no key, or by luck one in each batch. So
+// the tables become much larger than it seems. What one table takes has to be enough for sixteen contexts.
+void FewRepeatsSayNothing() {
+  const Small small;
+  Session maker(MakeTestRuntime({2, 1, uint64_t{1} << 30}), 512 << 20);
+  for (const auto& [size, lucky] : {std::pair<int64_t, int64_t>{20, 0}, {20, 800}, {64, 0}, {100, 0}}) {
+    const auto rows = InBatchesOf(size, maker.Sql("SELECT CASE WHEN range < " + std::to_string(lucky) + " THEN range - (range % 20 = 19)::BIGINT ELSE (range * range + 7 * range) * 7919 % 1000003 % 5003 END * 1000003 AS k, range AS v FROM range(24000)").Collect());
+    const auto fits = [&](size_t contexts, uint64_t limit, uint64_t seed) {
+      const auto [runtime, order] = ChosenOrder::Make({contexts, 1, uint64_t{1} << 30}, ChosenOrder::Calls::AreSteps);
+      order->Seed(seed);
+      Session session(runtime, limit);
+      session.RegisterQuery("rows", session.FromSource(std::make_shared<BatchesSource>(rows)));
+      auto query = QueryAccess::StartCollect(session.Sql("SELECT count(*) AS n, sum(s)::BIGINT AS s FROM (SELECT k, sum(v) AS s FROM rows GROUP BY k) AS q"), {});
+      order->RunAll();
+      bool fits = true;
+      try { CHECK(First(query.Finish()) == "4964 | 287988000"); } catch (const EngineError& error) { CHECK(error.code() == ErrorCode::ResourceLimit); fits = false; }
+      order->RunAll();
+      return fits;
+    };
+    uint64_t least = 64 << 10;
+    while (!fits(1, least, 0)) least += least / 8;
+    for (const double more : {1.5, 2.0, 3.0})
+      for (uint64_t seed = 0; seed < 8; ++seed)
+        if (const auto limit = static_cast<uint64_t>(more * static_cast<double>(least)) + (64 << 10); !fits(16, limit, seed))
+          throw std::runtime_error("batches of " + std::to_string(size) + ": 16 contexts need more than " + std::to_string(limit >> 10) + " KiB, and one needs " + std::to_string(least >> 10));
+  }
+}
+
 // With enough groups all contexts merge the tables together. Each divides its own first, so those without one have to come as well. Here
 // some still wait when the last rows have been read.
 void AllComeToTheMerge() {
@@ -251,9 +279,11 @@ void AllComeToTheMerge() {
       order->Seed(seed);
       Session session(runtime, limit);
       session.RegisterTable("rows", rows);
+      PrepareMergeHooks().empty_sources = 0;
       CHECK(order->RunForASlowCaller(session, session.Sql("SELECT k, sum(v) AS s FROM rows GROUP BY k"), limit) == 2003);
-      const auto tables = PrepareMergeHooks().tables.load();
-      some += tables > 5 && tables < 16;
+      const auto tables = PrepareMergeHooks().tables.load(), without = PrepareMergeHooks().empty_sources.load();
+      if (without && tables + without != 24) throw std::runtime_error(std::to_string(tables) + " contexts with a table and " + std::to_string(without) + " without one came to the merge");
+      some += tables > 5 && without > 8;
     }
   ReadAheadSettings().step_rows = usual;
   if (!some) throw std::runtime_error("all contexts had a table, or hardly any");
@@ -322,6 +352,7 @@ int main() try {
   RUN(OneThatMayNotReadTakesNoPlace());
 #endif
   RUN(NewKeysAfterTheDiskAreNoRepeats());
+  RUN(FewRepeatsSayNothing());
   RUN(AllComeToTheMerge());
   RUN(AnEndWhileSomeWait());
 #ifdef QUIXOTE_TEST_PARQUET
