@@ -5294,16 +5294,16 @@ SelectedPrefix State::SelectScanRows(Context& context, uint32_t count, ScanWork&
       for (const auto& range : ranges.view()) word &= RangeMask(range, start, lanes);
       auto intersect = [&](size_t c, const RuntimeFilter& filter) {
         const auto& column = context.filters[c];
-        const auto key_lanes = key_lanes_[c];
+        const auto key_lanes = key_lanes_[c].In(column);
         const auto offset = column.offset + start;
-        const auto* values = column.values.data() + key_lanes.width * offset;
+        const auto* values = column.values.data() + key_lanes.step() * offset;
         if (std::popcount(word) <= 8) {
           // Earlier predicates already rejected most lanes. Probe only the
           // surviving keys instead of gathering a bitmap word for every lane.
           auto remaining = word;
           while (remaining) {
             const auto lane = std::countr_zero(remaining);
-            if (!filter.Contains(key_lanes.Load(values + key_lanes.width * lane))) word &= ~(uint64_t{1} << lane);
+            if (!filter.Contains(key_lanes.Load(values + key_lanes.step() * lane))) word &= ~(uint64_t{1} << lane);
             remaining &= remaining - 1;
           }
         } else {

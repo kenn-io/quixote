@@ -3441,7 +3441,8 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
         const auto offset = column.offset + row;
         if (column.validity.size() && !(uint8_t(column.validity.data()[offset / 8]) & (1u << (offset % 8))))
           return false;
-        return key.filter->Contains(key.lanes.Load(column.values.data() + offset * key.lanes.width));
+        const auto lanes = key.lanes.In(column);
+        return key.filter->Contains(lanes.Load(column.values.data() + offset * lanes.step()));
       });
       if (keep) output.push_back(row);
     }

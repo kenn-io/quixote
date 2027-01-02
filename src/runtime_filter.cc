@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "runtime_filter.h"
+#include "batch.h"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -25,14 +26,14 @@ auto WithLane(KeyLanes lanes, const F& f) {
 }  // namespace
 
 std::optional<KeyLanes> KeyLanes::Of(const Type& type) {
-  if (const int bits = type.integer_bits()) {
-    if (type == Type::UInt64) return {};
-    return KeyLanes{static_cast<uint8_t>(bits / 8), !type.is_unsigned_integer()};
-  }
+  if (const int bits = type.integer_bits()) return KeyLanes{static_cast<uint8_t>(bits / 8), !type.is_unsigned_integer() || bits == 64};
+  if (type.id() == TypeId::Decimal128 && type.precision() <= 18) return KeyLanes{8, true, 8};
   if (type == Type::Date32 || type.id() == TypeId::kTime32) return KeyLanes{4, true};
   if (type == Type::Date64() || type.has_unit()) return KeyLanes{8, true};
   return {};
 }
+
+KeyLanes KeyLanes::In(const Column& column) const { return column.value_width ? KeyLanes{column.value_width, true} : *this; }
 
 int64_t KeyLanes::Load(const std::byte* value) const {
   return WithLane(*this, [&]<class T>(T lane) -> int64_t {
@@ -194,11 +195,11 @@ uint64_t RuntimeMaskScalar(const RuntimeFilter& f, const std::byte* p, unsigned 
 }
 
 uint64_t RuntimeFilter::Mask(const std::byte* p, KeyLanes lanes, unsigned count) const {
-  if (lanes.width == 8 || (lanes.width == 4 && lanes.has_sign)) return Mask(p, unsigned{lanes.width}, count);
+  if (!lanes.gap && (lanes.width == 8 || (lanes.width == 4 && lanes.has_sign))) return Mask(p, unsigned{lanes.width}, count);
   std::array<int64_t, 64> keys;
   WithLane(lanes, [&]<class T>(T lane) {
     for (unsigned i = 0; i < count; ++i) {
-      std::memcpy(&lane, p + i * sizeof(lane), sizeof(lane));
+      std::memcpy(&lane, p + i * lanes.step(), sizeof(lane));
       keys[i] = lane;
     }
   });

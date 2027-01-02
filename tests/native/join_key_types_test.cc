@@ -112,12 +112,13 @@ void EveryPairOfIntegers(bool sorted) {
         CHECK(f.Run("SELECT count(*), CAST(sum(v) AS BIGINT) FROM t WHERE k IN (SELECT k FROM s)", disk).first == expected);
         CHECK(f.Run("SELECT count(*) FROM s WHERE NOT EXISTS (SELECT 1 FROM t WHERE t.k = s.k)", disk).first == std::to_string(without));
       }
-      // Few keys, so that only their rows come from the scan. UBIGINT has numbers that no filter can have.
+      // Few keys, so that only their rows come from the scan. UBIGINT and a type with a sign are compared as DECIMAL(20, 0), which
+      // has numbers that no filter can have.
       f.Memory("s", right.name, {"5", "44"});
       const auto [few, rows_out] = f.Run("SELECT count(*), CAST(min(t.k) AS BIGINT) FROM t JOIN s ON t.k = s.k");
       const auto wanted = std::ranges::count_if(rows, [](Int128 n) { return n == 5 || n == 44; });
       CHECK(few == std::to_string(wanted) + "|5");
-      const bool filters = left.name != "UBIGINT" && right.name != "UBIGINT";
+      const bool filters = (left.name != "UBIGINT" && right.name != "UBIGINT") || (!left.least && !right.least);
       if (filters != (rows_out == static_cast<uint64_t>(wanted))) std::fprintf(stderr, "%s with %s: %zu rows from the scan\n", left.name.c_str(), right.name.c_str(), static_cast<size_t>(rows_out));
       CHECK(filters ? rows_out == static_cast<uint64_t>(wanted) : rows_out == rows.size());
     }
@@ -205,10 +206,33 @@ void Times() {
     }
   }
 }
+
+// A DECIMAL with up to 18 digits is a whole number of its smallest unit.
+void Decimals(bool sorted) {
+  Fixture f;
+  const std::pair<std::string, std::string> types[]{{"DECIMAL(4, 1)", "0.1"}, {"DECIMAL(9, 2)", "0.01"}, {"DECIMAL(18, 0)", "1"}, {"DECIMAL(18, 4)", "0.0001"}};
+  // Each number from -3,000 to 2,999 once. The other side has the third one and 1,234.
+  constexpr int kRows = 6000;
+  int64_t sum = 0;
+  for (int64_t v = 0; v < kRows; ++v) if (const auto n = v * 7919 % kRows - 3000; n == -2998 || n == 1234) sum += v;
+  for (const auto& [type, unit] : types) {
+    const auto path = (f.dir / "decimals.parquet").generic_string();
+    WriteParquet(f.session.Sql("SELECT CAST((range * 7919 % 6000 - 3000) * " + unit + " AS " + type + ") AS k, range AS v FROM range(6000)" + (sorted ? " ORDER BY k" : "")),
+                 path, {.row_group_rows = 1000, .page_rows = 100, .overwrite = true});
+    RegisterParquet(f.session, "t", path);
+    f.session.Execute("CREATE OR REPLACE TABLE s AS SELECT CAST((range * 4232 - 2998) * " + unit + " AS " + type + ") AS k FROM range(2)");
+    for (const bool disk : {false, true}) {
+      const auto [got, scanned] = f.Run("SELECT count(*), CAST(sum(v) AS BIGINT) FROM t JOIN s ON t.k = s.k", disk);
+      if (got != "2|" + std::to_string(sum) || scanned > 100) std::fprintf(stderr, "%s: %s, %zu rows from the scan\n", type.c_str(), got.c_str(), static_cast<size_t>(scanned));
+      CHECK(got == "2|" + std::to_string(sum) && scanned <= 100);  // A filter for numbers far apart takes a few others, too.
+    }
+  }
+}
 }  // namespace
 
 int main() {
   for (const bool sorted : {false, true}) RUN(EveryPairOfIntegers(sorted));
   RUN(Times());
+  for (const bool sorted : {false, true}) RUN(Decimals(sorted));
   for (unsigned seed = 1; seed <= 3; ++seed) RUN(RandomJoins(seed));
 }

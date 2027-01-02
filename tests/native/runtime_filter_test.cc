@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 #include "runtime_filter.h"
+#include "batch.h"
 #include "check.h"
+#include "decimal.h"
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -79,6 +81,30 @@ void TestExactMapTakesTheWordsOfItsRange() {
   CHECK(filter.same_members(parallel) && filter.distinct_keys() == keys.size());
 }
 
+// A DECIMAL has 16 bytes, and a scan can hand it over with 4 or 8. The filter sees the same numbers each time.
+void TestDecimalsOfEachWidth() {
+  RuntimeFilter filter(-900, 900, 37, 256, std::pmr::new_delete_resource());
+  for (int64_t key = -900; key <= 900; key += 50) filter.Insert(key);
+  const auto of_type = KeyLanes::Of(quixote::Type::Decimal128(9, 2));
+  CHECK(of_type && !KeyLanes::Of(quixote::Type::Decimal128(19, 2)));
+  for (const uint8_t width : {0, 4, 8}) {
+    Column column;
+    column.value_width = width;
+    const auto lanes = of_type->In(column);
+    for (const unsigned count : {1u, 7u, 64u}) {
+      std::vector<std::byte> bytes(count * lanes.step());
+      uint64_t expected = 0;
+      for (unsigned i = 0; i < count; ++i) {
+        const Int128 key = -925 + 25 * int(i);
+        std::memcpy(bytes.data() + i * lanes.step(), &key, lanes.step());
+        expected |= uint64_t(filter.Contains(static_cast<int64_t>(key))) << i;
+        CHECK(lanes.Load(bytes.data() + i * lanes.step()) == key);
+      }
+      CHECK(filter.Mask(bytes.data(), lanes, count) == expected);
+    }
+  }
+}
+
 // Neighbors that belong to one word of the map are set together. With these steps they share a word, or are just in the next one.
 void TestKeysInSteps() {
   auto* resource = std::pmr::new_delete_resource();
@@ -101,6 +127,7 @@ void TestKeysInSteps() {
 int main() {
   TestExactMapTakesTheWordsOfItsRange();
   TestKeysInSteps();
+  TestDecimalsOfEachWidth();
   auto* resource = std::pmr::new_delete_resource();
   for (bool wide : {false, true}) {
     const int64_t lo = wide ? INT64_MIN : -511, hi = wide ? INT64_MAX : 777;
