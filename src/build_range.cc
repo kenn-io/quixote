@@ -23,15 +23,17 @@ std::shared_ptr<BuildRange> BuildRange::Make(const JoinPlan& join, std::shared_p
   if (std::ranges::any_of(terms->lower, fails) || std::ranges::any_of(terms->upper, fails) || (terms->reach && fails(*terms->reach))) return nullptr;
   std::shared_ptr<BuildRange> out(new BuildRange(std::move(gate)));
   const auto left_columns = join.left.plan->schema.fields.size();
-  // `upper` says that the right value is at least the one of the left row.
+  // `upper` says that the right value is at least the one of the left row. Returns false if an error in the right value could stay hidden:
+  // it counts also for a pair that the other half of a BETWEEN drops. Set() computes those that are added here, and finds it.
   const auto add = [&](const RangeTerms::Term& right, const RangeTerms::Bound& bound, bool upper) {
     const auto& value = bound.value;
-    if (!IsPlainNumber(right->type) || !IsPlainNumber(value->type) || !bound.is_exact()) return;
+    const bool safe = IsNonThrowingScanExpr(*right);
+    if (!IsPlainNumber(right->type) || !IsPlainNumber(value->type) || !bound.is_exact()) return safe;
     Int128 shift = 0;
     if (bound.shift) {
       // A whole number, or a length of time in the unit of both times.
       const auto& type = bound.shift->type;
-      if (bound.shift->op != Op::Literal || type.is_floating() || type.id() == TypeId::Decimal128) return;
+      if (bound.shift->op != Op::Literal || type.is_floating() || type.id() == TypeId::Decimal128) return safe;
       shift = bound.minus ? -Int128{bound.shift->value} : Int128{bound.shift->value};
     }
     auto& values = out->right_.values;
@@ -42,10 +44,11 @@ std::shared_ptr<BuildRange> BuildRange::Make(const JoinPlan& join, std::shared_p
       at = values.end() - 1;
     }
     out->bounds_.push_back({value, static_cast<size_t>(at - values.begin()), upper, -shift});
+    return true;
   };
-  for (const auto& bound : terms->lower) add(terms->key, bound, true);
-  for (const auto& bound : terms->upper) add(terms->key, bound, false);
-  if (terms->reach) add(terms->end, *terms->reach, true);
+  for (const auto& bound : terms->lower) if (!add(terms->key, bound, true)) return nullptr;
+  for (const auto& bound : terms->upper) if (!add(terms->key, bound, false)) return nullptr;
+  if (terms->reach && !add(terms->end, *terms->reach, true)) return nullptr;
   if (out->bounds_.empty()) return nullptr;
   for (auto& value : out->right_.values) value = RemapColumns(value, [&](size_t column) { return column - left_columns; });
   for (size_t i = 0; i < out->bounds_.size(); ++i) out->values_->Want(i);

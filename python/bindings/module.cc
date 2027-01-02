@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "bindings.h"
+#include "python_names.h"
 #include "batch.h"
 #include "expression.h"
 #include "file_error.h"
@@ -29,10 +30,11 @@
 #include <charconv>
 #include <cstdlib>
 #include <limits>
+#include <string>
 #include <string_view>
 #include <thread>
 #include <utility>
-#if defined(QUIXOTE_OPTIONAL_PYTHON)
+#if defined(QUIXOTE_OPTIONAL_PYTHON) && !defined(_WIN32)
 #include <dlfcn.h>
 #endif
 #include <nanobind/stl/string.h>
@@ -1897,14 +1899,22 @@ NB_MODULE(_native, module) {
 
 #if defined(QUIXOTE_OPTIONAL_PYTHON)
 #undef PyInit__native
-// A program can load this file as the ADBC driver before it has Python. The system fills the references to Python only then, so they
+#if !defined(_WIN32)  // Windows has these in python_names.cc.
+namespace quixote::python {
+const char* MissingPythonName() noexcept { return PyModuleDef_Init ? nullptr : ""; }
+void* FindInPython(const char* name) noexcept { return dlsym(RTLD_DEFAULT, name); }
+}  // namespace quixote::python
+#endif
+// A program can load this file as the ADBC driver before it has Python. Its references to Python are filled only then, so they
 // stay empty when Python comes later. The module cannot work in such a process, and none of these references can be used to say so.
 extern "C" NB_EXPORT PyObject* PyInit__native() {
-  if (PyModuleDef_Init) return quixote_start_module();
-  const auto set_error = reinterpret_cast<void (*)(PyObject*, const char*)>(dlsym(RTLD_DEFAULT, "PyErr_SetString"));
-  const auto type = static_cast<PyObject**>(dlsym(RTLD_DEFAULT, "PyExc_ImportError"));
+  const auto missing = quixote::python::MissingPythonName();
+  if (!missing) return quixote_start_module();
+  const auto set_error = reinterpret_cast<void (*)(PyObject*, const char*)>(quixote::python::FindInPython("PyErr_SetString"));
+  const auto type = static_cast<PyObject**>(quixote::python::FindInPython("PyExc_ImportError"));
   // Without these two, Python says itself that the module has not started.
-  if (set_error && type) set_error(*type, "Quixote cannot start: this program loaded the same file as an ADBC driver before it started Python. Start Python first");
+  if (set_error && type) set_error(*type, *missing ? (std::string("Quixote cannot start: this Python has no ") + missing).c_str()
+    : "Quixote cannot start: this program loaded the same file as an ADBC driver before it started Python. Start Python first");
   return nullptr;
 }
 #endif

@@ -653,6 +653,15 @@ void SwissTable::reserve(size_t groups) {
   if (next > log_blocks_ && bytes_for(next) <= spare_bytes_) grow(next);
 }
 
+void SwissTable::loosen(uint64_t most_bytes) {
+  if (hashes_.empty() || log_blocks_ == 29 || !crowded(num_inserted_, log_blocks_) || bytes_for(log_blocks_ + 1) > most_bytes) return;
+  try {
+    grow(log_blocks_ + 1);
+  } catch (const EngineError& error) {
+    if (error.code() != ErrorCode::ResourceLimit) throw;  // Others can have taken the memory since the caller looked.
+  }
+}
+
 uint64_t SwissTable::GrowthBytes(size_t groups) const {
   const size_t after = num_inserted_ + groups, pages = hashes_.size();
   uint64_t bytes = 0;
@@ -717,12 +726,13 @@ void SwissTable::grow(int next) {
   assert(id == num_inserted_);
 }
 
-void SwissTable::init_for_merge(uint32_t groups, int bits) {
+void SwissTable::init_for_merge(uint32_t groups, int bits, uint64_t most_bytes) {
   int log_blocks = bits;
   while (groups >= num_groups_for_resize(log_blocks)) {
     if (log_blocks == 29) throw EngineError(ErrorCode::ResourceLimit, "too many groups");
     ++log_blocks;
   }
+  if (log_blocks < 29 && crowded(groups, log_blocks) && bytes_for(log_blocks + 1) <= most_bytes) ++log_blocks;
   const int stride = num_block_bytes_from_num_groupid_bits(num_groupid_bits_from_log_blocks(log_blocks));
   blocks_.assign(num_bytes_total_blocks(stride, log_blocks) / 8, 0);
   for (size_t i = 0; i < size_t{1} << log_blocks; ++i) blocks_[i * (stride / 8)] = kHighBitOfEachByte;

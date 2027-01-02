@@ -878,7 +878,7 @@ void DistinctFinalTaskClaimAndResume() {
     CHECK(target.size() <= before + 2);
     ++turns;
     if (done) break;
-    CHECK(distinct.ClaimFinalTask(1) == SIZE_MAX);
+    CHECK(distinct.ClaimFinalTask(0) == SIZE_MAX);
   }
   CHECK(turns >= 9 && distinct.MarkFinalTaskDone());
   CHECK(distinct.ClaimFinalTask(1) == SIZE_MAX);
