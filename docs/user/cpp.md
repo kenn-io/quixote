@@ -392,6 +392,32 @@ such as `Next()` or a release callback, may call `Session::Cancel()` too. Quixot
 calls `RequestCancel()` on another thread, or after your code has returned, so do not wait
 for it there.
 
+### Wait without holding a thread (experimental)
+
+If many queries wait on external readiness at once, `Session::FromSource(std::shared_ptr<PollBatchSource>)`
+lets a single-use source park without occupying a waiting thread. `PollNext(SourceWake)`
+runs on an engine worker thread without holding any engine lock and must not block: return
+a `Batch`, `BatchEnd{}`, or keep `wake` and return `BatchPending{}` until `wake.Wake()` is
+called from any thread.
+
+```cpp
+--8<-- "examples/cpp/poll_source.cc"
+```
+
+The program prints `total=42`.
+
+- **Wake tokens.** After `Wake()`, the token is empty (`!wake`) and another `Wake()` does
+  nothing. Dropping `wake` without calling `Wake()` is allowed after returning a `Batch` or
+  `BatchEnd{}`, or after `RequestCancel()`; dropping a live token after `BatchPending{}`
+  fails the query on an engine worker thread, never on the caller's thread.
+- **Single use.** Like `BatchSource`, each `PollBatchSource` can be executed once; a second
+  execution fails with `ErrorCode::Invalid`.
+- **Memory while waiting.** While parked on `BatchPending{}`, the query keeps its memory
+  reservation. By default a query reserves a quarter of the runtime's memory, so four or
+  five idle waiting queries block every other query (even `SELECT 1`). Set
+  `ExecutionOptions::memory_limit` low (or use a small session limit) when many poll
+  queries may wait at the same time.
+
 ## Look up tables on demand
 
 If your application has many tables, you do not have to register each of them.

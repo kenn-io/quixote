@@ -14,7 +14,7 @@ import name.
 
 ## Python wheel
 
-Release 0.10.0 has wheels for CPython 3.11 through 3.15 on Linux with x86-64 or ARM
+Release 0.10.1 has wheels for CPython 3.11 through 3.15 on Linux with x86-64 or ARM
 (`manylinux_2_28`), Apple Silicon with macOS 15 or later, and Windows x86-64. Linux on
 ARM (`aarch64`) is, for example, AWS Graviton or a Linux container on a Mac.
 The wheel has no Python dependencies. Add `pyarrow` to run the examples, which

@@ -873,17 +873,36 @@ void ItCanBeCancelledAtAnyTime() {
   }
 }
 
+// A source that is asked for rows and never waits itself. This one always has some.
+class PolledTable final : public PollBatchSource {
+ public:
+  explicit PolledTable(Table table) : table_(std::move(table)) {}
+  const Schema& schema() const override { return table_.schema(); }
+  BatchPoll PollNext(SourceWake) override {
+    if (next_ == table_.batches().size()) return BatchEnd{};
+    return table_.batches()[next_++];
+  }
+  void RequestCancel() noexcept override {}
+
+ private:
+  const Table table_;
+  size_t next_ = 0;
+};
+
 // These cannot run twice, or show what one run has done.
 void SomeWaitForAllOfTheirMemory() {
   World world;
   const auto table = world.session.Sql("SELECT * FROM t").Collect();
   world.session.RegisterQuery("once", world.session.FromSource(std::make_shared<BatchesSource>(table)));
+  world.session.RegisterQuery("polled", world.session.FromSource(std::make_shared<PolledTable>(table)));
   auto large = world.Fill(8 * kMiB);
   auto source = QueryAccess::StartCollect(world.session.Sql("SELECT v FROM once WHERE k = 500"));
+  auto polled = QueryAccess::StartCollect(world.session.Sql("SELECT v FROM polled WHERE k = 500"));
   auto profile = QueryAccess::StartCollect(world.session.Sql(kLookup), {.profile = true});
-  CHECK(StillWaits(source) && StillWaits(profile));
+  CHECK(StillWaits(source) && StillWaits(polled) && StillWaits(profile));
   large.clear();
   CHECK(World::Sums(source.Finish()).SameRows(world.expected[0]));
+  CHECK(World::Sums(polled.Finish()).SameRows(world.expected[0]));
   const auto profiled = profile.Finish();
   CHECK(World::Sums(profiled).SameRows(world.expected[0]) && profiled.profile()->peak_reserved_bytes >= kLimit);
 }

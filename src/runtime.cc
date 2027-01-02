@@ -98,6 +98,12 @@ struct RuntimeState : MemoryObserver {
       else first = &query;
       last = &query;
     }
+    void Prepend(QueryState& query, Link member) noexcept {
+      query.*member = {nullptr, first};
+      if (first) (first->*member).previous = &query;
+      else last = &query;
+      first = &query;
+    }
     void Remove(QueryState& query, Link member) noexcept {
       auto& link = query.*member;
       if (link.previous) (link.previous->*member).next = link.next;
@@ -211,7 +217,10 @@ struct RuntimeState : MemoryObserver {
       query->registered_at_ = std::chrono::steady_clock::now();
     }
     query->registry_position_ = queries.insert(queries.end(), query);
-    ++queued;
+    ++queued, ++unseen;
+    wants_least = std::min(wants_least, query->reservation_);
+    limit_most = std::max(limit_most, query->limit_);
+    if (query->small_bytes_) ++may_try, small_part = query->small_bytes_;
     if (ledger->pages) ledger->pages->QueryBegins();
   }
 
@@ -317,10 +326,10 @@ struct RuntimeState : MemoryObserver {
   }
 
   // Queues the last step of a query once nothing else of it runs or is ready to. Contexts that wait stay so, since
-  // only a task of the query could wake them.
+  // only a task of the query or an external PollBatchSource wake could wake them.
   void QueuePublishLocked(QueryState& query) noexcept {
     if (query.publisher_ == SIZE_MAX || query.phase_ != QueryState::Phase::Active || query.pending_ ||
-        query.cpu_ready_ || query.io_ready_) return;
+        query.external_waiting_ || query.cpu_ready_ || query.io_ready_) return;
     if (query.IsCancelPending()) {
       CancelLocked(query);
       return;
@@ -373,6 +382,8 @@ struct RuntimeState : MemoryObserver {
     query.admission_ended_ = false;
     CloseLocked(query);
     ++queued;
+    wants_least = std::min(wants_least, query.reservation_);
+    limit_most = std::max(limit_most, query.limit_);
     query.gave_back_ = true;
     WaitsLocked(query, query.waits_since_);
     RefreshCpu(query);
@@ -393,12 +404,13 @@ struct RuntimeState : MemoryObserver {
     WaitsNoMore(query);
     if (query.phase_ == QueryState::Phase::Admission || query.begins_again_) EndAdmissionLocked(query);
     queued -= query.phase_ == QueryState::Phase::Admission;
+    may_try -= query.phase_ == QueryState::Phase::Admission && query.small_bytes_;
     EndAgainLocked(query);
     EndSmallLocked(query);
     CloseLocked(query);
     query.gave_back_ = false;  // What is left to do needs no more memory.
     givers -= std::exchange(query.counts_as_giver_, false);
-    if (query.phase_ != QueryState::Phase::Stopping) ++stopping_queries;
+    if (query.phase_ != QueryState::Phase::Stopping) stopping.Append(query, &QueryState::stop_link_);
     query.phase_ = QueryState::Phase::Stopping;
     query.terminal_.store(true, std::memory_order_release);
     RemoveCpu(query);
@@ -436,8 +448,8 @@ struct RuntimeState : MemoryObserver {
   // and takes it back before its contexts run again. A finished batch goes to the reader without that. One that tries with a small part
   // has no rows yet, and stops if somebody needs that.
   static bool Rests(const QueryState& query) noexcept {
-    return query.has_reader_ && !query.begun_small_ && query.phase_ == QueryState::Phase::Active && !query.pending_ && !query.cpu_ready_ &&
-           !query.io_ready_ && !query.reading_.load(std::memory_order_seq_cst);
+    return query.has_reader_ && !query.begun_small_ && query.phase_ == QueryState::Phase::Active && !query.pending_ && !query.external_waiting_ &&
+           !query.cpu_ready_ && !query.io_ready_ && !query.reading_.load(std::memory_order_seq_cst);
   }
   // For a query that waits: whether nobody will read the other result before it goes on. Its own reader cannot do both at the same time.
   static bool IsLeft(const QueryState& query, const QueryState& waiting, int64_t now) noexcept {
@@ -675,9 +687,17 @@ struct RuntimeState : MemoryObserver {
     auto last = last_look.load(std::memory_order_relaxed);
     if (now - last < IdleTimeSettings().look.load(std::memory_order_relaxed) / 4 ||
         !last_look.compare_exchange_strong(last, now, std::memory_order_relaxed)) return;
+    time_passes = true;
     lock ? PumpTasksLocked(*lock) : PumpTasks();
   }
 
+  // All small parts together are one part less than what four queries with the usual limit leave. Programs nearly always hold some results,
+  // and if the next large query lacked just their bytes, a small one would have to stop each time a large one begins, and wait behind all of
+  // those.
+  bool IsSmallPartLeft(uint64_t bytes) const noexcept {
+    const auto most = options.memory_limit / kSmallShare;
+    return begin_small_with || Plus(small_bytes, bytes) <= std::max(bytes, most - std::min(most, bytes));
+  }
   // A small part of the memory for a query that does not find the whole. All of these together are a little less than what four queries with
   // the usual limit leave. And the older query with the largest limit, `wants_most`, whether it waits or may have to begin again, still fits
   // beside them and what callers hold, once all others have ended. So however many small ones come, it gets its turn.
@@ -687,10 +707,7 @@ struct RuntimeState : MemoryObserver {
   // these, who have to wait for them anyway.
   bool FindSmallPartLocked(const QueryState& query, MemoryLedger::Commitments promised, uint64_t wants_most, OpenLook& look) noexcept {
     const auto bytes = query.small_bytes_, all = options.memory_limit, small = Plus(small_bytes, bytes);
-    // One small part less than what these four leave. Programs nearly always hold some results, and if the next large query lacked just
-    // their bytes, a small one would have to stop each time a large one begins, and wait behind all of those.
-    const auto most = all / kSmallShare;
-    if (!bytes || (small > std::max(bytes, most - std::min(most, bytes)) && !begin_small_with)) return false;
+    if (!bytes || !IsSmallPartLeft(bytes)) return false;
     if (query.has_reader_) {
       if (!look.streams) {
         look.streams.emplace(0, 0);
@@ -708,6 +725,29 @@ struct RuntimeState : MemoryObserver {
       if (Plus(Plus(promised.held, keep), Plus(std::max(lacks, wants_most), bytes)) > all) return false;
     }
     return Plus(Plus(promised.held, wants_most), small) <= all && FindMemoryLocked(query, bytes, Plus(promised.held, promised.reserved), false, look);
+  }
+
+  // Whether anybody who waits for memory can begin now, or has to fail. This runs after nearly every step of every query, and hundreds can
+  // wait, so it does not look at each of them.
+  //
+  // Nobody can if what is free is too little even for the one that wants the least, also with all that open results could lend and with all
+  // small parts, and if no small part is left for one that may try. And nobody has to fail if the results that callers hold leave room for
+  // the largest limit. These numbers are always those of now. So whoever frees memory, for whatever reason, need not say so, and none of
+  // these reasons can be forgotten.
+  bool CanSomebodyBegin(MemoryLedger::Commitments promised, uint64_t missing) const noexcept {
+    const auto all = options.memory_limit;
+    auto free = all - std::min(all, Plus(Plus(promised.held, promised.reserved), missing));
+    const bool may_begin_small = may_try && IsSmallPartLeft(small_part);
+    const auto enough = [&] { return wants_least <= Plus(free, small_bytes) || (may_begin_small && small_part <= free); };
+    if (limit_most > all - std::min(all, promised.held) || enough()) return true;
+    EachOpen([&](const QueryState& open) { return free = Plus(free, Unused(open)), !enough(); });
+    return enough();
+  }
+  // The new ones that cannot begin wait from now on. They are the last in the list.
+  void NewOnesWait(OpenLook& look) noexcept {
+    for (auto query = queries.rbegin(); unseen && query != queries.rend(); ++query, --unseen)
+      if ((*query)->phase_ == QueryState::Phase::Admission) WaitsLocked(**query, look.Time());
+    unseen = 0;
   }
 
   // Who gets memory, the oldest first, and each that fits.
@@ -730,8 +770,15 @@ struct RuntimeState : MemoryObserver {
     // The largest limit of a query before this one that waits, and the same with those that try with a small part and may have to begin again.
     // Not what it reserves: results that callers hold count against the limit.
     uint64_t wants_most = 0;
+    const bool all = time_passes.exchange(false, std::memory_order_relaxed);
+    if (!all && !CanSomebodyBegin(promised, missing)) return NewOnesWait(look);
+    uint64_t least = UINT64_MAX, most = 0;
+    bool has_begun = false;
     for (const auto& query : queries) {
       if (query->phase_ != QueryState::Phase::Admission && !query->begins_again_ && !query->begun_small_) continue;
+      // Once one has begun, there is nearly always nothing left for those behind it. They have been looked at before, or are new.
+      if (std::exchange(has_begun, false) && !all && !CanSomebodyBegin(promised, missing)) return NewOnesWait(look);
+      ++looks;
       if (query->cancel_token_.cancelled()) {
         CancelLocked(*query);
         continue;
@@ -751,9 +798,12 @@ struct RuntimeState : MemoryObserver {
             TellSmallLocked(*query);
             promised = ledger->commitments();
             look.streams.reset();
+            has_begun = true;
           } else {
             wants_most = std::max(wants_most, query->limit_);
-            if (query->limit_ <= held_free && StopSmallLocked(*query, rest, Plus(Plus(held, reserved), missing), query->has_reader_, look)) return;
+            least = std::min(least, query->reservation_), most = std::max(most, query->limit_);
+            if (query->limit_ <= held_free && StopSmallLocked(*query, rest, Plus(Plus(held, reserved), missing), query->has_reader_, look))
+              return NewOnesWait(look);
           }
           continue;
         }
@@ -780,16 +830,18 @@ struct RuntimeState : MemoryObserver {
           RefreshIo(*query);
           promised = ledger->commitments();
           look.streams.reset();
+          has_begun = true;
           continue;
         }
         if (!fits && (query->begins_again_ || !begin_small_with) &&
             StopSmallLocked(*query, needed, Plus(Plus(held, reserved), missing), query->has_reader_, look)) {
           WaitsLocked(*query, look.Time());
-          return;
+          return NewOnesWait(look);
         }
         const bool small = !fits && !query->begins_again_ && FindSmallPartLocked(*query, promised, wants_most, look);
         if (query->begins_again_ || (!fits && !small)) {
           wants_most = std::max(wants_most, query->limit_);
+          least = std::min(least, query->reservation_), most = std::max(most, query->limit_);
           KeepWaitingLocked(*query, look);
           continue;
         }
@@ -800,6 +852,7 @@ struct RuntimeState : MemoryObserver {
         promised = ledger->commitments();
         if (!query->budget_->state()->active) {  // Meanwhile a query that runs has got more.
           query->budget_.reset();
+          least = std::min(least, query->reservation_), most = std::max(most, query->limit_);
           WaitsLocked(*query, look.Time());
           continue;
         }
@@ -813,6 +866,7 @@ struct RuntimeState : MemoryObserver {
           ledger->trying.store(++small_starts, std::memory_order_relaxed);
           small_bytes += query->small_bytes_;
           wants_most = std::max(wants_most, query->limit_);
+          least = std::min(least, query->reservation_), most = std::max(most, query->limit_);
           wrapped = query->small_start_->Begin(query->prepared_, query->small_bytes_);
         }
         const auto& invoke = small ? wrapped : query->prepared_;
@@ -841,6 +895,7 @@ struct RuntimeState : MemoryObserver {
         query->phase_ = QueryState::Phase::Active;
         EndAdmissionLocked(*query);
         --queued;
+        may_try -= query->small_bytes_ != 0;
         if (query->has_reader_) OpenLocked(*query), look.streams.reset();
         WaitsNoMore(*query);
         query->cpu_ready_ = serial ? 1 : query->context_count_;
@@ -848,10 +903,12 @@ struct RuntimeState : MemoryObserver {
         QUIXOTE_TRACE(task_trace::Record(task_trace::Kind::query_admit, query.get());
           for (std::size_t i = 0; i < query->cpu_ready_; ++i)
             task_trace::Record(task_trace::Kind::context_ready, query.get(), 0, (i << 1) | 1);)
+        has_begun = true;
       } catch (...) {
         FailLocked(*query, std::current_exception());
       }
     }
+    wants_least = least, limit_most = most, unseen = 0;
   }
 
   struct NextCpuTask {
@@ -888,7 +945,7 @@ struct RuntimeState : MemoryObserver {
     cpu_away += cpu_task;
     // Nearly always this takes no time. If not, a worker that does something else looks for contexts after that. Only if
     // there is none, or if sources are to be cancelled, others start now.
-    if (cpu_inflight > cpu_away && !stopping_queries) lock.unlock();
+    if (cpu_inflight > cpu_away && !stopping.first) lock.unlock();
     else Pump(lock, nullptr);
     {
       const Frame frame(*this, cpu_task);
@@ -1174,7 +1231,10 @@ struct RuntimeState : MemoryObserver {
     QueuePublishLocked(*query);
     // If the query waited only for this call, the cleanup runs here. It destroys sources and functions of the host. That
     // can wait too, and only this kind of thread may. So it comes before the queries that others could clean up.
-    if (IsDue(*query)) queries.splice(queries.begin(), queries, query->registry_position_);
+    if (IsDue(*query)) {
+      stopping.Remove(*query, &QueryState::stop_link_);
+      stopping.Prepend(*query, &QueryState::stop_link_);
+    }
     Pump(lock, nullptr);
   }
 
@@ -1210,7 +1270,7 @@ struct RuntimeState : MemoryObserver {
   }
 
   NextCpuTask ClaimCpuDirectLocked() noexcept {
-    if (stopping_queries || cpu_inflight >= cpu->capacity()) return {};
+    if (stopping.first || cpu_inflight >= cpu->capacity()) return {};
     auto* ready = cpu_unassigned.first ? cpu_unassigned.first : cpu_assigned.first;
     if (!ready) return {};
     auto& query = *ready;
@@ -1315,13 +1375,18 @@ struct RuntimeState : MemoryObserver {
 
   void MemoryChanged() noexcept override { PumpTasks(); }
 
-  static bool IsDue(const QueryState& query) noexcept {
-    return query.phase_ == QueryState::Phase::Stopping && !query.hook_running_ &&
-           (query.pending_ == 0 || (query.hook_needed_ && !query.hook_called_));
+  static bool IsDue(const QueryState& query, bool on_worker = true) noexcept {
+    if (query.phase_ != QueryState::Phase::Stopping || query.hook_running_) return false;
+    if (query.hook_needed_ && !query.hook_called_) return on_worker || !query.hook_on_worker_only_;
+    return query.pending_ == 0;
   }
-  bool CleanupDueLocked() const noexcept {
-    return stopping_queries && std::ranges::any_of(queries, [](const auto& query) { return IsDue(*query); });
+  // The first one that is due. Few queries end at a time, and hundreds can wait, so those that end have a list of their own.
+  QueryState* DueLocked(bool on_worker = true) const noexcept {
+    auto* query = stopping.first;
+    while (query && !IsDue(*query, on_worker)) query = query->stop_link_.next;
+    return query;
   }
+  bool CleanupDueLocked() const noexcept { return DueLocked(); }
 
   // The rule for whoever pumps and then releases the lock: if a query is due and nobody has claimed it, a task
   // for it is on its way, or one that runs now looks for it before it ends.
@@ -1354,24 +1419,22 @@ struct RuntimeState : MemoryObserver {
   }
 
   // Claims the next query whose cancel hook or cleanup is due.
-  std::shared_ptr<QueryState> NextCleanupLocked(bool& call_hook) noexcept {
+  std::shared_ptr<QueryState> NextCleanupLocked(bool& call_hook, bool on_worker) noexcept {
     // Whoever claims one passes on the rest. All CPU workers read this in each turn, so it changes only if it
     // has to.
     if (cleanup_due.load(std::memory_order_relaxed)) cleanup_due.store(false, std::memory_order_relaxed);
     std::shared_ptr<QueryState> next;
-    if (stopping_queries) {
-      const auto found = std::ranges::find_if(queries, [](const auto& query) { return IsDue(*query); });
-      if (found != queries.end()) next = *found;
-    }
-    if (next) {
+    if (const auto* due = DueLocked(on_worker)) {
+      next = *due->registry_position_;
       if (next->IsCancelPending()) CancelLocked(*next);
       call_hook = next->hook_needed_ && !next->hook_called_;
       if (call_hook) {
         next->hook_called_ = true;
         next->hook_running_ = true;
+        next->hook_on_worker_only_ = false;
       } else {
         next->phase_ = QueryState::Phase::Finalizing;
-        --stopping_queries;
+        stopping.Remove(*next, &QueryState::stop_link_);
         RemoveCpu(*next);
         RemoveIo(*next);
       }
@@ -1381,13 +1444,14 @@ struct RuntimeState : MemoryObserver {
 
   // Admits queries and starts tasks. With `clean`, it returns the next query whose hook or cleanup is due.
   std::shared_ptr<QueryState> PumpLocked(std::unique_lock<std::mutex>& lock, bool clean, bool& call_hook) noexcept {
-    auto cleanup = clean ? NextCleanupLocked(call_hook) : nullptr;
+    const bool on_worker = OnWorker();
+    auto cleanup = clean ? NextCleanupLocked(call_hook, on_worker) : nullptr;
     if (cleanup) return cleanup;
     AdmitLocked();
     for (;;) {
       if (kept_contexts && cpu_inflight <= cpu_away) FreeKeptContexts();
       // Admission or the preceding submission may have failed a query.
-      if (clean) cleanup = NextCleanupLocked(call_hook);
+      if (clean) cleanup = NextCleanupLocked(call_hook, on_worker);
       if (cleanup) return cleanup;
       bool launched = false;
       if (io_ready.first && io_inflight < io->capacity()) {
@@ -1400,7 +1464,7 @@ struct RuntimeState : MemoryObserver {
           catch (...) { FailLocked(query, std::current_exception()); }
         } else LaunchLocked(*query.registry_position_, index, false, lock);
         launched = true;
-        if (clean) cleanup = NextCleanupLocked(call_hook);
+        if (clean) cleanup = NextCleanupLocked(call_hook, on_worker);
         if (cleanup) return cleanup;
       }
       auto* ready = cpu_unassigned.first ? cpu_unassigned.first : cpu_assigned.first;
@@ -1527,6 +1591,10 @@ struct RuntimeState : MemoryObserver {
       if (cleanup && slots) ++*slots;
       // A hook or a destructor of the host can go on for long, and a hook can even wait for another query.
       if (cleanup) GoAwayLocked(lock, slots == &cpu_inflight, claimed, allow_waiting_handover);
+      else if (CleanupDueLocked()) {
+        HandOverLocked();
+        if (allow_waiting_handover && !handed_over) HandOverWaitingLocked(lock);
+      }
       assert(EachDueIsToldLocked());
       lock.unlock();
       QUIXOTE_TRACE(task_trace::Mark(task_trace::Kind::complete_unlocked);)
@@ -1851,7 +1919,7 @@ struct RuntimeState : MemoryObserver {
     }
   }
 
-  std::size_t stopping_queries = 0;
+  ReadyQueue stopping;  // Queries in Phase::Stopping.
   // Streams that have begun, and how many there are. Changes under the mutex.
   ReadyQueue open_results;
   std::atomic<std::size_t> open_count{0};
@@ -1862,6 +1930,15 @@ struct RuntimeState : MemoryObserver {
   uint64_t small_bytes = 0;
   static constexpr uint64_t kSmallShare = 16;
   std::atomic<uint64_t> begin_small_with{0};  // See RuntimeAccess::BeginSmallWith().
+  // The least memory that one of them wants, and the largest limit. The one that it was can have gone since. Then the next look at all of
+  // them comes sooner than it has to, and finds out the new numbers. See CanSomebodyBegin().
+  uint64_t wants_least = UINT64_MAX, limit_most = 0;
+  std::size_t may_try = 0;  // How many of those that have not begun may do so with a small part,
+  uint64_t small_part = 0;  // and how much that is.
+  std::size_t unseen = 0;  // How many have come since AdmitLocked() was here.
+  // Set by Look(): what idle results give back, and how long somebody waits for them, depends on the time.
+  std::atomic<bool> time_passes{false};
+  uint64_t looks = 0;  // How many times a query that waits was looked at. For tests.
   std::atomic<int64_t> last_look{0};
   std::atomic<uint64_t> next_session_id{1};
   uint64_t next_execution_id = 1;
@@ -2082,7 +2159,71 @@ void QueryState::WantMore() noexcept {
 }
 bool QueryState::IsLastTask() const noexcept {
   std::lock_guard lock(runtime_->mutex);
-  return phase_ == Phase::Active && pending_ == 1 && !cpu_ready_ && !io_ready_;
+  return phase_ == Phase::Active && pending_ == 1 && !external_waiting_ && !cpu_ready_ && !io_ready_;
+}
+
+bool QueryState::BeginExternalWait() noexcept {
+  if (IsForkedChild()) return false;
+  std::lock_guard lock(runtime_->mutex);
+  if (phase_ != Phase::Active) return false;
+  ++external_waiting_;
+  return true;
+}
+
+void QueryState::EndExternalWait() noexcept {
+  if (IsForkedChild()) return;
+  std::unique_lock lock(runtime_->mutex);
+  if (external_waiting_) --external_waiting_;
+  runtime_->QueuePublishLocked(*this);
+  runtime_->PumpTasksLocked(lock);
+}
+
+void QueryState::EndExternalWaitAndWake() noexcept {
+  if (IsForkedChild()) return;
+  {
+    std::unique_lock lock(runtime_->mutex);
+    if (external_waiting_) --external_waiting_;
+    wake_state_.fetch_add(2);
+    runtime_->WakeLocked(*this, SIZE_MAX, Whom::All);
+    runtime_->QueuePublishLocked(*this);
+    runtime_->PumpTasksLocked(lock);
+  }
+  if (after_wake) after_wake();
+}
+
+// RuntimeState::queries holds a shared_ptr<QueryState> until RunCleanup has cleared all
+// query teardown state (contexts, prepared pipeline, cancel hook, session) on an engine worker
+// thread, so even if a caller's temporary lock() outlives Phase::Done, no teardown runs here.
+void QueryState::FailFromExternalWait(std::exception_ptr error) noexcept {
+  if (IsForkedChild()) return;
+  {
+    std::unique_lock lock(runtime_->mutex);
+    if (external_waiting_) --external_waiting_;
+    if (error) {
+      runtime_->FailLocked(*this, std::move(error));
+      if (hook_needed_ && !hook_called_) hook_on_worker_only_ = true;
+    }
+    runtime_->PumpTasksLocked(lock);
+  }
+  error = nullptr;  // Destroy after releasing runtime_->mutex.
+}
+
+SourceWake PollLease::MakeWake(std::shared_ptr<PollLease> lease) noexcept {
+  return SourceWake(std::move(lease));
+}
+
+void RetirePollLease(const std::shared_ptr<PollLease>& lease) noexcept {
+  if (!lease) return;
+  uint8_t s = lease->state.load(std::memory_order_acquire);
+  while (s != PollLease::kDone && s != PollLease::kWoken && s != PollLease::kAbandoned) {
+    if (lease->state.compare_exchange_weak(s, PollLease::kDone, std::memory_order_acq_rel,
+                                           std::memory_order_acquire)) {
+      if (s == PollLease::kWaiting) {
+        if (auto q = lease->query.lock()) q->EndExternalWait();
+      }
+      return;
+    }
+  }
 }
 uint32_t QueryState::BegunIO(std::size_t index) const { return (*contexts_)[index].begun_io; }
 
@@ -2257,6 +2398,12 @@ std::size_t RuntimeAccess::IoCapacity(const SessionBinding& binding) {
 
 std::size_t RuntimeAccess::CpuCapacity(const SessionBinding& binding) {
   return binding.runtime->state_->options.cpu_threads;
+}
+
+uint64_t RuntimeAccess::LooksAtWaiting(const SessionBinding& binding) {
+  auto& state = *binding.runtime->state_;
+  std::lock_guard lock(state.mutex);
+  return state.looks;
 }
 
 std::size_t RuntimeAccess::Queries(const SessionBinding& binding) {
@@ -2483,6 +2630,73 @@ void QueryState::ShareHostCall(std::size_t helpers, const std::function<void()>&
 }  // namespace quixote::detail
 
 namespace quixote {
+
+SourceWake::SourceWake(std::shared_ptr<detail::PollLease> lease) noexcept : lease_(std::move(lease)) {}
+SourceWake::SourceWake(SourceWake&& other) noexcept = default;
+SourceWake& SourceWake::operator=(SourceWake&& other) noexcept {
+  if (this == &other) return *this;
+  SourceWake old(std::move(lease_));
+  lease_ = std::move(other.lease_);
+  return *this;
+}
+SourceWake::operator bool() const noexcept {
+  return lease_ != nullptr && !lease_->woken.load(std::memory_order_acquire);
+}
+
+void SourceWake::Wake() noexcept {
+  const auto& lease = lease_;
+  if (!lease) return;
+  lease->woken.store(true, std::memory_order_release);
+  uint8_t s = lease->state.load(std::memory_order_acquire);
+  for (;;) {
+    if (s == detail::PollLease::kInPoll) {
+      if (lease->state.compare_exchange_weak(s, detail::PollLease::kWokenEarly,
+                                             std::memory_order_acq_rel, std::memory_order_acquire)) {
+        return;
+      }
+    } else if (s == detail::PollLease::kWaiting) {
+      if (lease->state.compare_exchange_weak(s, detail::PollLease::kWoken,
+                                             std::memory_order_acq_rel, std::memory_order_acquire)) {
+        if (auto q = lease->query.lock()) q->EndExternalWaitAndWake();
+        return;
+      }
+    } else {
+      return;
+    }
+  }
+}
+
+SourceWake::~SourceWake() {
+  auto lease = std::move(lease_);
+  if (!lease) return;
+  uint8_t s = lease->state.load(std::memory_order_acquire);
+  for (;;) {
+    if (s == detail::PollLease::kInPoll) {
+      if (lease->state.compare_exchange_weak(s, detail::PollLease::kAbandonedEarly,
+                                             std::memory_order_acq_rel, std::memory_order_acquire)) {
+        return;
+      }
+    } else if (s == detail::PollLease::kWaiting) {
+      if (lease->state.compare_exchange_weak(s, detail::PollLease::kAbandoned,
+                                             std::memory_order_acq_rel, std::memory_order_acquire)) {
+        if (auto q = lease->query.lock()) {
+          std::exception_ptr err;
+          try {
+            err = std::make_exception_ptr(
+                EngineError(ErrorCode::Invalid, "poll source dropped SourceWake without waking"));
+          } catch (...) {
+            err = std::current_exception();
+          }
+          q->FailFromExternalWait(std::move(err));
+        }
+        return;
+      }
+    } else {
+      return;
+    }
+  }
+}
+
 Runtime::Runtime(std::shared_ptr<detail::RuntimeState> state) : state_(std::move(state)) {}
 Runtime::~Runtime() {
   if (state_->MayWait()) Close();

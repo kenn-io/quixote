@@ -37,6 +37,7 @@ struct Input {
   explicit Input(Schema value, std::optional<double> rows = {}) : schema(std::move(value)), expected_rows(rows) {}
   explicit Input(Table value) : schema(value.schema()), table(std::move(value)) {}
   explicit Input(std::shared_ptr<BatchSource> value) : schema(value->schema()), source(std::move(value)) {}
+  explicit Input(std::shared_ptr<PollBatchSource> value) : schema(value->schema()), poll_source(std::move(value)) {}
   explicit Input(std::shared_ptr<ScanPlan> value) : schema(value->schema()), scan(std::move(value)) {}
   Input(Schema value, std::shared_ptr<const OpenSource> factory)
       : schema(std::move(value)), open(std::move(factory)) {}
@@ -53,11 +54,21 @@ struct Input {
   std::shared_ptr<SharedResult> shared;
   TreePtr<const JoinPlan> join;
   static bool Claim(BatchSource& value) { return !value.used_.exchange(true); }
-  bool ClaimSource() { return Claim(*source); }
+  static bool Claim(PollBatchSource& value) { return !value.used_.exchange(true); }
+  bool HasSource() const noexcept { return source || poll_source; }
+  const void* SourceKey() const noexcept {
+    return source ? static_cast<const void*>(source.get()) : static_cast<const void*>(poll_source.get());
+  }
+  bool ClaimSource() { return source ? Claim(*source) : Claim(*poll_source); }
+  void CancelSource() noexcept {
+    if (source) source->RequestCancel();
+    else if (poll_source) poll_source->RequestCancel();
+  }
   Schema schema;
   std::optional<double> expected_rows;
   std::optional<Table> table;
   std::shared_ptr<BatchSource> source;
+  std::shared_ptr<PollBatchSource> poll_source;
   // A host's table. PruneColumns gives each execution a `source` in its place.
   std::shared_ptr<const OpenSource> open;
   std::optional<uint64_t> estimated_rows;  // what the host says about that table
@@ -286,7 +297,7 @@ struct OutputState {
   std::atomic<bool> finished{false}, failed{false};
   std::atomic<bool> source_claimed{false};
   std::atomic<bool> sink_wake{false};
-  std::atomic<bool> stopped{false}, limit_reached{false};
+  std::atomic<bool> stopped{false}, limit_reached{false}, input_stopped{false};
   // Set during planning if not every context comes to the stage before this one: how many have joined it so far. It is done
   // when all of these are.
   std::shared_ptr<const std::atomic<size_t>> joined;
