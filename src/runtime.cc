@@ -639,8 +639,11 @@ struct RuntimeState : MemoryObserver {
     const bool all = time_passes.exchange(false, std::memory_order_relaxed);
     if (!all && !CanSomebodyBegin(promised, missing)) return NewOnesWait(look);
     uint64_t least = UINT64_MAX, most = 0;
+    bool has_begun = false;
     for (const auto& query : queries) {
       if (query->phase_ != QueryState::Phase::Admission) continue;
+      // Once one has begun, there is nearly always nothing left for those behind it. They have been looked at before, or are new.
+      if (std::exchange(has_begun, false) && !all && !CanSomebodyBegin(promised, missing)) return NewOnesWait(look);
       ++looks;
       if (query->cancel_token_.cancelled()) {
         CancelLocked(*query);
@@ -707,8 +710,7 @@ struct RuntimeState : MemoryObserver {
         QUIXOTE_TRACE(task_trace::Record(task_trace::Kind::query_admit, query.get());
           for (std::size_t i = 0; i < query->cpu_ready_; ++i)
             task_trace::Record(task_trace::Kind::context_ready, query.get(), 0, (i << 1) | 1);)
-        // Those behind it have been looked at before, or are new. Most of the time there is nothing left for any of them.
-        if (!all && !CanSomebodyBegin(promised, missing)) return NewOnesWait(look);
+        has_begun = true;
       } catch (...) {
         FailLocked(*query, std::current_exception());
       }
