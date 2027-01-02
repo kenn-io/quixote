@@ -128,6 +128,8 @@ struct PartitionTestHooks {
   std::atomic<uint32_t> choice_mask{UINT32_MAX};
   // The same for GroupTheBestPrefixes, and how many rows became groups in its second rounds.
   std::atomic<uint64_t> chosen_rows{0}, second_rounds{0}, rows_again{0};
+  // CountPrefixes finds no memory for the counts of this partition.
+  std::atomic<size_t> uncounted_partition{SIZE_MAX};
 };
 PartitionTestHooks& PartitionHooks();
 
@@ -447,9 +449,14 @@ class RadixGroupState {
   // that it has of a prefix, and the next stage adds these counts up, which are few. How many prefixes there will be does not show
   // in the first tuples if a few of them are frequent.
   static bool ManyPrefixes(const GroupState& seen, size_t keys, std::pmr::memory_resource* memory);
-  // Whether the counts of a partition, which CountPrefixes has made, are those of whole prefixes.
+  // Whether the counts of a partition, which CountPrefixes has made, are those of whole prefixes. It says the same for as long as
+  // the limit drops some of them, whatever another partition lacks.
   bool HasWholePrefixes(size_t p) const {
-    return dividing_keys_ != SIZE_MAX && p < num_partitions_ && !crowded_[p].load(std::memory_order_relaxed) && !uncounted_.load(std::memory_order_relaxed);
+    return dividing_keys_ != SIZE_MAX && p < num_partitions_ && !crowded_[p].load(std::memory_order_relaxed) && partitions_[p].counts_done;
+  }
+  // Whether that will be so for all partitions. Those of a crowded one and the further ones need all of their tuples at the same time.
+  bool EachHasWholePrefixes() const {
+    return dividing_keys_ != SIZE_MAX && std::ranges::none_of(crowded_, [](const auto& crowded) { return crowded.load(std::memory_order_relaxed); });
   }
   // Under the pipeline's lock, for each call of the pipeline: whether all of these lookups are done, or there are none.
   bool LookedUp();

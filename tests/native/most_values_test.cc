@@ -39,6 +39,7 @@ struct Small {
     PartitionedGroupingActivationGroups() = 0;
     PartitionHooks().chunk_rows = PartitionHooks().step_groups = 0;
     PartitionHooks().choice_mask = UINT32_MAX;
+    PartitionHooks().uncounted_partition = SIZE_MAX;
   }
   const uint64_t step_rows = ReadAheadSettings().step_rows.exchange(500);
 };
@@ -121,7 +122,7 @@ void OtherOrders() {
     Compare(counts + " ORDER BY n DESC, t LIMIT 128", *rows);  // So many would be most rows of a partition.
     CHECK(Compare("SELECT t, count(DISTINCT u) AS n FROM rows WHERE key % 5 > 0 GROUP BY t ORDER BY n DESC, t LIMIT 10", *rows).chosen);
     // Here the count does not say which groups are the best, or not it alone.
-    for (const std::string other : {" ORDER BY n, t LIMIT 10", " ORDER BY t LIMIT 10", " ORDER BY n DESC, t LIMIT 129", " HAVING count(DISTINCT u) < 9 ORDER BY n DESC, t LIMIT 10", " HAVING count(DISTINCT u) > 9 ORDER BY n DESC, t LIMIT 10"})
+    for (const std::string other : {" ORDER BY n, t LIMIT 10", " ORDER BY t DESC LIMIT 10", " ORDER BY n DESC, t LIMIT 129", " HAVING count(DISTINCT u) < 9 ORDER BY n DESC, t LIMIT 10", " HAVING count(DISTINCT u) > 9 ORDER BY n DESC, t LIMIT 10"})
       CHECK(!Compare(counts + other, *rows).chosen);
   }
 }
@@ -160,6 +161,18 @@ void WhereItDoesNotPay() {
   Compare("SELECT k, count(DISTINCT u) AS n FROM rows WHERE key >= 0 GROUP BY k ORDER BY n DESC, k LIMIT 10", Make(kFew), 6);
 }
 
+// While the limit drops keys of some partitions, a few at a time, another partition has no memory to count its values. The next stage
+// counts those, and must have each key of the others once.
+void OnePartitionIsNotCounted() {
+  const Small small;
+  PartitionHooks().step_groups = 20;
+  const auto equal = Make(kEqual, 12'000), frequent = Make(kFrequent, 12'000);
+  for (size_t partition = 0; partition < 32; partition += 3) {
+    PartitionHooks().uncounted_partition = partition;
+    for (const auto* rows : {&equal, &frequent}) Compare("SELECT t, count(DISTINCT s) AS n FROM rows GROUP BY t ORDER BY n DESC, t LIMIT 10", *rows);
+  }
+}
+
 // With any limit the query gives the right rows or says that it needs more memory, with a directory for the disk and without one.
 void WithLittleMemory() {
   const Small small;
@@ -195,23 +208,28 @@ void WithLittleMemory() {
       CHECK(answered > 2 && (refused || disk) && PartitionHooks().chosen_rows);
     }
   }
+  // With a directory these have to work with any limit from a few megabytes on.
+  const auto always = [&](const std::string& sql, const Table& rows) {
+    Session one(MakeTestRuntime({1, 1, uint64_t{1} << 30}), 512 << 20);
+    one.RegisterTable("rows", rows);
+    const auto expected = Rows(one.Sql(sql).Collect());
+    for (uint64_t limit = 2 << 20; limit < 64 << 20; limit += limit / 6) {
+      const auto [runtime, order] = ChosenOrder::Make({4, 1, uint64_t{1} << 30, path.string()}, ChosenOrder::Calls::AreSteps);
+      order->Seed(limit);
+      Session session(runtime, limit);
+      session.RegisterTable("rows", rows);
+      auto query = QueryAccess::StartCollect(session.Sql(sql), {});
+      order->RunAll();
+      try { CHECK(Rows(query.Finish()) == expected); } catch (const std::exception& error) { throw std::runtime_error(std::to_string(limit >> 10) + " KiB: " + error.what()); }
+      order->RunAll();
+    }
+  };
   // Each key has one value, so all tie and a second sort key decides. Then no group may be left out, and together they take more than their
-  // rows. With a directory that has to work with any limit from a few megabytes on, for which there are fewer rows here.
-  const auto rows = Make({"each once", "r * 7919 % " + std::to_string(kRows), "r"});
-  const std::string wide = "SELECT t, p, d, j, count(DISTINCT s) AS n FROM rows GROUP BY t, p, d, j ORDER BY n DESC, t LIMIT 10";
-  Session one(MakeTestRuntime({1, 1, uint64_t{1} << 30}), 512 << 20);
-  one.RegisterTable("rows", rows);
-  const auto expected = Rows(one.Sql(wide).Collect());
-  for (uint64_t limit = 2 << 20; limit < 64 << 20; limit += limit / 6) {
-    const auto [runtime, order] = ChosenOrder::Make({4, 1, uint64_t{1} << 30, path.string()}, ChosenOrder::Calls::AreSteps);
-    order->Seed(limit);
-    Session session(runtime, limit);
-    session.RegisterTable("rows", rows);
-    auto query = QueryAccess::StartCollect(session.Sql(wide), {});
-    order->RunAll();
-    CHECK(Rows(query.Finish()) == expected);
-    order->RunAll();
-  }
+  // rows.
+  always("SELECT t, p, d, j, count(DISTINCT s) AS n FROM rows GROUP BY t, p, d, j ORDER BY n DESC, t LIMIT 10", Make({"each once", "r * 7919 % " + std::to_string(kRows), "r"}));
+  // The first rows have few keys, so a partition gets only some of the values of a key and can leave nothing out. But then each row has
+  // a key of its own. With one sort key a limit could drop them if they were together.
+  always("SELECT n FROM (SELECT t, p, d, j, count(DISTINCT s) AS n FROM rows GROUP BY t, p, d, j) AS q ORDER BY n DESC LIMIT 10", Make({"few at first", "CASE WHEN r < 6000 THEN r % 5 ELSE r END", "r"}));
   CHECK(std::filesystem::remove(path));
 }
 }  // namespace
@@ -222,6 +240,7 @@ int main() try {
   RUN(ARowForEachValueIsEnoughForATie());
   RUN(TheLastOfTheBestDecides());
   RUN(WhereItDoesNotPay());
+  RUN(OnePartitionIsNotCounted());
   RUN(WithLittleMemory());
 } catch (const std::exception& error) {
   std::cerr << error.what() << '\n';

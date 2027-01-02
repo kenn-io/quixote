@@ -3229,7 +3229,7 @@ bool RadixGroupState::CountTuples(size_t p, const BoundPlan& count, size_t max_r
   if (!part.counts) {
     // Each context may hold counts beside its tuples, and a growing array twice.
     const uint64_t row = 2 * (32 + 9 * count.keys.size() + sizeof(Accumulator));
-    if (FreeBytes() / workers_.size() / row < tuples.size()) return false;
+    if (FreeBytes() / workers_.size() / row < tuples.size() || p == PartitionHooks().uncounted_partition.load(std::memory_order_relaxed)) return false;
     const std::pmr::polymorphic_allocator<GroupState> allocator(table_resource_);
     part.counts = std::allocate_shared<GroupState>(allocator, table_resource_, count, &*targets_[p].key_storage);
   }
