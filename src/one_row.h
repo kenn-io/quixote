@@ -35,6 +35,12 @@ class OnlyRow {
   std::vector<std::pair<size_t, std::shared_ptr<const BoundExpr>>> values_;
 };
 
+// Whether the values of a type are signed numbers in their order, so that a condition can compare them with an end of a range: whole numbers, days and
+// timestamps.
+bool IsPlainNumber(const Type& type);
+// A constant of such a type, as near to the number as the type has one, or NULL.
+std::shared_ptr<const BoundExpr> NumberOrNull(const Type& type, std::optional<Int128> number);
+
 // Conditions that rows have to pass further up in the plan, and that need the values of such rows. A scan that starts after these are
 // known tests a copy of the conditions. The conditions themselves stay where they are, so a copy that says less, or none, only
 // costs time. But a row that fails a condition has to come there. So behind one that can fail there are only copies if its own is
@@ -51,7 +57,8 @@ struct WaitingConditions {
   bool closed = false;  // Nothing comes behind these.
 
   bool empty() const { return exprs.empty(); }
-  // The gates of the values that the conditions read.
+  // Those of the values that the conditions read, and their gates.
+  std::vector<Value> Read() const;
   std::vector<std::shared_ptr<std::atomic<bool>>> Gates() const;
   // Adds the next condition, or what it says about other rows. Everything that gets into the list, on the way down and when the
   // values are known, comes through here.

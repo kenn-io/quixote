@@ -70,7 +70,18 @@ See [Profile a query](profiling.md) for operator timings, memory use and executi
   must not get shorter or change meanwhile. If it gets shorter, the operating system ends
   the program with a bus error (`SIGBUS`), in Quixote as in PyArrow itself.
 - Pass names or expressions to `select()`. Use `qe.col("amount")` to refer to a
-  column and `.alias("name")` to name an output.
+  column. A keyword names an output, as in `select("city", total=qe.col("fare") + qe.col("tip"))`,
+  and so does `.alias("total")`. `agg()` takes names in the same way.
+- Use `with_columns(total=qe.col("fare") + qe.col("tip"))` to keep all columns and add one.
+  If there is a column of this name already, the new one takes its place. `drop("tip")`
+  leaves a column out.
+- If a loop computes each step from the one before it, as in `total * rate + total`, give each step
+  a `with_columns()` of its own. In a single expression every such step doubles the time to plan
+  the query, and after 18 of them it raises `ResourceLimitError`.
+- Use `qe.count_rows()` to count rows, and `head()` for the first five.
+  `qe.col("fare").between(10, 20)` includes both ends.
+- Sort by names, with `descending=True` for all of them or a list such as `descending=[True, False]`.
+  Or give a key its own direction: `sort(qe.SortKey("fare", descending=True), "city")`.
 - Build typed literals with `qe.lit()` or typed helpers. `qe.lit()` maps Python
   `int` to Int64, `float` to Float64, `bool` to Boolean, `str` to Utf8, `bytes` to Binary,
   `datetime.date` to Date32, `datetime.time` to Time64 in microseconds,
@@ -118,6 +129,10 @@ See [Profile a query](profiling.md) for operator timings, memory use and executi
   or `stream()` to read results, or `collect().rows()` for
   [Python values](#read-rows-as-python-values). Use `sink_parquet(path)` or
   `write_parquet(path)` to write them to a file.
+- Print a collected `Result` to look at it. `print(result)` shows its first ten rows under
+  the names and types of the columns, and how many rows there are. Long values are cut, and so
+  are the columns that do not fit on a line of 120 characters. `repr(result)` is the same text,
+  so a log that has the result in it has data of these rows, too.
 - Convert a collected `Result` with `result.to_arrow()` or `result.to_polars()`
   (or pass it directly to `pa.table(result)` or `polars.DataFrame(result)`).
   Neither PyArrow nor Polars is required unless you call those helpers.
@@ -167,14 +182,17 @@ or `qe.Session()` creates one shared default `Runtime` sized to your machine
   much of it is free at the moment does not matter. In a container below 480 MiB it is less,
   because Python and Arrow need room too: 96 MiB stay free, or half of the container
 - default `Session` `query_memory_limit`: `runtime.memory_limit // 4`. Most queries reserve
-  all of it while they run, also while a stream waits. A query that is alone can get up to half
+  all of it while they run. A stream that you do not read at the moment
+  [lends what it does not use](adbc.md#several-open-cursors) to other queries. A query that is
+  alone can get up to half
 
 **A query that is alone gets more.** When a quarter is not enough, a `collect()` or a query
 that writes a file or a table asks for more before it goes to disk or fails. It gets up to half of
 `runtime.memory_limit`, as long as no other query waits and a quarter stays free for the next one.
 The machine must also have enough free memory for three other processes with a query each, so
-beside large programs a query stays at its quarter. A stream stays at a quarter, and so does a query that
-reads from your own code. `result.profile.memory_limit` says what a query had in the end.
+beside large programs a query stays at its quarter. So does a query that reads from your own code. A
+stream or a cursor gets a little less than half, 7/16, because it can stay open for long.
+`result.profile.memory_limit` says what a query had in the end.
 
 A limit that you set stays exact: `qe.Session(query_memory_limit="2 GiB")` for a session, or
 `query.collect(memory_limit="2 GiB")` for one query. To go back to an exact quarter, pass
@@ -195,7 +213,10 @@ its limit fails, or [writes to disk](#disk-spilling) if the runtime has a `spill
 ### How many threads a query takes
 
 All queries of a runtime share its `cpu_threads`. With 32 cores or fewer, a query takes all of
-them. On a larger machine, one query leaves some idle, and is faster for it:
+them, unless it has a join and little memory: then it takes one thread for each 2 MiB of its memory
+limit, because more of them would mostly wait for memory. With 16 threads that begins below 32 MiB.
+
+On a machine with more than 32 cores, one query leaves some idle, and is faster for it:
 
 - **It takes at most one thread for each core.** With a second thread on each core, most queries
   were slower there when we measured it. Several queries at once still use all threads.

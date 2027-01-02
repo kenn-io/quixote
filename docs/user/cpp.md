@@ -129,6 +129,39 @@ much it may keep, or to zero to keep none. See
 [memory between queries](python.md#memory-between-queries) for the default and
 for when the memory goes back.
 
+Call `Runtime::Executions()` or `Session::Executions()` from any thread to list
+in-flight queries as `ExecutionInfo` snapshots. Each entry reports a runtime-unique
+`execution_id` (matching `ResultStream::execution_id()`, which stays valid after
+EOF or `Close()`), `session_id` (matching `Session::id()`), `state` (`Queued`,
+`Admitted`, or `Stopping`), `elapsed_ns` (since registration), `admission_wait_ns`
+(time spent waiting for initial memory admission before starting), `memory_limit`
+(the execution's current working-memory budget), `reserved_bytes` (working-memory
+bytes currently reserved for this execution in the runtime's admission ledger, zero
+while queued or once released during cleanup), and the optional
+`ExecutionOptions::tag` string. When an unread open result gives unused memory back,
+`reserved_bytes` drops to what it still holds and rises again when memory is
+restored; the execution stays `Admitted` even while waiting to get its memory back.
+Entries in one list are read as active queries are walked and do not represent a
+single simultaneous instant.
+
+To let SQL on a session read runtime-wide diagnostics (`quixote_memory()`,
+`quixote_spill()`, and runtime rows of `quixote_settings()`), call
+`session.SetRuntimeDiagnostics(true)`. By default (`false`), a session can inspect
+only its own settings in `quixote_settings()`, and SQL cannot change this setting.
+
+## Share an in-memory database
+
+Use `Database::Make(runtime)` and `db->Connect()` to open several sessions
+against the same in-memory `main` schema on one runtime. Ordinary tables and
+views survive after all sessions close while the database handle stays alive;
+temporary objects, registered queries, host functions, external catalogs,
+file-format SQL hooks and `Session::Cancel()` remain per session. Materialize remote or expensive inputs once with `CREATE TABLE ... AS SELECT`:
+stored tables stay in `held_bytes` until dropped or until the database, its
+sessions, and any `Query` built from those sessions are destroyed. Another
+session reading a shared file registered with `RegisterParquet` or
+`RegisterVortex` still needs `EnableParquetSql` or `EnableVortexSql` on that
+session.
+
 ## Exchange Arrow data
 
 Link `Quixote::interchange` and include `<quixote/interchange.h>` for the functions below. They
@@ -222,9 +255,10 @@ you already have an Arrow C Stream of the requested columns, return
 - **Filters.** Quixote filters every row itself, so you can return all of them. To
   send less, use `request.filters`. Each entry has a `column`, which is a position in
   the registered schema, and says what a row needs there to pass:
-    - `min` and `max`: the smallest and largest value of an integer, date, or unzoned
-      timestamp column, from filters such as `id >= 95` or `BETWEEN`. Each has a `value`.
-      If `inclusive` is false, that value itself does not pass. For now it is always true.
+    - `min` and `max`: the smallest and largest value of an integer, date, unzoned
+      timestamp, or floating-point column, from filters such as `id >= 95`, `lat < 40.0`,
+      or `BETWEEN`. Each has a `value`. If `inclusive` is false, that value itself does
+      not pass.
     - `one_of`: a text column must have one of these values, from `site = 'oslo'`.
     - `none_of`: it must have none of these, from `site <> 'oslo'`. Never beside `one_of`.
     - `nulls`: `Only` for `IS NULL`. `None` if a null cannot pass, from `IS NOT NULL`
@@ -237,8 +271,13 @@ you already have an Arrow C Stream of the requested columns, return
     time unit for an unzoned timestamp. Compare those numbers and not whole days or
     seconds: for `day < DATE '1970-01-03'`, the largest value is the last millisecond of
     the day before, and for `time < TIMESTAMP '2025-01-01 05:00:00'` on a microsecond
-    column, it is `2025-01-01 04:59:59.999999`. Text is compared byte by byte, zeros
-    included.
+    column, it is `2025-01-01 04:59:59.999999`. For `Float32` and `Float64`, read bounds
+    with `as_double()`; `inclusive` describes the emitted endpoint (adjusted to a
+    representable value of the column's type and never `NaN` or `-0.0`), `-0.0` equals
+    `0.0`, and `NaN` is greater than every number (including `+inf`), so `x > 5` lets
+    `NaN` pass in SQL — treat `NaN` as above `+inf` (and keep rows or chunks that may
+    hold `NaN` when there is no `max`), because a plain C++ `>` check would drop it.
+    Text is compared byte by byte, zeros included.
 
 - **What leaves the machine.** A hint contains values from the query: its literals and the
   values of its parameters. If you send hints to a server, it sees them.
@@ -852,3 +891,12 @@ The program prints `home: visits=12, users=4` and `shop: visits=2, users=1`.
   256 times before that.
 - **Names.** The rules are those of `RegisterFunction`. One name cannot stand for a scalar
   function and an aggregate.
+
+## Inspect available functions
+
+`Session::ListFunctions()` (experimental) returns the signatures of all built-in SQL
+functions and any host scalar, aggregate, or table functions registered on that session,
+one `FunctionInfo` per overload, without invoking host callbacks. Attach optional
+`FunctionMetadata` (`description` and `examples`) to `ScalarFunction`, `Aggregate<State>`,
+or `TableFunction` before registering it. SQL queries can inspect the same catalog through
+`SELECT * FROM quixote_functions()`.

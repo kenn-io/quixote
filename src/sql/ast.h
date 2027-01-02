@@ -233,7 +233,11 @@ struct SelectItemAst {
   std::vector<std::string> replace;
 };
 
-enum class TableRefKind : uint8_t { Table, Subquery, TableFunc, Join };
+enum class TableRefKind : uint8_t {
+  Table, Subquery,
+  Summary,  // SUMMARIZE: a row for each column of `subquery`, or of the table in `left`, which can have columns that cannot be read
+  TableFunc, Join
+};
 
 struct TableRefAst {
   TableRefKind kind = TableRefKind::Table;
@@ -543,6 +547,13 @@ std::vector<StatementAst> ParseScript(std::string_view script, HostAggregateName
 // inputs instead of copying a million nodes.
 inline thread_local size_t sql_max_grouping_nodes = size_t{1} << 20;
 
+// Whether PlanStatement() gives a query for it, whose rows can come as a stream. All others need ExecuteStatement().
+inline bool ProducesRows(const StatementAst& statement) {
+  const auto* const explain = std::get_if<ExplainAst>(&statement.body);
+  return std::holds_alternative<QueryAst>(statement.body) || std::holds_alternative<ShowTablesAst>(statement.body) ||
+         std::holds_alternative<DescribeAst>(statement.body) || (explain && !explain->analyze);
+}
+
 // Prepared parameter binding (used by ADBC prepared statements).
 struct BoundParam {
   Type type = Type::Int32;
@@ -578,7 +589,7 @@ Query PlanText(const Session& session, std::string_view text, const std::map<std
 
 SqlExecutionResult ExecuteStatement(Session& session, const StatementAst& stmt,
                                     const std::map<std::string, Query>& tables,
-                                    ExecutionOptions options,
+                                    const ExecutionOptions& options,
                                     const std::vector<BoundParam>& params = {},
                                     const std::function<bool()>& cancelled = {},
                                     const TableResolver& resolver = {},
@@ -587,7 +598,7 @@ SqlExecutionResult ExecuteStatement(Session& session, const StatementAst& stmt,
 // Runs the statements one after the other, each of which commits on its own. Returns the result of the last. Only a
 // single statement can have parameters.
 SqlExecutionResult ExecuteScript(Session& session, std::string_view text, const std::map<std::string, Query>& tables,
-                                 ExecutionOptions options, const TableResolver& resolver = {}, const ParamValues& params = {});
+                                 const ExecutionOptions& options, const TableResolver& resolver = {}, const ParamValues& params = {});
 
 // EXPLAIN ANALYZE in two parts, for callers that run the profiled query as their
 // own stream: the query an EXPLAIN statement describes, and the one-row "plan"

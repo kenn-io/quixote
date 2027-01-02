@@ -300,6 +300,13 @@ class Pusher {
   explicit Pusher(bool fails, Asked asked = {}) : fails_(fails), asked_(std::move(asked)) {}
   JoinChild Run(const JoinChild& part) { return Place(part, {}, false).part; }
 
+  // What the conditions on the left rows of a join say about its right rows. Those that fail it have keys that no left row has.
+  static Conditions OnRightKeys(const JoinPlan& join) {
+    Conditions out;
+    AddOnKeys(KnownOf(join.left), *join.left.plan, join.left_keys, *join.right.plan, join.right_keys, out);
+    return out;
+  }
+
   // What conditions on the rows of a stage say about the rows that pass its own conditions.
   WaitingConditions Through(const BoundPlan& stage, const WaitingConditions& conditions) const {
     WaitingConditions below{{}, conditions.values};
@@ -307,7 +314,7 @@ class Pusher {
     const bool selects = Computes(stage) && !stage.aggregate && stage.distinct == BoundPlan::Distinct::None;
     const auto converts = [&](const auto& value) { return value->op != Op::Column && ConvertsColumn(*value); };
     if (!LetsThrough(stage) &&
-        !(selects && std::ranges::all_of(stage.values, [&](const auto& e) { return IsNonThrowingScanExpr(*e, Overflow::MayHide) || converts(e); }))) return below;
+        !(selects && std::ranges::all_of(stage.values, [&](const auto& e) { return IsNonThrowingScanExpr(*e, Overflow::AllMayHide) || converts(e); }))) return below;
     for (const auto& condition : conditions.exprs) {
       if (selects) {
         bool some = false;
@@ -337,7 +344,7 @@ class Pusher {
  private:
   // Whether these need not be computed for a row that a later step drops. If one of them can fail, its error is none there.
   bool CanSkip(const std::vector<ExprPtr>& exprs) const {
-    return fails_ || std::ranges::all_of(exprs, [](const auto& e) { return IsNonThrowingScanExpr(*e, Overflow::MayHide); });
+    return fails_ || std::ranges::all_of(exprs, [](const auto& e) { return IsNonThrowingScanExpr(*e, Overflow::AllMayHide); });
   }
 
   // The rows of a shared part that its readers want so far, or null if one of them wants all. `expr` leaves out conditions
@@ -703,11 +710,33 @@ class Pusher {
     return {std::make_shared<Input>(input->schema, std::shared_ptr<const JoinPlan>(std::move(plan))), std::move(tested)};
   }
 
-  // Conditions that hold for every row that a plan gives: those of its stages, and `later` ones for all that matter.
-  static std::vector<ExprPtr> Known(const BoundPlan& plan, const Conditions& later) {
-    std::vector<const BoundPlan*> stages;
-    for (const auto* stage = &plan; stage && !stage->ExtendsRows(); stage = stage->upstream.get()) stages.push_back(stage);
+  // Conditions that hold for every row of a part, also by the joins below it that keep their left rows.
+  static std::vector<ExprPtr> KnownOf(const JoinChild& part) {
+    CheckStack();
     std::vector<ExprPtr> known;
+    const auto* join = part.input->join.get();
+    if (join && (join->type == JoinType::Inner || join->type == JoinType::Cross || join->type == JoinType::Left ||
+                 join->type == JoinType::LeftSemi || join->type == JoinType::LeftAnti))
+      for (const auto& condition : KnownOf(join->left)) {
+        const auto& columns = join->output_columns;
+        auto moved = Over(condition, [&](size_t c) -> std::optional<size_t> {
+          if (columns.empty()) return c;
+          const auto at = std::ranges::find(columns, c);
+          if (at == columns.end()) return {};
+          return at - columns.begin();
+        });
+        if (moved) known.push_back(std::move(*moved));
+      }
+    return Known(*part.plan, {}, std::move(known));
+  }
+
+  // Conditions that hold for every row that a plan gives: those `known` of the rows that it reads, those of its stages, and `later`
+  // ones for all that matter.
+  static std::vector<ExprPtr> Known(const BoundPlan& plan, const Conditions& later, std::vector<ExprPtr> known = {}) {
+    std::vector<const BoundPlan*> stages;
+    const auto* lowest = &plan;
+    for (; lowest && !lowest->ExtendsRows(); lowest = lowest->upstream.get()) stages.push_back(lowest);
+    if (lowest) known.clear();  // That stage makes rows of its own.
     for (const auto* stage : std::views::reverse(stages)) {
       if (stage->single_row) known.clear();  // It gives a row of nulls if it gets none.
       if (!Computes(*stage)) continue;  // It passes the columns on.
@@ -1139,6 +1168,13 @@ WaitingConditions OnRightRows(const JoinPlan& join, const BoundPlan& above, cons
     out.Add(*condition, std::move(moved), WaitingConditions::Copy::Complete);
   }
   return out;
+}
+
+void AddRightKeys(const JoinPlan& join, WaitingConditions& conditions) {
+  for (auto& condition : Pusher::OnRightKeys(join)) {
+    const auto& expr = *condition.expr;
+    conditions.Add(expr, std::move(condition.expr), WaitingConditions::Copy::Weaker);
+  }
 }
 
 bool DropsMany(const Input& input, const std::vector<ExprPtr>& own, const std::vector<ExprPtr>& conditions) {

@@ -29,6 +29,10 @@ than 64 MiB per context. A context may hold more if its groups repeat and the
 table still fits its share of the last cache (`RadixGroupState::TableLimit`).
 For large inputs the contexts also count their groups together
 (`GroupCensus`), and switch as soon as there are more than that limit.
+Once 85% of the input is read they keep their tables, since to move the groups
+would cost more than the rest of the rows can gain. That share is counted for all
+contexts together, without what the scan skips. How much one of them has read, or how many rows it has for each
+group, is chance, and the same query has to divide in every run or in none.
 Other groupings and the initial per-context tables keep the original lookup.
 Its [measurements](https://github.com/kenn-io/quixote/blob/9a5c7db2a1eafee3c9163cd1e1d5934cab4c6dd5/docs/development-progress.md#hash-partitioned-grouping-for-many-groups)
 cover whole queries on Linux x86-64 and on an Apple M5 Max. The largest groupings
@@ -40,6 +44,13 @@ mutex to transfer live bytes from working to held memory. With this change
 the skewed integer key was 17% slower at 18 threads on the M5 Max, compared
 with 130% slower when every allocation took the mutex. That loss, four slower
 ClickBench queries and slower string-key groupings that spill are accepted.
+
+With little memory for the number of contexts, only one of them begins a table. If the
+keys come in no order, the table of each context gets nearly all groups, so many
+contexts could fail where one does not. After a step it shows how often keys repeat,
+and that tells how large the tables become. Then as many contexts join as have room,
+twice as many each time (`Pipeline::MayGroup`). The hash partitions wait as long as the
+tables fit, because for a few thousand groups they take several times as long.
 
 The November 16 decision supersedes the earlier choice to avoid SwissTable
 in the initial numeric grouping implementation (provenance in
@@ -117,6 +128,10 @@ Compared with a group for each key, best times in turns, x86-64 with 16 threads:
 | 16, a number and a text | 387 ms | 304 ms |
 | 18, two numbers and a text | 650 ms | 501 ms |
 | 32, two numbers, with a sum and an average | 570 ms | 396 ms |
+
+`RadixGroupState::GroupTheBestPrefixes` does the same for the keys with the most
+different values of a column. [engine.md](engine.md) says how that goes with
+`count(DISTINCT)`.
 
 One whole number that is only counted stays with `NumberCounts`, which reads each
 row once and is up to a tenth faster than this.

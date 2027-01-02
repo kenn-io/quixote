@@ -9,18 +9,12 @@
 #include "series_index.h"
 #include "window_join.h"
 #include <algorithm>
-#include <limits>
 #include <utility>
 
 namespace quixote::detail {
 namespace {
 using ExprPtr = std::shared_ptr<const BoundExpr>;
 constexpr size_t kMostText = 64 << 10;  // of a key that the scan compares its rows with
-
-// Whether the values are signed numbers that a condition can be compared with.
-bool IsNumber(const Type& type) {
-  return (type.integer_bits() && !type.is_unsigned_integer()) || type.is_date() || type.id() == TypeId::Timestamp;
-}
 
 ExprPtr LessEqual(ExprPtr a, ExprPtr b) {
   auto out = std::make_shared<BoundExpr>(BoundExpr{Op::LessEqual, Type::Boolean, true});
@@ -67,7 +61,7 @@ ExprPtr LeftFirst::ValueAt(size_t place, const Type& type) {
 
 void LeftFirst::AddNumbers(size_t left, size_t right, std::optional<Int128> add_to_first, std::optional<Int128> add_to_last) {
   const auto& type = join_.right.plan->schema.fields[right].type;
-  if (!IsNumber(type) || join_.left.plan->schema.fields[left].type != type || (!add_to_first && !add_to_last)) return;
+  if (!IsPlainNumber(type) || join_.left.plan->schema.fields[left].type != type || (!add_to_first && !add_to_last)) return;
   numbers_.push_back({left, add_to_first, add_to_last, type, places_});
   const auto column = std::make_shared<const BoundExpr>(BoundExpr{Op::Column, type, join_.right.plan->schema.fields[right].nullable, right});
   if (add_to_first) conditions_.exprs.push_back(LessEqual(ValueAt(places_, type), column));
@@ -87,6 +81,8 @@ std::shared_ptr<LeftFirst> LeftFirst::Make(const JoinPlan& join, uint64_t limit,
   if (kept && kept + RowsKept(join.right) + RowsOf(*join.right.input) > limit / 2 / kRowBytes) return nullptr;
   const auto& match = *join.asof;
   std::shared_ptr<LeftFirst> out(new LeftFirst(join));
+  const auto& right = *join.right.input;
+  out->right_rows_ = right.table ? right.table->num_rows() : right.scan ? right.scan->EstimatedRows().value_or(0) : 0;
   if (const auto& all = match.aggregates) {
     // The last row before a range can count for it, too. Then the range says nothing about its time, unless that row has to be of some age.
     auto first = all->start;
@@ -95,11 +91,21 @@ std::shared_ptr<LeftFirst> LeftFirst::Make(const JoinPlan& join, uint64_t limit,
     const auto from = match.left_start.value_or(match.left_time), to = match.left_end.value_or(match.left_time);
     out->AddNumbers(from, match.right_time, first, from == to ? all->end : std::nullopt);
     if (from != to) out->AddNumbers(to, match.right_time, {}, all->end);
+    const auto last = all->end ? to : from;
+    if (first) out->ends_ = PieceFilter::Ends{from, last, *first, all->end};
+    else if (all->start) out->ends_ = PieceFilter::Ends{from, last, *all->start, all->end, PieceFilter::Ends::Beyond::Newest};
   } else {
     // Nothing on this side of the time counts, and on the other one only what is near enough, if the join says how near.
     const auto within = match.within ? std::optional(Int128{*match.within}) : std::nullopt;
     if (match.forward) out->AddNumbers(match.left_time, match.right_time, 0, within);
     else out->AddNumbers(match.left_time, match.right_time, within ? std::optional(-*within) : std::nullopt, 0);
+    const auto distance = within.value_or(0);
+    out->ends_ = PieceFilter::Ends{match.left_time, match.left_time, match.forward ? Int128{0} : -distance, match.forward ? distance : Int128{0},
+                                   within ? PieceFilter::Ends::Beyond::Nothing : match.forward ? PieceFilter::Ends::Beyond::Oldest : PieceFilter::Ends::Beyond::Newest};
+  }
+  for (const auto& number : out->numbers_) {
+    if (number.add_to_first) out->time_places_.push_back(number.place);
+    if (number.add_to_last) out->time_places_.push_back(number.place + 1);
   }
   for (size_t k = 0; k < join.left_keys.size(); ++k) {
     const auto left = join.left_keys[k], right = join.right_keys[k];
@@ -114,7 +120,13 @@ std::shared_ptr<LeftFirst> LeftFirst::Make(const JoinPlan& join, uint64_t limit,
       out->AddNumbers(left, right, 0, 0);
     }
   }
-  return out->conditions_.empty() ? nullptr : out;
+  return out->conditions_.empty() && !out->MakesPieces() ? nullptr : out;
+}
+
+void LeftFirst::ScanReads(std::span<const WaitingConditions::Value> values) {
+  scan_knows_times_ |= !time_places_.empty() && std::ranges::all_of(time_places_, [&](size_t place) {
+    return std::ranges::any_of(values, [&](const auto& value) { return value.row == values_ && value.column == place; });
+  });
 }
 
 bool LeftFirst::Look(QueryState& query, OutputState& left) {
@@ -138,7 +150,10 @@ bool LeftFirst::Look(QueryState& query, OutputState& left) {
       return false;
     }
   }
-  if (all) SetValues();
+  if (all) {
+    SetValues();
+    MakePieces(query);
+  }
   {
     std::lock_guard lock(left.mutex);
     left.GiveBack(std::move(batches_));
@@ -195,17 +210,26 @@ void LeftFirst::Add(const Batch& batch, const QueryBudget& budget) {
   }
 }
 
+void LeftFirst::MakePieces(QueryState& query) {
+  // To put a left row in takes about as long as to test some right ones.
+  constexpr uint64_t kRightRows = 16;
+  const auto &left = join_.left.plan->schema.fields, &right = join_.right.plan->schema.fields;
+  if (!ends_ || right_rows_ / kRightRows < rows_) return;
+  for (const auto end : {ends_->first, ends_->last}) if (left[end].type != right[join_.asof->right_time].type) return;
+  for (size_t k = 0; k < join_.left_keys.size(); ++k) if (left[join_.left_keys[k]].type != right[join_.right_keys[k]].type) return;
+  try {
+    pieces_ = PieceFilter::Make(std::make_shared<BudgetResource>(query.budget()), join_.left.plan->schema, join_.left_keys, *ends_, batches_, right_rows_, scan_knows_times_);
+  } catch (const EngineError& error) {
+    if (error.code() != ErrorCode::ResourceLimit) throw;
+  }
+}
+
 void LeftFirst::SetValues() {
-  const auto null = [](const Type& type) { return std::make_shared<const BoundExpr>(BoundExpr{Op::TypedNull, type, true}); };
   for (const auto& number : numbers_) {
+    // Without a value no left row takes any right row.
+    const bool none = number.first > number.last;
     const auto set = [&](size_t place, int64_t value, const std::optional<Int128>& add) {
-      if (!add) return;
-      // Without a value no left row takes any right row.
-      if (number.first > number.last) return values_->SetValue(place, null(number.type));
-      const auto wide = ValueBitWidth(number.type) == 64;
-      const Int128 least = wide ? std::numeric_limits<int64_t>::min() : -(Int128{1} << (ValueBitWidth(number.type) - 1)), most = -least - 1;
-      values_->SetValue(place, std::make_shared<const BoundExpr>(BoundExpr{Op::Literal, number.type, false, 0,
-                                                                           static_cast<int64_t>(std::clamp(Int128{value} + *add, least, most))}));
+      if (add) values_->SetValue(place, NumberOrNull(number.type, none ? std::nullopt : std::optional(Int128{value} + *add)));
     };
     set(number.place, number.first, number.add_to_first);
     set(number.place + 1, number.last, number.add_to_last);
@@ -213,7 +237,7 @@ void LeftFirst::SetValues() {
   for (const auto& text : texts_) {
     if (text.differ) continue;
     if (!text.value) {
-      values_->SetValue(text.place, null(text.type));
+      values_->SetValue(text.place, std::make_shared<const BoundExpr>(BoundExpr{Op::TypedNull, text.type, true}));
       continue;
     }
     BoundExpr literal{Op::Literal, text.type, false};

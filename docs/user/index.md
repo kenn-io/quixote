@@ -62,7 +62,7 @@ and time series that catches many of their mistakes before it reads a row.
 </div>
 
 <p class="qx-install-note" markdown>
-uv and pip install the Python package. [dbc](https://docs.columnar.tech/dbc/) installs the [ADBC driver](adbc.md), for Go, Java, R, Rust, and other languages.
+uv and pip install the Python package, which also has the [command `quixote`](command.md) for a terminal. [dbc](https://docs.columnar.tech/dbc/) installs the [ADBC driver](adbc.md), for Go, Java, R, Rust, and other languages.
 </p>
 
 </div>
@@ -456,7 +456,7 @@ component, it also reads and writes [Vortex files](vortex.md).
 
 ### Platforms
 
-Release `0.9.0` has Python wheels for CPython 3.11 through 3.15 on Linux (x86-64
+Release `0.10.0` has Python wheels for CPython 3.11 through 3.15 on Linux (x86-64
 and ARM), Apple Silicon with macOS 15 or later, and Windows x86-64. `dbc`
 installs the ADBC driver on x86-64 Linux, macOS, and Windows, and can offer a new
 release later than PyPI. The C++20 SDK for Linux and macOS is
@@ -484,7 +484,7 @@ see how to [contribute](contribute.md).
 
 ## Status
 
-Quixote `0.9.0` is alpha software and runs on a single machine. The Python,
+Quixote `0.10.0` is alpha software and runs on a single machine. The Python,
 C++, and SQL APIs can change in every release. So can the language and the
 calls of Sancho, which is experimental.
 

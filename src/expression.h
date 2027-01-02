@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #pragma once
+#include <functional>
 #include <optional>
 #include <span>
 #include <unordered_map>
@@ -161,6 +162,7 @@ enum class Op {
   ParseBlob,
   FormatBlob,
   DecodeUtf8,
+  FormatNested,  // a list, struct or map as text
   ParseBoolean,
   CountDistinct,
   SumDistinct,
@@ -295,6 +297,7 @@ inline bool OwnsStringBytes(Op op) {
     case Op::FormatDecimal:
     case Op::ParseBlob:
     case Op::FormatBlob:
+    case Op::FormatNested:
     case Op::Lower:
     case Op::Upper:
     case Op::LPad:
@@ -324,6 +327,7 @@ inline bool CanFailOnARow(Op op) {
     case Op::ParseBoolean:
     case Op::ParseBlob:
     case Op::FormatBlob:
+    case Op::FormatNested:
     case Op::DecodeUtf8:
     case Op::DateAddDays:
     case Op::DateTrunc:
@@ -565,8 +569,10 @@ struct BoundExpr {
 // An integer that overflows in +, -, * or unary minus is an error, but only if the query needs the result. So whoever
 // computes such an operator later, for fewer rows or not at all, can ask whether anything else in it fails: Overflow::MayHide.
 // Whoever computes it earlier or for more rows must not: an error on a row that a WHERE or a CASE leaves out is wrong.
+// The same can hold for a time to which a constant interval is added, as it only leaves its type far outside of the times that data has. But
+// whoever gives a condition to an earlier step has to say so: TimesMayHide for these alone, and AllMayHide for both.
 // Accepted also leaves out decimals that become too large. It is for whoever takes that error for a much faster plan.
-enum class Overflow { Fails, MayHide, Accepted };
+enum class Overflow { Fails, TimesMayHide, MayHide, AllMayHide, Accepted };
 template <typename Visit>
 void VisitColumnRefs(const BoundExpr& expr, const Visit& visit) {
   CheckStack();
@@ -626,6 +632,8 @@ struct BoundPlan {
   std::vector<std::shared_ptr<const BoundExpr>> keys;
   // The statistics of a file promise very many groups. That is no more than a hint: it can be wrong, or get lost.
   bool many_groups = false;
+  // How many rows of a file the planner has seen for an estimate, and how many of them passed the predicates.
+  std::pair<uint32_t, uint32_t> seen{};
   // If there is one, the query looks at some rows and goes by that instead.
   std::shared_ptr<const GroupLook> look;
   TreePtr<const BoundPlan> upstream;
@@ -653,12 +661,22 @@ struct BoundPlan {
   // How many of the last columns no expression finds by their name.
   size_t hidden = 0;
 };
+// Fails if the expressions of a call have far more nodes as trees than parts of their own, as after `e = e + e` in a loop. Each step of
+// that is kept once, but binding goes to a part as often as it stands there, and so does nearly every walk over the plan. Call it before
+// any of them. A statement has PlanWork instead.
+void CheckRepeats(std::initializer_list<std::span<const Expr>> lists);
+inline void CheckRepeats(std::span<const Expr> expressions) { CheckRepeats({expressions}); }
+inline std::span<const Expr> ListOf(const std::optional<Expr>& expression) { return expression ? std::span(&*expression, 1) : std::span<const Expr>(); }
 BoundPlan BindInput(const Schema& schema);
 // Says that `fields` has no `name`. For the second copy of a key, which a join by a shared key does not give, it says what to write.
 [[noreturn]] void ThrowUnknown(std::string message, std::span<const Field> fields, const std::string& name);
+// Whether an expression has an aggregate, such as a sum, in it.
+bool ContainsReduction(const ExprNode& node);
 BoundPlan BindFilter(const BoundPlan& input, std::span<const Expr> predicates);
 inline BoundPlan BindFilter(const BoundPlan& input, const Expr& predicate) { return BindFilter(input, std::span(&predicate, 1)); }
 BoundPlan BindSelect(const BoundPlan& input, const std::vector<Expr>& expressions);
+// Whether a cast of SQL writes a list, a struct or a map as a text, also one inside of another value.
+bool CastWritesNested(const Type& from, const Type& to);
 // Whether two bound expressions compute the same value. Membership lists and
 // regular expressions compare by identity, so equal ones can compare unequal.
 bool BoundExprEqual(const std::shared_ptr<const BoundExpr>&, const std::shared_ptr<const BoundExpr>&);
@@ -707,6 +725,11 @@ Int128 LargestInteger(const BoundExpr&);
 bool IsShort(const BoundExpr&, int& room);
 // Whether an integer can overflow in the expression, and whether that is all that can go wrong.
 bool MayOverflow(const BoundExpr&);
+// The least and the greatest value that a column has, or nothing if that is not known for sure.
+using ColumnBounds = std::function<std::optional<std::pair<int64_t, int64_t>>(size_t column)>;
+// The same if the columns have such bounds, and those of an integer that the expression gives. Not for unsigned ones.
+bool MayOverflow(const BoundExpr&, const ColumnBounds&);
+std::optional<std::pair<int64_t, int64_t>> BoundsOf(const BoundExpr&, const ColumnBounds&);
 inline bool OnlyOverflows(const BoundExpr& e) { return MayOverflow(e) && !CanFailOnAnyRow(e, Overflow::MayHide); }
 // Whether a part of the expression makes the list of a series. Such a list can need any amount of memory, so a CASE has it
 // computed only for the rows that take it.

@@ -865,7 +865,7 @@ void PromoteLengths(std::initializer_list<std::span<Binding>> values) {
     for (auto& value : some) Widen(value, kSecondsToCompare);
 }
 
-bool CanOverflow(const BoundExpr& e);
+bool CanOverflow(const BoundExpr& e, const ColumnBounds* columns = nullptr);
 
 // See ExprAccess::LookUpKey. If the key is converted to a wider type, it is computed there, where it can have a partner.
 std::shared_ptr<const BoundExpr> KeyThatFits(const std::shared_ptr<const BoundExpr>& key);
@@ -1199,6 +1199,17 @@ const Field* SameField(std::span<const Field> fields, std::string_view name, int
   return same == fields.end() ? nullptr : &*same;
 }
 
+// The elements of a list, the key and the value of a map, or the fields of a struct.
+std::span<const Field> PartsOf(const Type& type) {
+  return type.id() == TypeId::kMap ? type.fields().front().type.fields() : type.fields();
+}
+
+// What a cast of two lists, maps or structs puts into part `i` of the new one. Null if that is a new field of a struct.
+const Field* CastSource(const Type& from, const Type& to, size_t i, int64_t mode) {
+  const auto source = PartsOf(from);
+  return to.id() == TypeId::kStruct ? SameField(source, PartsOf(to)[i].name, mode) : &source[i];
+}
+
 Expr CastAs(const Expr& value, const Type& type, int64_t mode) {
   return ExprAccess::Make({Op::Cast, {}, mode, type, ExprAccess::Node(value)});
 }
@@ -1217,8 +1228,7 @@ std::vector<TreePtr<const BoundExpr>> PartCasts(const Type& from, const Type& to
   // The entries stay in their order, which other keys can break: 2 and 10 as text.
   if (maps && to.keys_sorted() && !(from.keys_sorted() && from.key_field().type == to.key_field().type))
     fail(": its keys may not be in order");
-  const auto source = maps ? from.fields().front().type.fields() : from.fields();
-  const auto target = maps ? to.fields().front().type.fields() : to.fields();
+  const auto source = PartsOf(from), target = PartsOf(to);
   BoundPlan parts;
   for (const auto& field : source) {
     auto part = std::make_shared<BoundExpr>(BoundExpr{Op::CastPart, field.type, field.nullable});
@@ -1229,7 +1239,7 @@ std::vector<TreePtr<const BoundExpr>> PartCasts(const Type& from, const Type& to
   std::vector<TreePtr<const BoundExpr>> casts;
   bool found = false;
   for (size_t i = 0; i < target.size(); ++i) {
-    const auto* part = structs ? SameField(source, target[i].name, mode) : &source[i];
+    const auto* part = CastSource(from, to, i, mode);
     const auto bind = [&](const Expr& value) { return Bind(ExprAccess::Get(CastAs(value, target[i].type, mode)), parts, false); };
     const auto cast = [&] {
       try {
@@ -1305,7 +1315,7 @@ std::optional<Binding> BindPackedAs(const ExprNode& pack, const Type& type, int6
   return bound;
 }
 
-std::pair<Int128, Int128> IntegerBounds(const BoundExpr& e, int depth = 0);
+std::pair<Int128, Int128> IntegerBounds(const BoundExpr& e, int depth = 0, const ColumnBounds* columns = nullptr);
 // The number of nodes a non-memoizing pass visits in a bound expression, counting a shared subexpression
 // once per use, saturating. A BETWEEN of nested types binds its probe once but puts it in several
 // comparisons, so this can be far above the physical node count; see the Op::Between case in Bind.
@@ -1320,6 +1330,38 @@ Binding BindNode(const ExprNode& node, const BoundPlan& input, bool reduction, c
 Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
              const BindReduction* extract) {
   return WithPlace(node.place, [&] { return BindNode(node, input, reduction, extract); });
+}
+
+// A single wildcard at either end of a LIKE only needs the corresponding byte comparison.
+void SimplifyLike(BoundExpr& like) {
+  auto& text = like.text;
+  const auto wildcard = text.find_first_of("%_");
+  if (wildcard == std::string::npos || text[wildcard] != '%') return;
+  if (wildcard + 1 == text.size()) {
+    like.op = Op::StartsWith;
+    text.pop_back();
+  } else if (wildcard == 0 && (static_cast<unsigned char>(text[1]) & 0xc0) != 0x80 && text.find_first_of("%_", 1) == std::string::npos) {
+    like.op = Op::EndsWith;
+    text.erase(0, 1);
+  }
+}
+
+// A LIKE whose pattern is the same for all rows, with an escape character. A regular expression says how every match begins, so that
+// a scan of a file can skip what does not. SQL has done this already.
+void UseConstantPattern(const ExprNode& node, BoundExpr& like) {
+  constexpr size_t kMost = 1000;  // A longer one could have more steps than a regular expression may have.
+  const auto& pattern = *node.right;
+  if (node.value || pattern.op != Op::Literal || pattern.name.size() > kMost) return;
+  like.right.reset();
+  if (pattern.name.find(node.name[0]) == std::string::npos) {
+    like.op = Op::Like;
+    like.text = pattern.name;
+    SimplifyLike(like);
+  } else {
+    like.op = Op::RegexpLike;
+    like.text = LikeToRegex(pattern.name, node.name[0], false);  // It also tells two patterns in one query apart.
+    like.regex = CompileRegex(like.text);
+  }
 }
 
 Binding BindNode(const ExprNode& node, const BoundPlan& input, bool reduction, const BindReduction* extract) {
@@ -1800,6 +1842,7 @@ Binding BindNode(const ExprNode& node, const BoundPlan& input, bool reduction, c
       const auto make = [&](Op op, auto a, auto b) { return std::make_shared<const BoundExpr>(BoundExpr{op, Type::Boolean, nullable, 0, 0, a, b}); };
       const auto within = [&](const Binding& from, const Binding& to) {
         NestedCommonType(from.field.type, left.field.type);
+        NestedCommonType(to.field.type, left.field.type);
         return make(Op::And, make(Op::LessEqual, from.expr, left.expr), make(Op::LessEqual, left.expr, to.expr));
       };
       // The second is for SYMMETRIC. The probe is bound once and shared into two comparisons (four for
@@ -2177,18 +2220,7 @@ Binding BindNode(const ExprNode& node, const BoundPlan& input, bool reduction, c
           std::ranges::transform(result->text, result->text.begin(), LowerAscii);
           break;
         }
-        // A single wildcard at either end only needs the corresponding byte comparison.
-        const auto wildcard = node.name.find_first_of("%_");
-        if (wildcard != std::string::npos && node.name[wildcard] == '%') {
-          if (wildcard + 1 == node.name.size()) {
-            result->op = Op::StartsWith;
-            result->text.pop_back();
-          } else if (wildcard == 0 && (static_cast<unsigned char>(node.name[1]) & 0xc0) != 0x80 &&
-                     node.name.find_first_of("%_", 1) == std::string::npos) {
-            result->op = Op::EndsWith;
-            result->text.erase(0, 1);
-          }
-        }
+        SimplifyLike(*result);
         break;
       }
       case Op::RegexpLike: name = "regexp_like"; break;
@@ -2298,7 +2330,10 @@ Binding BindNode(const ExprNode& node, const BoundPlan& input, bool reduction, c
       result->right = right.expr;
       result->nullable |= right.field.nullable;
       arguments += ", " + right.field.name;
-      if (node.op == Op::LikeExpr && !node.name.empty()) arguments += ", '" + LiteralName(node.name) + "'";
+      if (node.op == Op::LikeExpr && !node.name.empty()) {
+        arguments += ", '" + LiteralName(node.name) + "'";
+        UseConstantPattern(node, *result);
+      }
       if (node.op == Op::RegexpReplace && node.value) arguments += ", true";
     } else if (TakesDigits(node.op) || node.op == Op::TimeBucket) {
       arguments += ", " + std::to_string(node.value);
@@ -2337,7 +2372,8 @@ Binding BindNode(const ExprNode& node, const BoundPlan& input, bool reduction, c
   if (node.op == Op::Cast && (left.field.type.is_nested() || node.type.is_nested())) return [&]() QUIXOTE_OWN_FRAME -> Binding {
     if (left.field.type == node.type) return left;
     const bool try_cast = (node.value & kCastTries) != 0;
-    result->part_casts = PartCasts(left.field.type, node.type, node.value);
+    if (node.type.is_text()) result->op = Op::FormatNested;
+    else result->part_casts = PartCasts(left.field.type, node.type, node.value);
     result->left = left.expr;
     result->value = node.value;
     result->type = binding.field.type = node.type;
@@ -2626,6 +2662,17 @@ BoundPlan StageInput(const BoundPlan& input) {
 }
 }  // namespace
 
+bool CastWritesNested(const Type& from, const Type& to) {
+  CheckStack();
+  if (!from.is_nested()) return false;
+  if (!to.is_nested()) return to.is_text();
+  if (from.id() != to.id() && !(from.is_list() && to.is_list())) return false;
+  const auto parts = PartsOf(to);
+  for (size_t i = 0; i < parts.size(); ++i)
+    if (const auto* part = CastSource(from, to, i, kCastOfSql); part && CastWritesNested(part->type, parts[i].type)) return true;
+  return false;
+}
+
 bool IsWindowFunction(Op op) { return ReadsFrame(op) || (op >= Op::RowNumber && op <= Op::Lead) || op == Op::EwmMean || op == Op::TimeMean; }
 bool IsReduction(Op op) { return IsAggregate(op) || op == Op::CallAggregate; }
 bool ReadsFrame(Op op) {
@@ -2655,6 +2702,7 @@ static bool NeedsStage(const BoundPlan& input) {
 BoundPlan BindFilter(const BoundPlan& input, std::span<const Expr> predicates) {
   if (NeedsStage(input)) return BindFilter(StageInput(input), predicates);
   auto plan = input;
+  plan.seen = {};  // That was for the other conditions alone.
   for (const auto& predicate : predicates) {
     auto binding = Bind(ExprAccess::Get(predicate), input, false);
     if (binding.field.type != Type::Boolean) throw EngineError(ErrorCode::Type, "filter requires a boolean expression");
@@ -2752,13 +2800,17 @@ std::pair<Int128, Int128> PossibleRange(const BoundExpr& e) {
 }
 // The least and the greatest value that an integer expression can have, by its types and literals. Every operator below it
 // fails if it leaves its type. So this looks only a few operators deep, as the binding asks for each of them.
-std::pair<Int128, Int128> IntegerBounds(const BoundExpr& e, int depth) {
+std::pair<Int128, Int128> IntegerBounds(const BoundExpr& e, int depth, const ColumnBounds* columns) {
   const auto type = IntegerRange(e.type);
   if (const auto value = LiteralInteger(e)) return {*value, *value};
   if (depth == 4) return type;
-  const auto of = [&](const BoundExpr& part) { return IntegerBounds(part, depth + 1); };
+  const auto of = [&](const BoundExpr& part) { return IntegerBounds(part, depth + 1, columns); };
   const auto within = [&](Int128 least, Int128 most) { return std::pair{std::max(least, type.first), std::min(most, type.second)}; };
   switch (e.op) {
+    case Op::Column: {
+      const auto known = columns && !e.type.is_unsigned_integer() ? (*columns)(e.column) : std::nullopt;
+      return known ? within(known->first, known->second) : type;
+    }
     case Op::Modulo: return PossibleRange(e);
     case Op::Cast: {
       if (!e.left->type.integer_bits()) return type;
@@ -2777,10 +2829,10 @@ std::pair<Int128, Int128> IntegerBounds(const BoundExpr& e, int depth) {
     default: return type;
   }
 }
-bool CanOverflow(const BoundExpr& e) {
+bool CanOverflow(const BoundExpr& e, const ColumnBounds* columns) {
   if (e.op != Op::Add && e.op != Op::Subtract && e.op != Op::Multiply && e.op != Op::Negate) return false;
   if (!e.type.integer_bits()) return false;
-  const auto [least, most] = ResultBounds(e, [](const BoundExpr& part) { return IntegerBounds(part); });
+  const auto [least, most] = ResultBounds(e, [&](const BoundExpr& part) { return IntegerBounds(part, 0, columns); });
   const auto type = IntegerRange(e.type);
   return least < type.first || most > type.second;
 }
@@ -2849,6 +2901,9 @@ bool DecimalCanFail(const BoundExpr& e) {
 }
 }  // namespace
 
+// Whether an interval of constant length is added to a date or a time, such as in ts + INTERVAL 5 HOUR.
+static bool AddsFixedTime(const BoundExpr& e) { return (e.op == Op::DateAddInterval || e.op == Op::DateAddDays) && e.right->op == Op::Literal; }
+
 bool OperatorCanFail(const BoundExpr& e, Overflow overflow) {
   if (!IsComputed(e)) return false;
   if (e.type.id() == TypeId::Decimal128) {
@@ -2857,7 +2912,9 @@ bool OperatorCanFail(const BoundExpr& e, Overflow overflow) {
   }
   if (e.type.has_byte_offsets() || e.type.is_nested()) return true;
   switch (e.op) {
-    case Op::Add: case Op::Subtract: case Op::Multiply: case Op::Negate: return e.can_overflow && overflow == Overflow::Fails;
+    case Op::Add: case Op::Subtract: case Op::Multiply: case Op::Negate:
+      return e.can_overflow && (overflow == Overflow::Fails || overflow == Overflow::TimesMayHide);
+    case Op::DateAddInterval: case Op::DateAddDays: return !AddsFixedTime(e) || (overflow != Overflow::TimesMayHide && overflow != Overflow::AllMayHide);
     case Op::Divide:
     case Op::Less: case Op::LessEqual: case Op::Equal: case Op::NotEqual: case Op::IsDistinctFrom:
     case Op::And: case Op::Or: case Op::Not: case Op::IsNull: case Op::IsNotNull:
@@ -2961,12 +3018,21 @@ bool IsShort(const BoundExpr& e, int& room) {
          std::ranges::all_of(e.part_casts, [&](const auto& cast) { return !cast || IsShort(*cast, room); });
 }
 
-bool MayOverflow(const BoundExpr& e) {
+static bool MayOverflow(const BoundExpr& e, const ColumnBounds* columns) {
   CheckStack();
   if (e.op == Op::OrNull || e.op == Op::Fails) return false;
-  const auto may = [](const auto& part) { return part && MayOverflow(*part); };
+  const auto may = [&](const auto& part) { return part && MayOverflow(*part, columns); };
   if (e.op == Op::LookUpKey) return may(e.left->left) || may(e.left->right);
-  return e.can_overflow || may(e.left) || may(e.right) || may(e.otherwise) || std::ranges::any_of(e.fields, may) || std::ranges::any_of(e.part_casts, may);
+  if (e.can_overflow && (!columns || !e.type.integer_bits() || CanOverflow(e, columns))) return true;
+  return may(e.left) || may(e.right) || may(e.otherwise) || std::ranges::any_of(e.fields, may) || std::ranges::any_of(e.part_casts, may);
+}
+
+bool MayOverflow(const BoundExpr& e) { return MayOverflow(e, nullptr); }
+bool MayOverflow(const BoundExpr& e, const ColumnBounds& columns) { return MayOverflow(e, &columns); }
+std::optional<std::pair<int64_t, int64_t>> BoundsOf(const BoundExpr& e, const ColumnBounds& columns) {
+  if (!e.type.integer_bits() || e.type.is_unsigned_integer()) return {};
+  const auto [least, most] = IntegerBounds(e, 0, &columns);
+  return std::pair(static_cast<int64_t>(least), static_cast<int64_t>(most));
 }
 
 bool MakesSeries(const BoundExpr& e) {
@@ -3049,6 +3115,61 @@ size_t ComputedUses(const ExprNode& node, const BoundPlan& input) {
   for (const auto& field : node.fields) uses += ComputedUses(*field.second, input);
   return uses;
 }
+// How often the first part of a node is planned. A BETWEEN of lists or structs compares it with both ends, and a symmetric one twice. Nobody
+// knows the types yet, but the result of another BETWEEN is none of these. Other parts are not nested so deep that it matters.
+int TimesRead(const ExprNode& node) {
+  if (!node.left) return 0;
+  return node.op != Op::Between || node.left->op == Op::Between ? 1 : node.value ? 4 : 2;
+}
+// Whether the expressions have at most `most` nodes as trees. Nearly every call of the API asks this about a few nodes, so it takes no memory.
+// It also says no if it would have to remember more nodes than have room here.
+bool FewNodes(std::initializer_list<std::span<const Expr>> lists, size_t most) {
+  std::array<const ExprNode*, 64> open;
+  size_t count = 0, nodes = 0;
+  for (const auto& expressions : lists) for (const auto& e : expressions) {
+    open[count++] = &ExprAccess::Get(e);
+    while (count) {
+      const auto& node = *open[--count];
+      if (++nodes > most || count + 6 > open.size()) return false;
+      for (int i = TimesRead(node); i > 0; --i) open[count++] = node.left.get();
+      if (node.right) open[count++] = node.right.get();
+      if (node.otherwise) open[count++] = node.otherwise.get();
+      if (node.fields.empty()) continue;
+      if (count + node.fields.size() > open.size()) return false;
+      for (const auto& field : node.fields) open[count++] = field.second.get();
+    }
+  }
+  return true;
+}
+}  // namespace
+
+void CheckRepeats(std::initializer_list<std::span<const Expr>> lists) {
+  if (current_plan_work) return;  // A statement has a budget for all of its planning.
+  const auto most = max_plan_work;
+  if (FewNodes(lists, most)) return;
+  constexpr auto kMost = uint64_t{1} << 60;
+  std::unordered_map<const ExprNode*, uint64_t> parts;
+  const auto count = [&](const auto& self, const ExprNode& node) -> uint64_t {
+    CheckStack();
+    if (const auto known = parts.find(&node); known != parts.end()) return known->second;
+    uint64_t nodes = 1;
+    if (const auto times = TimesRead(node)) nodes += times * self(self, *node.left);
+    for (const auto* part : {&node.right, &node.otherwise}) if (*part) nodes += self(self, **part);
+    nodes = std::min(nodes, kMost);
+    for (const auto& field : node.fields) nodes = std::min(nodes + self(self, *field.second), kMost);
+    return parts.emplace(&node, nodes).first->second;
+  };
+  uint64_t nodes = 0;
+  for (const auto& expressions : lists)
+    for (const auto& e : expressions) nodes = std::min(nodes + count(count, ExprAccess::Get(e)), kMost);
+  // An expression that is only long has as many parts of its own.
+  if (nodes > most && nodes / kPlanWorkPerExpression > parts.size())
+    throw EngineError(ErrorCode::ResourceLimit,
+                      "an expression repeats its parts too often. It uses the same part several times, and that part does so again. Compute the "
+                      "inner part as a column in a select of its own, and use that column instead");
+}
+
+namespace {
 // How many nodes a walk over an expression of the plan meets again, where it is the most.
 uint64_t MostRepeated(const BoundPlan& plan) {
   uint64_t most = 0;
@@ -3142,7 +3263,6 @@ static bool CallsHost(const Expr& expr) {
 
 namespace {
 bool ContainsDistinct(const ExprNode& node);
-bool ContainsReduction(const ExprNode& node);
 BoundPlan BindDistinctAggregates(const BoundPlan& source, const std::vector<Expr>& keys, const std::vector<Expr>& expressions);
 }  // namespace
 
@@ -3157,10 +3277,20 @@ static std::shared_ptr<const BoundExpr> CountsAllRows(std::shared_ptr<const Boun
 
 void ThrowUnknown(std::string message, std::span<const Field> fields, const std::string& name) {
   message += name;
+  const auto find = [&](std::string_view text) { return std::ranges::find(fields, text, &Field::name); };
+  if (name == "*") message += ". To keep all columns and add some, use with_columns() in Python";
+  if (name.starts_with('-') && find(std::string_view(name).substr(1)) != fields.end())
+    message += ". To begin with the largest value, pass descending=True in Python";
+  if (const auto dot = name.find('.'); dot != std::string::npos) {
+    const auto outer = name.substr(0, dot), inner = name.substr(dot + 1);
+    const auto field = find(outer);
+    if (field != fields.end() && field->type.id() == TypeId::kStruct && std::ranges::find(field->type.fields(), inner, &Field::name) != field->type.fields().end())
+      message += ". A field of a struct is, in Python, col(\"" + outer + "\").struct_field(\"" + inner + "\")";
+  }
   constexpr std::string_view kSuffix = "_right";
   if (name.ends_with(kSuffix)) {
     const auto key = name.substr(0, name.size() - kSuffix.size());
-    if (std::ranges::find(fields, key, &Field::name) != fields.end())
+    if (find(key) != fields.end())
       message += ". A key that both sides of a join share is one column: write " + key + ". To keep both, give the keys of each side, in Python with left_on and right_on";
   }
   throw EngineError(ErrorCode::Invalid, std::move(message));
@@ -3183,6 +3313,7 @@ BoundPlan BindSelect(const BoundPlan& input, const std::vector<Expr>& expression
     return BindDistinctAggregates(input, {}, expressions);
   }
   BoundPlan plan{{{}, input.schema.metadata}, {}, input.predicates};
+  plan.seen = input.seen;
   plan.upstream = input.upstream;
   bool first = true;
   // Most selects name columns in the order they have. So the search for the next one starts there.
@@ -3383,6 +3514,7 @@ bool ContainsDistinct(const ExprNode& node) {
          (node.right && ContainsDistinct(*node.right)) || (node.otherwise && ContainsDistinct(*node.otherwise)) ||
          std::ranges::any_of(node.fields, [](const auto& field) { return ContainsDistinct(*field.second); });
 }
+}  // namespace
 
 bool ContainsReduction(const ExprNode& node) {
   CheckStack();
@@ -3392,6 +3524,7 @@ bool ContainsReduction(const ExprNode& node) {
          std::ranges::any_of(node.fields, [](const auto& field) { return ContainsReduction(*field.second); });
 }
 
+namespace {
 void CheckReductions(const std::vector<Expr>& aggregates) {
   if (!std::ranges::all_of(aggregates, [](const Expr& e) { return ContainsReduction(ExprAccess::Get(e)); }))
     throw EngineError(ErrorCode::Invalid, "grouped values must be reductions");

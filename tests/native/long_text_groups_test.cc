@@ -142,11 +142,11 @@ void Batches() {
   two.Check("SELECT s, u, count(*) AS n FROM t GROUP BY s, u", {{1, 4 << 10, true, true}}, 1000);
   // 2 MB of different texts, which the second step only counts. It needs none of them, so they come at once and not in many parts.
   Texts different({"SELECT CASE WHEN range > 0 THEN lpad(CAST(range AS VARCHAR), 2000, 'x') END AS s, range % 3 AS u FROM range(1000)", 100, 0});
-  for (const std::string query : {"SELECT count(DISTINCT s) AS n FROM t", "SELECT count(*) AS n, count(s) AS m, max(u) AS u FROM (SELECT DISTINCT s, u FROM t) x"})
+  for (const std::string query : {"SELECT count(s) AS n FROM (SELECT DISTINCT s FROM t) x", "SELECT count(*) AS n, count(s) AS m, max(u) AS u FROM (SELECT DISTINCT s, u FROM t) x"})
     different.Check(query, {{1, 4 << 10, false}}, 2);
 }
 
-// With 128 MiB for each thread they write long keys to disk side by side, but not if one is longer than 1 MiB.
+// From 32 MiB for each thread they write long keys to disk side by side. With 128 MiB, no key may be longer than 1 MiB.
 void Flushes() {
   Texts texts({"SELECT range AS i, lpad(CAST(range % 4300 AS VARCHAR), 6, '0') || repeat('a', CASE WHEN range = 2000 THEN 1200000 ELSE 65536 END) AS s FROM range(4600)", 64, 0});
   for (const std::string where : {"WHERE i <> 2000", ""})

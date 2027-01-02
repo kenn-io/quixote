@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: MIT
 #include "bindings.h"
+#include "python_names.h"
 #include "batch.h"
+#include "command/command.h"
+#include "command/print.h"
 #include "expression.h"
 #include "file_error.h"
 #include "path_text.h"
@@ -29,10 +32,13 @@
 #include <charconv>
 #include <cstdlib>
 #include <limits>
+#include <string>
 #include <string_view>
 #include <thread>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
-#if defined(QUIXOTE_OPTIONAL_PYTHON)
+#if defined(QUIXOTE_OPTIONAL_PYTHON) && !defined(_WIN32)
 #include <dlfcn.h>
 #endif
 #include <nanobind/stl/string.h>
@@ -60,9 +66,17 @@ std::string FilePath(nb::handle input) {
   return result;
 }
 
+// The text of a str. One with half of a surrogate pair, such as os.fsdecode() gives for a file name that is not UTF-8, is a UnicodeEncodeError.
+std::string Text(nb::handle text) {
+  Py_ssize_t size = 0;
+  const auto* data = PyUnicode_AsUTF8AndSize(text.ptr(), &size);
+  if (!data) throw nb::python_error();
+  return {data, static_cast<size_t>(size)};
+}
+
 std::vector<std::string> ColumnNames(nb::handle value) {
   if (value.is_none()) return {};
-  if (nb::isinstance<nb::str>(value)) return {nb::cast<std::string>(value)};
+  if (nb::isinstance<nb::str>(value)) return {Text(value)};
   std::vector<std::string> keys;
   if (!nb::try_cast(value, keys)) throw nb::type_error("keys must be names or sequences of names");
   return keys;
@@ -74,7 +88,7 @@ uint64_t Bytes(nb::handle input, const char* name = "memory_limit", bool allow_z
     value = PyLong_AsUnsignedLongLong(input.ptr());
     if (PyErr_Occurred()) throw nb::python_error();
   } else if (PyUnicode_Check(input.ptr())) {
-    auto text = nb::cast<std::string>(input);
+    auto text = Text(input);
     auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), value);
     if (error != std::errc{}) throw nb::value_error((std::string(name) + " requires an integer and KiB, MiB or GiB").c_str());
     std::string_view suffix(end, text.data() + text.size());
@@ -137,7 +151,7 @@ std::string_view BytesView(nb::handle value) {
 Expr Literal(nb::handle input) {
   if (PyBytes_Check(input.ptr())) return LitBinary(BytesView(input));
   if (PyFloat_Check(input.ptr())) return Lit(PyFloat_AsDouble(input.ptr()));
-  if (PyUnicode_Check(input.ptr())) return LitUtf8(nb::cast<std::string>(input));
+  if (PyUnicode_Check(input.ptr())) return LitUtf8(Text(input));
   if (PyBool_Check(input.ptr())) return Lit(input.ptr() == Py_True);
   if (PyLong_Check(input.ptr())) {
     auto value = PyLong_AsLongLong(input.ptr());
@@ -208,7 +222,52 @@ Expr Expression(nb::handle input) {
 }
 // A string names a column here, as it does in group_by and select.
 Expr Named(nb::handle input) {
-  return PyUnicode_Check(input.ptr()) ? Col(nb::cast<std::string>(input)) : Expression(input);
+  return PyUnicode_Check(input.ptr()) ? Col(Text(input)) : Expression(input);
+}
+// Output columns: names and expressions, and then those that a keyword names.
+std::vector<Expr> Outputs(nb::args values, nb::kwargs named, Expr (*expression)(nb::handle)) {
+  std::vector<Expr> outputs;
+  outputs.reserve(values.size() + named.size());
+  for (nb::handle value : values) outputs.push_back(expression(value));
+  for (auto [name, value] : named) outputs.push_back(Named(value).Alias(Text(name)));
+  return outputs;
+}
+std::unique_ptr<PyQuery> WithColumns(const PyQuery& self, nb::args values, nb::kwargs named) {
+  auto added = Outputs(values, named, Named);
+  detail::CheckRepeats(added);
+  for (const auto& expression : added)
+    if (detail::ContainsReduction(detail::ExprAccess::Get(expression)))
+      throw nb::value_error("with_columns() keeps all rows, and an aggregate has one value for many: pass it to window() for a value in each row, or to select()");
+  const auto& fields = self.value->schema().fields;
+  std::vector<Expr> columns;
+  columns.reserve(fields.size() + added.size());
+  std::unordered_map<std::string_view, size_t> places;
+  for (const auto& field : fields) {
+    places.emplace(field.name, columns.size());
+    columns.push_back(Col(field.name));
+  }
+  // This gives the names of the new columns, and an error if two have the same.
+  const auto outputs = self.value->Select(added);
+  for (size_t i = 0; i < added.size(); ++i) {
+    const auto old = places.find(outputs.schema().fields[i].name);
+    if (old == places.end()) columns.push_back(std::move(added[i]));
+    else columns[old->second] = std::move(added[i]);
+  }
+  return std::make_unique<PyQuery>(self.value->Select(std::move(columns)), self.session);
+}
+std::unique_ptr<PyQuery> DropColumns(const PyQuery& self, nb::args names) {
+  const auto& fields = self.value->schema().fields;
+  std::unordered_set<std::string> dropped;
+  for (nb::handle value : names) {
+    auto name = As<std::string>(value, "drop() takes each column name as an argument of its own");
+    if (std::ranges::find(fields, name, &Field::name) == fields.end()) detail::ThrowUnknown("unknown field: ", fields, name);
+    dropped.insert(std::move(name));
+  }
+  std::vector<Expr> kept;
+  for (const auto& field : fields)
+    if (!dropped.contains(field.name)) kept.push_back(Col(field.name));
+  if (kept.empty()) throw nb::value_error("drop() must leave at least one column");
+  return std::make_unique<PyQuery>(self.value->Select(std::move(kept)), self.session);
 }
 // An end of a slice.
 Expr Position(nb::handle input) {
@@ -223,7 +282,7 @@ std::optional<Expr> OptionalExpression(nb::handle input) {
 std::vector<SortKey> SortKeys(nb::handle order_by) {
   std::vector<SortKey> keys;
   auto add_key = [&](nb::handle key) {
-    if (nb::isinstance<nb::str>(key)) keys.push_back({nb::cast<std::string>(key)});
+    if (nb::isinstance<nb::str>(key)) keys.push_back({Text(key)});
     else if (nb::isinstance<SortKey>(key)) keys.push_back(nb::cast<SortKey>(key));
     else throw nb::type_error("order keys must be names or SortKey objects");
   };
@@ -436,7 +495,7 @@ std::map<std::string, Query> SqlTables(PySession& session, nb::handle tables) {
     auto [key, value] = nb::cast<std::pair<nb::object, nb::object>>(item);
     if (!PyUnicode_Check(key.ptr()))
       throw nb::type_error(("tables must map names to sources, and a name is a str, not " + nb::cast<std::string>(key.type().attr("__name__"))).c_str());
-    out.insert_or_assign(nb::cast<std::string>(key), SqlSource(session, value));
+    out.insert_or_assign(Text(key), SqlSource(session, value));
   }
   return out;
 }
@@ -472,7 +531,7 @@ std::map<std::string, Value> NamedParams(nb::handle values) {
     // A moment in any time zone.
     const auto datetime = nb::module_::import_("datetime");
     if (nb::isinstance(value, datetime.attr("datetime")) && !value.attr("tzinfo").is_none()) value = value.attr("astimezone")(datetime.attr("timezone").attr("utc"));
-    params.insert_or_assign(nb::cast<std::string>(key), Param(value).value_or(Value::Null(Type::Boolean)));
+    params.insert_or_assign(Text(key), Param(value).value_or(Value::Null(Type::Boolean)));
   }
   return params;
 }
@@ -487,7 +546,7 @@ std::map<std::string, std::string> Files(nb::handle values) {
   for (nb::handle item : items) {
     auto [name, text] = nb::cast<std::pair<nb::object, nb::object>>(item);
     if (!PyUnicode_Check(name.ptr()) || !PyUnicode_Check(text.ptr())) throw nb::type_error(kForm);
-    files.insert_or_assign(nb::cast<std::string>(name), nb::cast<std::string>(text));
+    files.insert_or_assign(Text(name), Text(text));
   }
   return files;
 }
@@ -833,6 +892,12 @@ void Bind(nb::module_& module) {
   module.def("_finish_queries", &FinishQueries,
              "Cancel running queries and wait for them, except for Python sources that do not return. Returns whether all have finished.");
   module.def("_after_fork_in_child", &AfterForkInChild);
+  module.def("_run_command", [](const std::vector<nb::bytes>& arguments) {
+    std::vector<const char*> texts;
+    for (const auto& argument : arguments) texts.push_back(argument.c_str());
+    WithoutGil unlock;
+    return command::Main(static_cast<int>(texts.size()), texts.data());
+  }, "arguments"_a, "Runs the program quixote with these arguments and returns its exit code. See quixote._command.");
   RegisterErrors(module);
   BindTypes(module);
   nb::class_<PyRuntime>(module, "Runtime", "Shared CPU/I/O workers and admission budget. Close explicitly or use a with block.\n\nDefaults use all available process CPUs (affinity and cgroup aware), min(cpu_threads, 8)\nI/O threads, and 80% of physical/cgroup memory. In a small container, 96 MiB or half\nof it stay free. Thread counts are positive integers. memory_limit accepts integer bytes\nor a KiB/MiB/GiB string. Caller-held output can exceed this admission limit.\nkept_memory_limit is the most memory to keep between queries, and zero keeps none. It\ndefaults to a quarter of memory_limit and at most 8 GiB. Only Linux with 4 KiB pages keeps\nmemory so far.")
@@ -1001,7 +1066,8 @@ void Bind(nb::module_& module) {
       for (const auto& entry : entries) names.append(nb::str(entry.name.c_str(), entry.name.size()));
       return names;
     }, "Names of registered tables and views.")
-    .def("sql", [](PySession& self, std::string_view statement, nb::handle values, nb::handle tables, bool python_tables) {
+    .def("sql", [](PySession& self, nb::str text, nb::handle values, nb::handle tables, bool python_tables) {
+      const auto statement = Text(text);
       if (python_tables && !tables.is_none()) {
         throw nb::value_error("python_tables=True cannot be combined with explicit tables=");
       }
@@ -1085,9 +1151,10 @@ void Bind(nb::module_& module) {
        "that has the words, and None for the program itself. kind is one of three:\n"
        "invalid, type for a column or a parameter whose data do not fit the type in the program, and\n"
        "not_supported for what the language has and Quixote has not yet.")
-    .def("execute", [](PySession& self, std::string_view script, nb::handle values, nb::handle tables, nb::handle memory,
+    .def("execute", [](PySession& self, nb::str text, nb::handle values, nb::handle tables, nb::handle memory,
                        nb::handle contexts, bool profile, bool python_tables) -> nb::object {
       CheckSignals();
+      const auto statement = Text(text);
       if (python_tables && !tables.is_none()) {
         throw nb::value_error("python_tables=True cannot be combined with explicit tables=");
       }
@@ -1109,7 +1176,7 @@ void Bind(nb::module_& module) {
       auto result = [&] {
         Starting starting;
         WithoutGil unlock;
-        return sql::ExecuteScript(*self.value, script, extra, options, resolver, params);
+        return sql::ExecuteScript(*self.value, statement, extra, options, resolver, params);
       }();
       if (!result.table) return nb::none();
       return nb::cast(std::move(*result.table));
@@ -1294,13 +1361,16 @@ void Bind(nb::module_& module) {
     .def("substr", [](const Expr& self, nb::handle start, nb::handle length) {
       return self.Substr(Expression(start), OptionalExpression(length));
     }, "start_1based"_a, "length"_a = nb::none())
+    .def("between", [](const Expr& self, nb::handle low, nb::handle high) {
+      return detail::ExprAccess::Between(self, Expression(low), Expression(high));
+    }, "low"_a, "high"_a, "Whether the value is at least low and at most high. Both ends are included, as in SQL.")
     .def("is_in", [](const Expr& self, nb::sequence items) {
       std::vector<InValue> values;
       values.reserve(nb::len(items));
       for (auto item : items) {
         if (item.is_none()) values.emplace_back(std::monostate{});
         else if (PyBytes_Check(item.ptr())) values.emplace_back(BinaryValue{std::string(BytesView(item))});
-        else if (PyUnicode_Check(item.ptr())) values.emplace_back(nb::cast<std::string>(item));
+        else if (PyUnicode_Check(item.ptr())) values.emplace_back(Text(item));
         else if (PyLong_Check(item.ptr()) && !PyBool_Check(item.ptr())) {
           int overflow = 0;
           auto n = PyLong_AsLongLongAndOverflow(item.ptr(), &overflow);
@@ -1471,7 +1541,7 @@ void Bind(nb::module_& module) {
   }, "Return the smallest non-null value from two or more compatible arguments.");
   module.def("struct_", [](nb::kwargs fields) {
     std::vector<std::pair<std::string, Expr>> values;
-    for (auto [name, value] : fields) values.emplace_back(nb::cast<std::string>(name), Expression(value));
+    for (auto [name, value] : fields) values.emplace_back(Text(name), Expression(value));
     return StructPack(std::move(values));
   });
   module.def("list_", [](nb::args args) {
@@ -1500,7 +1570,7 @@ void Bind(nb::module_& module) {
       throw nb::type_error("if_else() cannot tell which type None has: write qe.lit_null(type), such as qe.lit_null(qe.Type.float64)");
     return IfElse(Expression(cond), Expression(then_expr), Expression(else_expr));
   }, "cond"_a, "then_expr"_a.none(), "else_expr"_a.none());
-  module.def("col", Col, "name"_a, "Reference an input column by its exact name; binding validates it.");
+  module.def("col", [](nb::str name) { return Col(Text(name)); }, "name"_a, "Reference an input column by its exact name; binding validates it.");
   module.def("lit_int8", &LitInt8, "value"_a);
   module.def("lit_int16", &LitInt16, "value"_a);
   module.def("lit_uint8", &LitUInt8, "value"_a);
@@ -1540,27 +1610,28 @@ void Bind(nb::module_& module) {
     .def("filter", [](const PyQuery& self, Expr predicate) {
       return std::make_unique<PyQuery>(self.value->Filter(std::move(predicate)), self.session);
     }, "predicate"_a, "Keep valid true rows. False and null predicate values are discarded.")
-    .def("select", [](const PyQuery& self, nb::args expressions) {
-      std::vector<Expr> selected; selected.reserve(expressions.size());
-      for (nb::handle expression : expressions)
-        selected.push_back(PyUnicode_Check(expression.ptr()) ? Col(nb::cast<std::string>(expression))
-                                                             : Expression(expression));
-      return std::make_unique<PyQuery>(self.value->Select(std::move(selected)), self.session);
-    }, "Project column names, expressions or scalar literals. Alias computed columns for stable names.\nReductions can stand together in one expression, but cannot be mixed with row expressions.")
+    .def("select", [](const PyQuery& self, nb::args expressions, nb::kwargs named) {
+      return std::make_unique<PyQuery>(self.value->Select(Outputs(expressions, named, Named)), self.session);
+    }, "Project column names, expressions or scalar literals. Name a computed column with a keyword, as in\n"
+       "select(\"city\", total=col(\"fare\") + col(\"tip\")), or with alias().\nReductions can stand together in one expression, but cannot be mixed with row expressions.")
+    .def("with_columns", &WithColumns,
+         "Add computed columns to all columns of the query. A keyword names one, as in with_columns(double=col(\"x\") * 2),\n"
+         "and so does alias(). One with the name of a column takes its place. All expressions read the columns as they were.")
+    .def("drop", &DropColumns, "Leave out columns by name.")
     .def("distinct", [](const PyQuery& self) {
       return std::make_unique<PyQuery>(self.value->Distinct(), self.session);
     }, "Keep one copy of each row. Nulls compare equal.")
     .def("group_by", [](const PyQuery& self, nb::list keys, nb::list aggregates) {
       std::vector<Expr> grouped, values;
       for (auto key : keys)
-        grouped.push_back(PyUnicode_Check(key.ptr()) ? Col(nb::cast<std::string>(key)) : Expression(key));
+        grouped.push_back(PyUnicode_Check(key.ptr()) ? Col(Text(key)) : Expression(key));
       for (auto value : aggregates) values.push_back(Expression(value));
       return std::make_unique<PyQuery>(self.value->GroupBy(std::move(grouped), std::move(values)), self.session);
     }, "keys"_a, "aggregates"_a)
     .def("group_by", [](const PyQuery& self, nb::args expressions) {
       std::vector<Expr> keys; keys.reserve(expressions.size());
       for (nb::handle key : expressions)
-        keys.push_back(PyUnicode_Check(key.ptr()) ? Col(nb::cast<std::string>(key)) : Expression(key));
+        keys.push_back(PyUnicode_Check(key.ptr()) ? Col(Text(key)) : Expression(key));
       return std::make_unique<PyGroupedQuery>(*self.value, self.session, std::move(keys));
     }, "Group by column names or expressions of any type, then call agg. Null keys group together;\noutput order is unspecified. Groups that do not fit the query budget need a spill directory.\nThe values that one group keeps for a quantile, string_agg or list_agg must always fit.")
     .def("union_all", [](const PyQuery& self, const PyQuery& other) {
@@ -1648,6 +1719,8 @@ void Bind(nb::module_& module) {
     .def("limit", &Limit, "rows"_a, "offset"_a = 0,
          "Skip offset rows and keep at most rows in input order. Zero rows preserves the schema without pulling input.")
     .def("limit", &Limit, nb::kw_only(), "n"_a, "offset"_a = 0)
+    .def("head", [](const PyQuery& self, nb::handle n) { return Limit(self, n, nb::int_(0)); }, "n"_a = 5,
+         "Keep the first rows, the same as limit(n).")
     .def("window", [](const PyQuery& self, nb::args expressions, nb::object partition_by, nb::object order_by,
                       const WindowFrame* frame) {
       auto functions = Functions(expressions, "window() takes each window function as an argument of its own, not as a list or a name");
@@ -1656,13 +1729,25 @@ void Bind(nb::module_& module) {
     }, "expressions"_a, nb::kw_only(), "partition_by"_a = nb::none(), "order_by"_a = nb::none(),
        "frame"_a = nb::none(),
        "Append named window functions over a partition, optional ordering and frame.")
-    .def("sort", [](const PyQuery& self, nb::args names, nb::object descending, bool nulls_first) {
+    .def("sort", [](const PyQuery& self, nb::args names, nb::object descending, std::optional<bool> nulls_first) {
       std::vector<SortKey> keys;
+      bool own_order = false;
       for (nb::handle name : names) {
-        if (!PyUnicode_Check(name.ptr())) throw nb::type_error("sort keys must be column names");
-        keys.push_back({nb::cast<std::string>(name), false, nulls_first});
+        if (nb::isinstance<SortKey>(name)) {
+          keys.push_back(nb::cast<SortKey>(name));
+          own_order = true;
+        } else if (PyUnicode_Check(name.ptr())) {
+          keys.push_back({Text(name), false, nulls_first.value_or(false)});
+        } else throw nb::type_error("sort keys must be column names or SortKey objects");
       }
-      if (PyBool_Check(descending.ptr())) {
+      if (own_order) {
+        if (nulls_first || !descending.is_none())  // Also a False, which could contradict a key.
+          throw nb::value_error("sort() takes descending and nulls_first either for all keys or in each SortKey, not both");
+        return std::make_unique<PyQuery>(self.value->Sort(std::move(keys)), self.session);
+      }
+      if (descending.is_none()) {
+        // All of them ascend.
+      } else if (PyBool_Check(descending.ptr())) {
         for (auto& key : keys) key.descending = descending.ptr() == Py_True;
       } else {
         nb::object directions = nb::steal(PySequence_Fast(descending.ptr(), "descending must be a bool or a sequence of bools"));
@@ -1676,8 +1761,9 @@ void Bind(nb::module_& module) {
         }
       }
       return std::make_unique<PyQuery>(self.value->Sort(std::move(keys)), self.session);
-    }, "by"_a, nb::kw_only(), "descending"_a = false, "nulls_first"_a = false,
-       "Stable sort by column names. A sequence of directions must match the keys.\nConsumes all input before output. A sort that does not fit the query budget needs a spill directory.")
+    }, "by"_a, nb::kw_only(), "descending"_a = nb::none(), "nulls_first"_a = nb::none(),
+       "Stable sort by column names, ascending and with nulls last unless the options say otherwise. A sequence of directions\n"
+       "must match the keys. A SortKey has its own options, and then there can be none for all keys.\nConsumes all input before output. A sort that does not fit the query budget needs a spill directory.")
     .def("explain", [](const PyQuery& self) { return self.value->Explain(); },
          "Describe the bound plan without pulling source batches.")
     .def("sink_parquet", [](const PyQuery& self, nb::handle path,
@@ -1787,11 +1873,10 @@ void Bind(nb::module_& module) {
   // Without this, Python would take __getitem__ for a sequence without an end.
   module.attr("Expr").attr("__iter__") = nb::none();
   nb::class_<PyGroupedQuery>(module, "GroupedQuery", "Grouped query builder; agg binds its reductions and returns a Query.")
-    .def("agg", [](const PyGroupedQuery& self, nb::args expressions) {
-      std::vector<Expr> aggregates; aggregates.reserve(expressions.size());
-      for (nb::handle expression : expressions) aggregates.push_back(Expression(expression));
-      return std::make_unique<PyQuery>(self.query.value->GroupBy(self.keys, std::move(aggregates)), self.query.session);
+    .def("agg", [](const PyGroupedQuery& self, nb::args expressions, nb::kwargs named) {
+      return std::make_unique<PyQuery>(self.query.value->GroupBy(self.keys, Outputs(expressions, named, Expression)), self.query.session);
     }, "Aggregate sum/count/count_rows expressions. No arguments returns distinct keys.\n"
+       "Name a result with a keyword, as in agg(total=col(\"fare\").sum()), or with alias().\n"
        "An expression can hold several aggregates, constants and the names of the keys.\n"
        "Without keys, all rows are one group, also when there are none.");
   nb::class_<QueryProfile>(module, "QueryProfile")
@@ -1839,8 +1924,11 @@ void Bind(nb::module_& module) {
          "The values are those of PyArrow's to_pylist(), but always of Python itself: a datetime, for example.\n"
          "One that Python cannot hold, such as a time with nanoseconds, is an error. For many rows use to_arrow().")
     .def("__repr__", [](const Table& self) {
-      return "Result(num_rows=" + std::to_string(self.num_rows()) +
-             ", schema=" + FormatSchemaSummary(self.schema()) + ")";
+      try {
+        return command::Preview(self);
+      } catch (const std::exception&) {  // Arrow cannot take every name, such as one with a zero byte. To look at a result must not fail.
+        return "Result(num_rows=" + std::to_string(self.num_rows()) + ", schema=" + command::Visible(FormatSchemaSummary(self.schema())) + ")";
+      }
     })
     .def("__arrow_c_stream__", ExportResult, "requested_schema"_a = nb::none());
   nb::class_<Batch>(module, "Batch", "Immutable batch with schema, row count and Arrow C Data export. Retains its own storage.")
@@ -1897,14 +1985,22 @@ NB_MODULE(_native, module) {
 
 #if defined(QUIXOTE_OPTIONAL_PYTHON)
 #undef PyInit__native
-// A program can load this file as the ADBC driver before it has Python. The system fills the references to Python only then, so they
+#if !defined(_WIN32)  // Windows has these in python_names.cc.
+namespace quixote::python {
+const char* MissingPythonName() noexcept { return PyModuleDef_Init ? nullptr : ""; }
+void* FindInPython(const char* name) noexcept { return dlsym(RTLD_DEFAULT, name); }
+}  // namespace quixote::python
+#endif
+// A program can load this file as the ADBC driver before it has Python. Its references to Python are filled only then, so they
 // stay empty when Python comes later. The module cannot work in such a process, and none of these references can be used to say so.
 extern "C" NB_EXPORT PyObject* PyInit__native() {
-  if (PyModuleDef_Init) return quixote_start_module();
-  const auto set_error = reinterpret_cast<void (*)(PyObject*, const char*)>(dlsym(RTLD_DEFAULT, "PyErr_SetString"));
-  const auto type = static_cast<PyObject**>(dlsym(RTLD_DEFAULT, "PyExc_ImportError"));
+  const auto missing = quixote::python::MissingPythonName();
+  if (!missing) return quixote_start_module();
+  const auto set_error = reinterpret_cast<void (*)(PyObject*, const char*)>(quixote::python::FindInPython("PyErr_SetString"));
+  const auto type = static_cast<PyObject**>(quixote::python::FindInPython("PyExc_ImportError"));
   // Without these two, Python says itself that the module has not started.
-  if (set_error && type) set_error(*type, "Quixote cannot start: this program loaded the same file as an ADBC driver before it started Python. Start Python first");
+  if (set_error && type) set_error(*type, *missing ? (std::string("Quixote cannot start: this Python has no ") + missing).c_str()
+    : "Quixote cannot start: this program loaded the same file as an ADBC driver before it started Python. Start Python first");
   return nullptr;
 }
 #endif

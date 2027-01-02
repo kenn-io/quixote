@@ -401,7 +401,9 @@ void WrongOptions(Session& session) {
     CHECK(!file->writes);
   };
   rejects({.overwrite = true}, "overwrite");
-  rejects({.page_rows = 0}, "invalid Parquet writer options");
+  rejects({.page_rows = 0}, "page_rows must be between 1 and 126322567");
+  rejects({.row_group_rows = 0}, "row_group_rows must be between 1 and 2147483647");
+  rejects({.row_group_rows = 1000}, "a row group of 1000 rows (row_group_rows) cannot hold a page of 8192 (page_rows); set page_rows to at most 1000");
   rejects({.field_ids = {{1}}}, "1 lists for 2 columns");
   rejects({.field_ids = {{1}, {2}}}, "column b needs 2 IDs and has 1");
   rejects({.field_ids = {{1, 2}, {3, 4}}}, "column a needs 1 IDs and has 2");

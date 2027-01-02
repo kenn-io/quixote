@@ -2677,7 +2677,7 @@ void EstimatesAskForTheColumnsTheyUseTests() {
     mutable std::set<std::string> asked;
     const Schema& schema() const override { return fields; }
     std::optional<detail::ScanFilterEstimate> EstimateScan(
-        std::span<const std::shared_ptr<const detail::BoundExpr>>, const std::vector<bool>& wanted) const override {
+        std::span<const std::shared_ptr<const detail::BoundExpr>>, const std::vector<bool>& wanted, size_t /*most_groups*/) const override {
       CHECK(wanted.size() == fields.fields.size());
       detail::ScanFilterEstimate out{1000, 1000, 1, 1, std::vector<detail::ScanColumnStats>(wanted.size())};
       for (size_t c = 0; c < wanted.size(); ++c) {

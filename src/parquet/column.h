@@ -15,6 +15,9 @@
 namespace quixote::detail::parquet_scan {
 // How many bytes a page may have once its values are converted: as many as one in a file. A test can set less.
 std::atomic<uint64_t>& LargestConvertedPage();
+// For tests: if it is set, it counts the texts of which NextTextBytes looks up the length. A step of a few rows must not do that for all
+// rows that are left in the page.
+std::atomic<std::atomic<uint64_t>*>& TextLengthsRead();
 // Retain successful decompressions only. An exact comparison of compressed
 // bytes also detects an in-place edit between the two reads.
 class DecodedPages {
@@ -40,6 +43,7 @@ class ZstdDecoder {
   void Begin(std::span<const std::byte> input, std::span<std::byte> output);
   bool Advance(std::size_t& available_bytes);
   bool pending() const { return pending_; }
+  std::size_t produced() const { return output_position_; }
  private:
   std::shared_ptr<QueryBudget> budget_;
   MutableBuffer workspace_;
@@ -104,6 +108,15 @@ class ColumnReader {
   void SetMadeUp() { made_up_ = true; }
   bool made_up() const { return made_up_; }
   bool decoding() const;
+  // For a look at a few rows, once Prepare has stopped in the packed values of a page: unpacks only what the next `rows` rows need, and leaves
+  // zeros for those after them. Nobody may read these. False if it cannot tell where the rows are, or in a dictionary. Then all of it is needed.
+  bool UnpackStart(uint32_t rows);
+  // Begins with the first row of the page where the prefix ends. Returns how many rows that is earlier.
+  int64_t StayAtPage() { return std::exchange(prefix_, 0); }
+  bool InPackedPage() const;  // And not in the dictionary.
+  // Whether all texts that were read since UnpackStart were there.
+  bool ReadOnlyUnpacked() const { return !plain_strings_ || page_.size() - plain_strings_->size() <= unpacked_; }
+  bool skipped() const { return skipped_page_; }
   // A suspended page that uses the context's Zstd state or holds a Brotli window.
   bool owns_decoder() const;
   void SetNestedReader(std::shared_ptr<NestedReader> reader) { assembled_ = std::move(reader); }
@@ -264,6 +277,7 @@ class ColumnReader {
   int64_t page_offset_ = 0;
   Page encoded_;
   MutableBuffer decoded_;
+  size_t unpacked_ = SIZE_MAX;  // Of a page that UnpackStart has left.
   bool decoding_ = false;
   Buffer page_;
   Codec codec_;

@@ -257,6 +257,7 @@ class FooterReader {
 // Decodes the footers of one data set. The first file sets the column order when no
 // projection is supplied. Then every other file must have the same columns, also those that cannot be read.
 // With the columns of a `table`, every file must have those instead or a value for them.
+// With `each_whole`, and neither a projection nor a table, each file has its own columns, as if it was alone.
 struct TableFile {
   std::string_view name;  // for errors, also without a `table`
   const std::map<std::string, Value>* values = nullptr;  // see ParquetFile
@@ -264,11 +265,13 @@ struct TableFile {
   size_t number = 0;  // its place in the list
   // What it calls each column of the scan, if not all files do that alike, see CommonColumns. Otherwise a column has the same name.
   const std::vector<std::optional<std::string>>* names = nullptr;
+  const std::string* path = nullptr;  // As the query has it, for `filename_column`.
 };
+// With a `filename_column`, a last column of this name holds the path of each file.
 std::vector<FileMetadata> DecodeFooters(std::vector<Footer>, std::optional<std::vector<std::string>> columns,
                                         const std::shared_ptr<MemoryLedger>&, const Share& = {},
                                         const TableColumns* table = nullptr, std::span<const TableFile> table_files = {},
-                                        bool binary_as_string = false);
+                                        bool binary_as_string = false, bool each_whole = false, const std::string& filename_column = {});
 struct PageSelection {
   explicit PageSelection(std::pmr::memory_resource* resource) : ranges(resource), locations(resource) {}
   // Half-open candidate intervals in source-row order.
@@ -286,7 +289,8 @@ void SelectPages(const File&, const FileLayout&, const RowGroup&, std::span<cons
 bool ContradictoryRanges(const ScanProjection&);
 // A value of an integer, date, timestamp or decimal column between its bounds, or zero if it has none.
 Int128 ValueWithinBounds(const ColumnRange&, ValueEncoding);
-std::optional<std::pair<int64_t, int64_t>> IntegerBounds(const ColumnRange&, ValueEncoding);
+// Of a column of this type. Nothing for UINT64 if it has numbers beyond INT64_MAX.
+std::optional<std::pair<int64_t, int64_t>> IntegerBounds(const ColumnRange&, ValueEncoding, const Type&);
 // The least and the greatest number of a chunk, if the statistics are sure to name them and not only limits.
 std::optional<std::pair<Int128, Int128>> ExtremeNumbers(const ColumnRange&, ValueEncoding, Type);
 // Which values that sort oddly are in a dictionary. It can have entries that no row uses. So this shows what a column does not have,

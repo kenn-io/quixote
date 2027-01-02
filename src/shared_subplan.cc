@@ -2,6 +2,7 @@
 #include "shared_subplan.h"
 #include "column_pruning.h"
 #include "distinct_join.h"
+#include "entry_values.h"
 #include "filter_pushdown.h"
 #include "known_totals.h"
 #include "late_overflow.h"
@@ -968,6 +969,7 @@ PreparedPipeline PrepareQuery(const QueryData& data, std::shared_ptr<OutputState
   MoveFiltersIntoUnions(root, producers);
   TakeKnownTotals(root, producers);
   UseSemiJoins(root, producers);
+  ReadEntryValues(root, producers);
   auto looks = LooksOf(root, producers, limit);
   auto prepare = [=, root = std::move(root), producers = std::move(producers)](const StageChoices& choices) mutable {
     JoinDistinctCounts(root, producers, choices);
@@ -1064,6 +1066,20 @@ bool CallsApplication(const QueryData& query) {
     for (const auto* step = node->plan.get(); step; step = step->upstream.get()) if (step->call) return true;
     ForEachInput(*node, [&](const QueryData& below) { left.push_back(&below); });
     if (node->IsRecursion()) left.push_back(input.iterate->step.get());
+  }
+  return false;
+}
+
+bool HasJoin(const QueryData& query) {
+  std::unordered_set<const QueryData*> seen;
+  std::vector<const QueryData*> left{&query};
+  while (!left.empty()) {
+    const auto* node = left.back();
+    left.pop_back();
+    if (!seen.insert(node).second) continue;
+    if (node->input->join) return true;
+    ForEachInput(*node, [&](const QueryData& below) { left.push_back(&below); });
+    if (node->IsRecursion()) left.push_back(node->input->iterate->step.get());
   }
   return false;
 }

@@ -34,7 +34,7 @@ def test_windows_wheel_rejects_foreign_interpreter():
         module.validate_pythons([Path(sys.executable)], "cp314-win_amd64")
 
 
-SAMPLE_NATIVE_OBJDUMP = """
+SAMPLE_OBJDUMP = """
 _native.cp314-win_amd64.pyd:	file format coff-x86-64
 
 Characteristics 0x2022
@@ -42,41 +42,24 @@ The Import Tables:
     DLL Name: KERNEL32.dll
     DLL Name: api-ms-win-crt-runtime-l1-1-0.dll
     DLL Name: api-ms-win-crt-heap-l1-1-0.dll
-    DLL Name: python314.dll
-"""
-
-SAMPLE_ADBC_OBJDUMP = """
-quixote_adbc.dll:	file format coff-x86-64
-
-Characteristics 0x2022
-The Import Tables:
-    DLL Name: KERNEL32.dll
-    DLL Name: api-ms-win-crt-runtime-l1-1-0.dll
 """
 
 
-def test_pe_dependency_check_accepts_system_crt_and_matching_python():
-    module = _load_windows_wheels()
-    native_dlls = module.check_pe_objdump(SAMPLE_NATIVE_OBJDUMP, abi="cp314", expect_python=True)
-    assert "python314.dll" in native_dlls
-    assert "kernel32.dll" in native_dlls
-    adbc_dlls = module.check_pe_objdump(SAMPLE_ADBC_OBJDUMP, abi="cp314", expect_python=False)
-    assert "kernel32.dll" in adbc_dlls
-    assert not any(dll.startswith("python") for dll in adbc_dlls)
+def test_pe_dependency_check_accepts_what_windows_has():
+    dlls = _load_windows_wheels().check_pe_objdump(SAMPLE_OBJDUMP)
+    assert dlls == ["api-ms-win-crt-heap-l1-1-0.dll", "api-ms-win-crt-runtime-l1-1-0.dll", "kernel32.dll"]
 
 
-@pytest.mark.parametrize(("output", "expect_python", "match"), [
-    (SAMPLE_NATIVE_OBJDUMP.replace("coff-x86-64", "coff-arm64"), True, "x86-64"),
-    (SAMPLE_NATIVE_OBJDUMP + "    DLL Name: arrow.dll\n", True, "unexpected PE dependency"),
-    (SAMPLE_NATIVE_OBJDUMP + "    DLL Name: MSVCP140D.dll\n", True, "unexpected PE dependency"),
+@pytest.mark.parametrize(("output", "match"), [
+    (SAMPLE_OBJDUMP.replace("coff-x86-64", "coff-arm64"), "x86-64"),
+    (SAMPLE_OBJDUMP + "    DLL Name: arrow.dll\n", "unexpected PE dependency"),
+    (SAMPLE_OBJDUMP + "    DLL Name: MSVCP140D.dll\n", "unexpected PE dependency"),
     # A Windows without the Visual C++ Redistributable does not have these.
-    (SAMPLE_NATIVE_OBJDUMP + "    DLL Name: MSVCP140.dll\n", True, "unexpected PE dependency"),
-    (SAMPLE_ADBC_OBJDUMP + "    DLL Name: VCRUNTIME140_1.dll\n", False, "unexpected PE dependency"),
-    (SAMPLE_NATIVE_OBJDUMP.replace("python314.dll", "python313.dll"), True, "unexpected PE dependency"),
-    (SAMPLE_ADBC_OBJDUMP + "    DLL Name: python314.dll\n", False, "unexpected PE dependency"),
-    (SAMPLE_ADBC_OBJDUMP, True, "missing expected Python DLL"),
+    (SAMPLE_OBJDUMP + "    DLL Name: MSVCP140.dll\n", "unexpected PE dependency"),
+    (SAMPLE_OBJDUMP + "    DLL Name: VCRUNTIME140_1.dll\n", "unexpected PE dependency"),
+    # A program without Python could not load the driver.
+    (SAMPLE_OBJDUMP + "    DLL Name: python314.dll\n", "unexpected PE dependency: python314.dll"),
 ])
-def test_pe_dependency_check_rejects_bad_imports_or_arch(output, expect_python, match):
-    module = _load_windows_wheels()
+def test_pe_dependency_check_rejects_bad_imports_or_arch(output, match):
     with pytest.raises(ValueError, match=match):
-        module.check_pe_objdump(output, abi="cp314", expect_python=expect_python)
+        _load_windows_wheels().check_pe_objdump(output)

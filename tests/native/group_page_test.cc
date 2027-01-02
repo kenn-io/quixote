@@ -62,7 +62,7 @@ class Groups {
       const auto& run = runs[turn_++ % runs.size()];
       const auto text = sql + Text(page);
       QueryProfile profile;
-      const auto groups = Collect(text, run, &profile);
+      const auto groups = Collect(text, run, &profile, true);
       Expect(static_cast<int64_t>(groups.num_rows()) == std::clamp<int64_t>(count - page.offset, 0, page.limit), text, run);
       main_.RegisterTable("page", groups);
       Expect(groups.schema().fields == full.schema().fields, text + "\nThe types", run);
@@ -109,7 +109,8 @@ class Groups {
     if (!condition) throw std::runtime_error("wrong groups with " + std::to_string(run.threads) + " threads" + (run.file ? ", from a file" : "") + "\n" + text);
   }
   int64_t Number(const std::string& sql) { return *Values(main_.Sql(sql).Collect())[0]; }
-  Table Collect(const std::string& sql, const Run& run, QueryProfile* profile = nullptr) {
+  // `any`: without an order, so that a page can be complete before all groups are there.
+  Table Collect(const std::string& sql, const Run& run, QueryProfile* profile, bool any = false) {
     auto& runtime = runtimes_[{run.threads, run.disk}];
     if (!runtime) runtime = MakeTestRuntime({run.threads, 1, uint64_t{1} << 30, run.disk ? folder_.path / "disk" : std::filesystem::path()});
     const auto spilled = runtime->stats().total_spilled_bytes;
@@ -118,9 +119,10 @@ class Groups {
     if (run.file) RegisterParquet(session, "t", file_); else
 #endif
     session.RegisterTable("t", *rows_);
-    const auto result = session.Sql(sql).Collect({.profile = profile != nullptr});
-    if (profile) *profile = *result.profile();
-    Expect((runtime->stats().total_spilled_bytes > spilled) == run.disk, sql + "\nThe disk", run);
+    const auto result = session.Sql(sql).Collect({.profile = true});
+    *profile = *result.profile();
+    // With several threads, chance decides whether that is before the groups have to go to disk.
+    if (const bool wrote = runtime->stats().total_spilled_bytes > spilled; wrote || !any || run.threads == 1) Expect(wrote == run.disk, sql + "\nThe disk", run);
     Expect(!runtime->stats().working_live_bytes && !runtime->stats().spilled_bytes, sql + "\nSomething is left", run);
     return result;
   }
@@ -220,6 +222,7 @@ void OtherGroups() {
 }  // namespace
 
 int main(int argc, char** argv) {
+  quixote::detail::PrepareMergeHooks().all_begin = true;  // These tests say which context gets which rows, or count on tables in all of them.
   try {
     // CTest runs the parts side by side.
     const std::string part = argc > 1 ? argv[1] : "";

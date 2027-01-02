@@ -17,7 +17,8 @@ namespace quixote {
 class Batch;
 namespace detail {
 class ActiveStatements;
-// A context that is Resting waits too, but not for the turn of its rows, or for the caller to take some. See QueryState::WakeBusy.
+// A context that is Resting waits too, but not for the turn of its rows, or for the caller to take some. See QueryState::WakeBusy. One that
+// has rows, or a part of a file, that nobody else can take on must not return it.
 enum class InvokeResult { Ready, Waiting, Resting, OutputBlocked, Finished, Cancelled };
 class QueryProfiler;
 class QueryState;
@@ -41,6 +42,23 @@ TimeSlices& TimeSliceSettings();
 // How many nanoseconds a context that has found nothing looks for a wake before it sleeps. A thread takes longer to get
 // up than many steps of a query last. It gives way at once to anybody who has work. A test can change this.
 std::atomic<int64_t>& LookTime();
+
+// An open result that nobody reads gives back the memory it does not use if another query waits for memory. In nanoseconds. Tests
+// change these and move the clock.
+struct IdleTimes {
+  // So long after the last read, if another thread reads it than the one that waits. Such a reader can come back, and then the result can
+  // need all that it was promised. If more results began meanwhile, one could fail that would only have waited before. The thread that
+  // waits cannot come back, so what it has read last gives back at once.
+  std::atomic<int64_t> until_idle{30'000'000'000};
+  // So long a query waits if only open results are in its way and nobody reads any of them. Then it fails.
+  std::atomic<int64_t> patience{30'000'000'000};
+  // How often somebody looks whether one of these times is over, because nothing else happens then. This one is real time. The
+  // threads that wait for memory do that, and share it: with many, each of them comes less often, see QueryState::LookTime().
+  std::atomic<int64_t> look{50'000'000};
+  std::atomic<int64_t (*)()> now;
+  IdleTimes();
+};
+IdleTimes& IdleTimeSettings();
 
 struct ExecutionContext {
   explicit ExecutionContext(Invocation body) : invoke(std::move(body)) {}
@@ -68,6 +86,7 @@ class QueryState {
              std::function<void()> cancel_hook, std::size_t contexts, bool serial_start);
   std::shared_ptr<QueryProfiler> profiler;
   std::shared_ptr<QueryBudget> budget() const;
+  uint64_t execution_id() const noexcept { return execution_id_; }
   bool IsTerminal() const noexcept;
   // A different query has a CPU task, or is ready for one. A thread that idles now will soon be needed then. Any thread
   // can ask, also one that has no CPU task.
@@ -84,6 +103,8 @@ class QueryState {
   // Leaves those alone that rest. For what happens with each batch: there can be many that rest, and they would find nothing. With
   // `one`, it starts one of them if nobody else waits, because rows can be ready that somebody has to hand on.
   void WakeBusy(bool one = false) noexcept { WakeWaiting(one ? Whom::BusyOrOne : Whom::Busy); }
+  // And up to `more` of those that rest, if there is work for so many.
+  void WakeBusyAnd(std::size_t more) noexcept { WakeWaiting(Whom::Busy, more); }
   // While the first `size` contexts run a part of the query by themselves, such as a round of a recursion, what one of them
   // does there is news for these alone. As long as this lives, a Wake() on this thread starts only them. All others would get
   // up, find nothing and sleep again, which can take far longer than the part. Whoever brings news for others too, such as
@@ -129,6 +150,10 @@ class QueryState {
   // for a wake any more then. It lives as long as the contexts, or is null if there is no such moment. Comes before the
   // query starts.
   void SetComplete(const std::atomic<bool>* complete) noexcept { complete_ = complete; }
+  void SetSnapshotMeta(std::string tag, bool visible) {
+    tag_ = tag.empty() ? nullptr : std::make_shared<const std::string>(std::move(tag));
+    visible_ = visible;
+  }
   std::size_t UsualContexts() const noexcept { return usual_contexts_; }
   bool HasExtraContexts() const noexcept { return usual_contexts_ < context_count_; }
   // How many may read for a caller that takes the rows as they come, and may want only the first ones.
@@ -168,6 +193,18 @@ class QueryState {
   void FinishOutput() noexcept;
   bool WaitFor(std::chrono::milliseconds duration) const;
   void Wait() const;
+  // For a stream, whose reader comes when it likes, or never. Comes before the query starts.
+  void SetReader() noexcept;
+  // The reader takes rows or waits for some. Only one thread at a time reads. Who only asks whether there are any can do that for
+  // ever, and another thread can take them. So this is the last read only if it `took` rows.
+  void BeginRead() noexcept;
+  void EndRead(bool took) noexcept;
+  // Whether the query has not begun, for want of memory, or has given some back and does not have it again. Then the thread that waits
+  // for it calls LookForMemory() and comes back after LookTime(). What has given memory back may only be waiting for news from
+  // outside, and nobody tells the reader if there is no memory when they come. While it reads, nothing more is given back.
+  bool WaitsForMemory() const noexcept { return gave_back_.load(std::memory_order_seq_cst) || waits_.load(std::memory_order_acquire); }
+  void LookForMemory() const noexcept;
+  std::chrono::nanoseconds LookTime() const noexcept;
   void Export(const Buffer& buffer);
   void Export(const Batch& batch);
   // Both return the bytes that the caller holds now, without storage that it shares with others.
@@ -175,10 +212,12 @@ class QueryState {
   uint64_t TransferOutput(const Table& table);
  private:
   friend struct RuntimeState;
+  friend struct RuntimeAccess;
   void WakeTeam(std::size_t size) noexcept;
   enum class Whom { All, Busy, BusyOrOne };
-  void WakeWaiting(Whom whom) noexcept;
-  void WakeAll(Whom whom) noexcept;
+  void WakeWaiting(Whom whom, std::size_t more = 0) noexcept;
+  void WakeAll(Whom whom, std::size_t more) noexcept;
+  bool WaitUntil(std::unique_lock<std::mutex>& lock, std::optional<std::chrono::steady_clock::time_point> end) const;
   enum class Phase { Admission, Active, Stopping, Finalizing, Done };
   std::shared_ptr<RuntimeState> runtime_;
   std::shared_ptr<SessionState> session_;
@@ -228,18 +267,49 @@ class QueryState {
   bool hook_needed_ = false, hook_running_ = false, hook_called_ = false;
   bool published_ = false;
   bool serial_start_;
-  bool waits_ = false;  // In MemoryLedger::waiting.
+  std::atomic<bool> waits_{false};  // In MemoryLedger::waiting. Changes under the lock.
+  int64_t waits_since_ = 0;
+  bool visible_ = true;
+  bool admission_ended_ = false;
+  uint64_t execution_id_ = 0;
+  std::chrono::steady_clock::time_point registered_at_{};
+  std::chrono::steady_clock::time_point admission_ended_at_{};
+  std::shared_ptr<const std::string> tag_{};
+  // Of a stream. What it gives back, and when: see RuntimeState::IsIdle.
+  bool has_reader_ = false;
+  bool is_open_ = false;  // In RuntimeState::open_results.
+  QueryQueueLink open_link_;
+  std::atomic<bool> gave_back_{false};  // Its contexts do not run until it has its memory again. Changes under the lock.
+  bool counts_as_giver_ = false;        // In RuntimeState::givers.
+  std::atomic<bool> reading_{false};
+  std::atomic<int64_t> last_read_{0};
+  // The thread that took rows last, and the one that waited for this query last. At first both are the one that has started it.
+  std::atomic<uintptr_t> reader_{0};
+  mutable std::atomic<uintptr_t> waiter_{0};
 };
 
 struct SessionBinding {
   std::shared_ptr<Runtime> runtime;
   std::shared_ptr<SessionState> session;
 };
+struct DiagnosticsSnapshot {
+  bool runtime_diagnostics = false;
+  uint64_t query_memory_limit = 0;
+  std::size_t cpu_threads = 0;
+  std::size_t io_threads = 0;
+  uint64_t memory_limit = 0;
+  uint64_t kept_memory_limit = 0;
+  bool spill_enabled = false;
+  uint64_t max_spill_bytes = 0;
+  MemoryStats memory{};
+};
 struct RuntimeAccess {
+  static DiagnosticsSnapshot SnapshotDiagnostics(const SessionBinding& binding);
   static ActiveStatements& Statements(const Session& session);
   static const SessionState* State(const Session& session) noexcept;
   // Throws if the session or its runtime is closed. The lock of the statements is held.
   static void CheckOpen(const Session& session);
+  static void CheckOpen(const Runtime& runtime);
   static bool IsForkedChild(const Session& session) noexcept;
   static std::shared_ptr<MemoryLedger> Ledger(const SessionBinding&);
   static std::shared_ptr<Runtime> Make(RuntimeOptions options,
@@ -272,7 +342,8 @@ struct RuntimeAccess {
       std::optional<uint64_t> memory_limit = {}, std::function<void()> cancel_hook = {},
       std::size_t contexts = 1, std::optional<uint64_t> reservation = {}, bool serial_start = false,
       std::shared_ptr<QueryProfiler> profiler = {}, std::size_t usual_contexts = SIZE_MAX,
-      const std::atomic<bool>* complete = nullptr, uint64_t most = 0);
+      const std::atomic<bool>* complete = nullptr, uint64_t most = 0, bool has_reader = false,
+      std::string tag = {}, bool visible = true);
   // Runs `work` on the calling thread and on up to `helpers` CPU threads of the runtime,
   // which take turns with running queries. `work` takes its tasks from a shared counter and
   // returns when none is left. It must not throw on a helper. The caller waits only for

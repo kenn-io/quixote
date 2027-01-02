@@ -732,7 +732,7 @@ class ColumnEncoder : public EncodedColumn {
         const auto& column = Columns(slice.batch)[source_index_];
         const auto index = column.offset + slice.begin + slice_offset_;
         // The row group's batch leases remain live through chunk publication.
-        input = {column.values.data() + index * sizeof(Word), count * sizeof(Word)};
+        input = {column.values.data() + index * sizeof(Word), static_cast<size_t>(count * sizeof(Word))};
         row = valid_rows = count;
         slice_offset_ += count;
         if (slice_offset_ == slice.count) { ++slice_index_; slice_offset_ = 0; }
@@ -1489,6 +1489,7 @@ uint64_t FixedPayloadWidth(Type type) {
 
 // Grow geometrically only when `out` cannot hold `extra` more elements or bytes, so callers
 // can reserve ahead of non-throwing appends without triggering O(N^2) exact-size copies.
+// The old place and the new one are there at once. If there is no memory for twice as much, an eighth more has to do.
 template <class Container>
 void ReserveMore(Container& out, size_t extra) {
   const size_t size = out.size();
@@ -1499,7 +1500,13 @@ void ReserveMore(Container& out, size_t extra) {
     throw EngineError(ErrorCode::ResourceLimit, "Parquet writer metadata exceeds capacity limit");
   const size_t need = size + extra;
   const size_t doubled = cap <= max_cap / 2 ? cap * 2 : max_cap;
-  out.reserve(std::max(need, doubled));
+  const size_t little = std::max(need, cap + std::min(cap / 8, max_cap - cap));
+  if (little < doubled) try {
+    return out.reserve(doubled);
+  } catch (const EngineError& error) {
+    if (error.code() != ErrorCode::ResourceLimit) throw;
+  }
+  out.reserve(little);
 }
 
 class Writer final : public QuerySink {
@@ -1695,6 +1702,8 @@ class Writer final : public QuerySink {
           bounds_.append(found->chunk_bound_bytes);
           chunk->indexes = std::move(indexes);
         } else {
+          ReserveMore(bounds_, found->chunk_bound_bytes.size());
+          ReserveMore(summaries_, 1);
           bounds_.append(found->chunk_bound_bytes);
           chunk = TakeChunk(*found, false);
           AppendIndexes(chunk->indexes, type, found->pages, found->bounds, found->column_index_usable && !found->nan_count, summary);
@@ -1983,14 +1992,31 @@ std::atomic<uint64_t>& PageBytes() {
   return bytes;
 }
 
+namespace {
+// How many columns of a file one of a query becomes.
+size_t FileColumns(const Type& type) {
+  CheckStack();
+  if (!type.is_nested()) return 1;
+  size_t columns = 0;
+  for (const auto& field : type.fields()) columns += FileColumns(field.type);
+  return columns;
+}
+}  // namespace
+
 SinkExecution StartWrite(const Query& query, std::shared_ptr<WriteFile> file,
                          ParquetWriteOptions options, ExecutionOptions execution, std::shared_ptr<ParquetFileInfo> info,
                          std::function<void(QueryBudget&)> before_step,
                          std::shared_ptr<std::pmr::memory_resource> upstream) {
   const auto& schema = QueryAccess::OutputSchema(query);
-  if (!file || schema.fields.empty() || schema.fields.size() >= INT32_MAX || !options.row_group_rows ||
-      options.row_group_rows > INT32_MAX || !options.page_rows || options.page_rows > options.row_group_rows ||
-      options.page_rows > INT32_MAX / 17 ||
+  const auto check = [](const char* name, uint32_t rows, uint32_t most) {
+    if (!rows || rows > most) throw EngineError(ErrorCode::Invalid, std::string(name) + " must be between 1 and " + std::to_string(most));
+  };
+  check("row_group_rows", options.row_group_rows, INT32_MAX);
+  check("page_rows", options.page_rows, INT32_MAX / 17);
+  if (options.page_rows > options.row_group_rows)
+    throw EngineError(ErrorCode::Invalid, "a row group of " + std::to_string(options.row_group_rows) + " rows (row_group_rows) cannot hold a page of " +
+                                              std::to_string(options.page_rows) + " (page_rows); set page_rows to at most " + std::to_string(options.row_group_rows));
+  if (!file || schema.fields.empty() || schema.fields.size() >= INT32_MAX ||
       (options.compression != ParquetCompression::Zstd && options.compression != ParquetCompression::Snappy &&
        options.compression != ParquetCompression::Lz4Raw && options.compression != ParquetCompression::Gzip &&
        options.compression != ParquetCompression::Uncompressed))
@@ -2006,12 +2032,15 @@ SinkExecution StartWrite(const Query& query, std::shared_ptr<WriteFile> file,
   auto footer = std::make_shared<const FooterOptions>(FooterOptions{std::move(options.field_ids), std::move(info)});
   const EncodingOptions encoding{options.compression, options.row_group_rows, options.page_rows, options.compression_level.value_or(1)};
   const bool calls_application = file->CallsApplication();
+  size_t columns = 0;
+  for (const auto& field : schema.fields) columns += FileColumns(field.type);
   auto backing = upstream ? std::move(upstream) : NewDeleteResource();
   return QueryAccess::StartSink(query, [file = std::move(file), encoding, footer = std::move(footer), bloom,
                                         backing = std::move(backing)](const Schema& schema, std::shared_ptr<QueryBudget> budget, std::size_t preparations) {
     auto resource = std::make_shared<BudgetResource>(budget, backing);
     return std::allocate_shared<Writer>(ResourceAllocator<Writer>(resource), resource, budget->state(), schema, file, encoding, preparations, footer, bloom);
-  }, schema.fields.size(), execution, {uint64_t(options.row_group_rows) * 2, "ParquetWrite", codecs[static_cast<size_t>(options.compression)], calls_application, EncoderAllowance(schema, encoding, bloom.get()), std::move(before_step)});
+  }, schema.fields.size(), execution, {uint64_t(options.row_group_rows) * 2, "ParquetWrite", codecs[static_cast<size_t>(options.compression)], calls_application, EncoderAllowance(schema, encoding, bloom.get()),
+      options.row_group_rows, columns, std::move(before_step)});
 }
 }  // namespace quixote::detail::parquet_write
 

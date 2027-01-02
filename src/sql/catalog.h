@@ -97,6 +97,8 @@ struct FileCatalogEntry {
   std::string format;  // Lower-case format name, such as "parquet".
   std::vector<std::string> paths;
   Schema schema;
+  // The columns that the files had besides, or null.
+  std::shared_ptr<const std::vector<UnreadColumn>> unread = {};
 };
 
 struct ViewCatalogEntry {
@@ -169,10 +171,14 @@ class DatabaseCatalog {
 
   Version Replace(std::string schema, std::string name, SharedCatalogPayload payload, bool replace);
   // Publishes the object again with `columns` as its declared primary key. Returns
-  // null when the name is absent; throws Invalid for a view or an unknown column.
-  Version DeclarePrimaryKey(std::string_view schema, std::string_view name, const std::vector<std::string>& columns);
-  // Returns null when nothing matched; throws Invalid when the object has another kind.
-  Version Remove(std::string_view schema, std::string_view name, std::optional<CatalogObjectKind> expected_kind = {});
+  // null when the name is absent; throws Invalid for a view or an unknown column,
+  // or Cancelled when `cancelled()` is true under the catalog lock.
+  Version DeclarePrimaryKey(std::string_view schema, std::string_view name, const std::vector<std::string>& columns,
+                            const std::function<bool()>& cancelled = {});
+  // Returns null when nothing matched; throws Invalid when the object has another kind,
+  // or Cancelled when `cancelled()` is true under the catalog lock.
+  Version Remove(std::string_view schema, std::string_view name, std::optional<CatalogObjectKind> expected_kind = {},
+                 const std::function<bool()>& cancelled = {});
   // Publishes an empty version without allocating.
   Version TakeAll() noexcept;
 
@@ -225,6 +231,7 @@ using HostCatalogs = std::map<std::string, std::shared_ptr<Catalog>>;
 using HostFunctions = std::map<std::string, std::shared_ptr<const HostFunction>>;
 using HostTableFunctions = std::map<std::string, std::shared_ptr<const HostTableFunction>>;
 using HostAggregates = std::map<std::string, std::shared_ptr<const HostAggregate>>;
+using EnabledFormats = std::vector<std::string>;
 
 // What the host has answered to one statement: a table of one of its catalogs, by case-folded catalog, schema and table,
 // or a call of a table function, by "", "", its case-folded name and its arguments. In CatalogRead below, the catalog is
@@ -265,6 +272,7 @@ struct CatalogSnapshot {
   std::shared_ptr<const HostFunctions> functions;
   std::shared_ptr<const HostTableFunctions> table_functions;
   std::shared_ptr<const HostAggregates> aggregates;
+  std::shared_ptr<const EnabledFormats> enabled_formats;
   bool only_listed = false;  // Asks no catalog of the host, also none that a statement around this one reads.
   std::shared_ptr<Catalog> FindHost(std::string_view catalog) const;
   std::optional<StoredCatalogObject> FindTemp(std::string_view name) const;
@@ -363,7 +371,8 @@ class SessionCatalog {
   std::shared_ptr<const HostFunctions> functions_;
   std::shared_ptr<const HostTableFunctions> table_functions_;
   std::shared_ptr<const HostAggregates> aggregates_;
-  std::mutex hooks_mutex_;
+  std::shared_ptr<const EnabledFormats> enabled_formats_;
+  mutable std::mutex hooks_mutex_;
   std::map<std::string, FileFormatSqlHooks, std::less<>> format_hooks_;
   // What is taken out goes into `dropped`, to be released after the lock.
   void Drop(std::list<KeptFiles::Entry>::iterator entry, std::list<KeptFiles::Entry>& dropped) noexcept;
@@ -387,7 +396,8 @@ struct CatalogAccess {
   static void SetFormatHooks(Session& session, std::string format, FileFormatSqlHooks hooks);
   static void RegisterFileEntry(Session& session, std::string format, std::string name,
                                 std::vector<std::string> paths, Schema schema, bool temporary = false,
-                                const std::vector<std::string>& primary_key = {});
+                                const std::vector<std::string>& primary_key = {},
+                                std::shared_ptr<const std::vector<UnreadColumn>> unread = {});
   // Session::RegisterTable and RegisterQuery with a declared key, in one step.
   static void RegisterWithKey(Session& session, std::string name, Table table, const std::vector<std::string>& primary_key,
                               std::shared_ptr<const std::vector<UnreadColumn>> unread = {},

@@ -119,7 +119,8 @@ moving or recreating that Python environment, because the manifest points to it.
 Run `python -m quixote.adbc path` to print the library path for direct loading.
 
 After an upgrade of the Python package, a tool may say that it cannot find the
-file `libquixote_adbc.so`, or `libquixote_adbc.dylib` on a Mac:
+file `libquixote_adbc.so`, `libquixote_adbc.dylib` on a Mac, or
+`quixote_adbc.dll` on Windows:
 
 ```text
 Could not load `.../quixote/libquixote_adbc.so`: dlopen() failed:
@@ -127,7 +128,7 @@ Could not load `.../quixote/libquixote_adbc.so`: dlopen() failed:
 ```
 
 Older releases had the driver in that file. Now it is part of the package's Python
-module on Linux and macOS. Run `python -m quixote.adbc install` once more. If you
+module. Run `python -m quixote.adbc install` once more. If you
 wrote the path down yourself, replace it with what `python -m quixote.adbc path` prints.
 
 Query files, directories, or globs directly with `FROM 'data/*.parquet'` or
@@ -138,32 +139,50 @@ A `SELECT` that finds nothing keeps its own columns and has no rows.
 
 ## Several open cursors
 
-A cursor with rows that you have not read keeps the memory limit of its query, by default
-a quarter of the database's memory. With three or four such cursors, the next query waits,
-even `SELECT 1`. It never begins and there is no message. In a program with one thread
-nothing can end that but Ctrl-C:
+You can keep many cursors open and read them in any order, also in a program with one thread:
 
 ```python
+import quixote.adbc
+
 connection = quixote.adbc.connect()
 cursors = []
-for number in range(5):
+for number in range(12):
     cursor = connection.cursor()
     cursor.execute("SELECT * FROM range(1000000)")
     cursor.fetchone()  # the other rows stay unread
-    cursors.append(cursor)  # the fourth or fifth execute() waits for ever
+    cursors.append(cursor)
 ```
 
-Read all rows, or close a cursor as soon as you have enough of them, as
-`with connection.cursor() as cursor:` does. If you need many at once, give each query
-less memory:
+Each query may use a quarter of the database's memory by default. While you do not read a
+cursor, it keeps only the memory that it uses. Other queries can have the rest, and the
+cursor gets it back before it makes more rows. This has four effects:
+
+- **Reading on can wait** for queries that run at the moment. It comes before all queries that
+  have not begun.
+- **Reading on can fail, but only rarely.** A cursor can get back less memory than it had at
+  first, if the other open cursors keep theirs. That happens if one thread reads several
+  cursors that begin with few rows and keep many later, such as a `UNION ALL` with a large sort
+  in its second part. The message says so. Read the other cursors to their end or close them
+  first, or give each query less memory.
+- **A new query can wait, and then fail.** A large sort or `GROUP BY` can hold much memory until
+  you have read its rows. If the open cursors leave no room for a new query, it waits. If
+  nobody reads any of them for 30 seconds, it fails with a message that says how much they hold.
+  Read one of them to its end, or close it as soon as you have enough rows, as
+  `with connection.cursor() as cursor:` does.
+- **A cursor that another thread reads** gives its memory back only after 30 seconds without a
+  read. So if each of your threads reads a cursor of its own, a new query waits until one of them
+  is done.
+
+The same is true for `stream()` in Python and `Stream()` in C++. One case can still wait for
+ever: a query reads rows that another library takes from an open result of the same database,
+and the two may use more memory together than the database has. Use `collect()` for the inner
+query there.
+
+If many queries run at once, give each of them less memory:
 
 ```python
 quixote.adbc.connect(db_kwargs={"quixote.query_memory_limit": str(256 * 1024 * 1024)})
 ```
-
-The limit is free again as soon as the query has produced its last row, even if you have
-not read it. Small results often get there at once, but do not count on it: 5,000 rows
-from a Parquet file with many small row groups can keep the limit too.
 
 ## Behavior
 
@@ -228,5 +247,5 @@ C and C++ programs can load the driver three ways:
   includes `<arrow-adbc/adbc.h>`. Pass `QuixoteAdbcDriverInit` to the driver
   manager with `AdbcDriverManagerDatabaseSetInitFunc`.
 - **By shared library path.** Load `libquixote_adbc` from the SDK's library
-  directory. From the Python package, load the file that `quixote.adbc.driver_path()` names. On
-  Linux and macOS that is the package's own module, which also works in a program without Python.
+  directory. From the Python package, load the file that `quixote.adbc.driver_path()` names. It is
+  the package's own module, which also works in a program without Python.

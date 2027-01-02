@@ -86,9 +86,11 @@ DatabaseCatalog::Version DatabaseCatalog::Replace(std::string schema, std::strin
 }
 
 DatabaseCatalog::Version DatabaseCatalog::DeclarePrimaryKey(std::string_view schema, std::string_view name,
-                                                            const std::vector<std::string>& columns) {
+                                                            const std::vector<std::string>& columns,
+                                                            const std::function<bool()>& cancelled) {
   const auto key = MakeKey(schema, name);
   std::lock_guard lock(mutex_);
+  if (cancelled && cancelled()) ThrowCancelled();
   auto it = entries_->find(key);
   if (it == entries_->end()) return nullptr;
   if (it->second.kind() == CatalogObjectKind::View)
@@ -100,9 +102,11 @@ DatabaseCatalog::Version DatabaseCatalog::DeclarePrimaryKey(std::string_view sch
 }
 
 DatabaseCatalog::Version DatabaseCatalog::Remove(std::string_view schema, std::string_view name,
-                                                 std::optional<CatalogObjectKind> expected_kind) {
+                                                 std::optional<CatalogObjectKind> expected_kind,
+                                                 const std::function<bool()>& cancelled) {
   const auto key = MakeKey(schema, name);
   std::lock_guard lock(mutex_);
+  if (cancelled && cancelled()) ThrowCancelled();
   auto it = entries_->find(key);
   if (it == entries_->end()) return nullptr;
   if (expected_kind && it->second.kind() != *expected_kind) {
@@ -314,7 +318,9 @@ SessionCatalog::SessionCatalog(std::shared_ptr<DatabaseCatalog> shared_database,
 
 CatalogSnapshot SessionCatalog::Snapshot() const {
   std::lock_guard lock(admission_);
-  return {temp, database, temp->Current(), database->Current(), hosts_, functions_, table_functions_, aggregates_};
+  if (closed_) return {temp, database, EmptyVersion(), EmptyVersion(), {}, {}, {}, {}, {}};
+  return {temp, database, temp->Current(), database->Current(), hosts_, functions_, table_functions_, aggregates_,
+          enabled_formats_};
 }
 
 std::shared_ptr<Catalog> CatalogSnapshot::FindHost(std::string_view catalog) const { return detail::FindHost(hosts, catalog); }
@@ -443,8 +449,8 @@ bool SessionCatalog::DropVisible(std::string_view schema, std::string_view name,
   if (cancelled && cancelled()) ThrowCancelled();
   const auto folded = FoldAscii(schema);
   const bool use_temp = folded == "temp" || (folded.empty() && temp->Lookup(temp->default_schema(), name));
-  previous = use_temp ? temp->Remove(temp->default_schema(), name, kind)
-                      : database->Remove(database->default_schema(), name, kind);
+  previous = use_temp ? temp->Remove(temp->default_schema(), name, kind, cancelled)
+                      : database->Remove(database->default_schema(), name, kind, cancelled);
   return previous != nullptr;
 }
 
@@ -464,8 +470,10 @@ bool SessionCatalog::DeclarePrimaryKey(std::string_view schema, std::string_view
   if (closed_) throw EngineError(ErrorCode::Invalid, "session is closed");
   if (cancelled && cancelled()) ThrowCancelled();
   const auto folded = FoldAscii(schema);
-  if (folded.empty() || folded == "temp") previous = temp->DeclarePrimaryKey(temp->default_schema(), name, columns);
-  if (!previous && folded != "temp") previous = database->DeclarePrimaryKey(database->default_schema(), name, columns);
+  if (folded.empty() || folded == "temp")
+    previous = temp->DeclarePrimaryKey(temp->default_schema(), name, columns, cancelled);
+  if (!previous && folded != "temp")
+    previous = database->DeclarePrimaryKey(database->default_schema(), name, columns, cancelled);
   return previous != nullptr;
 }
 
@@ -547,6 +555,7 @@ void SessionCatalog::Close() noexcept {
   std::shared_ptr<const HostFunctions> functions;
   std::shared_ptr<const HostTableFunctions> table_functions;
   std::shared_ptr<const HostAggregates> aggregates;
+  std::shared_ptr<const EnabledFormats> enabled_formats;
   std::lock_guard lock(admission_);
   closed_ = true;
   {
@@ -557,6 +566,7 @@ void SessionCatalog::Close() noexcept {
   functions.swap(functions_);
   table_functions.swap(table_functions_);
   aggregates.swap(aggregates_);
+  enabled_formats.swap(enabled_formats_);
   temp_entries = temp->TakeAll();
   if (owns_database_) main_entries = database->TakeAll();
 }
@@ -568,8 +578,18 @@ FileFormatSqlHooks SessionCatalog::GetFormatHooks(std::string_view format) {
 }
 
 void SessionCatalog::SetFormatHooks(std::string format, FileFormatSqlHooks hooks) {
-  std::lock_guard lock(hooks_mutex_);
-  format_hooks_[std::move(format)] = std::move(hooks);
+  std::shared_ptr<const EnabledFormats> previous;
+  std::lock_guard admission(admission_);
+  auto next = std::make_shared<EnabledFormats>();
+  {
+    std::lock_guard lock(hooks_mutex_);
+    format_hooks_[std::move(format)] = std::move(hooks);
+    next->reserve(format_hooks_.size());
+    for (const auto& [name, entry] : format_hooks_) {
+      if (entry.scan) next->push_back(name);
+    }
+  }
+  if (!closed_) previous = std::exchange(enabled_formats_, std::move(next));
 }
 
 std::shared_ptr<const OpenedFiles> SessionCatalog::FindOpened(const std::string& format, const std::vector<std::string>& paths,
