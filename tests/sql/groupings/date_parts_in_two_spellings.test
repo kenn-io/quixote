@@ -1,0 +1,32 @@
+# EXTRACT(part FROM d) and part(d) are one expression, so a query can group by one and select the other.
+statement ok
+CREATE TABLE t AS SELECT * FROM (VALUES (DATE '2024-12-29'), (DATE '2024-12-30'), (DATE '2025-01-05'), (DATE '2025-01-06')) AS v(d)
+
+# DuckDB keeps the two spellings apart.
+skipif duckdb
+query
+SELECT isoyear(d) AS y, count(*) AS n FROM t GROUP BY EXTRACT(isoyear FROM d) ORDER BY y
+----
+y int64  n int64
+2024     1
+2025     3
+
+# DuckDB keeps the two spellings apart.
+skipif duckdb
+query
+SELECT EXTRACT(yearweek FROM d) AS w, count(*) AS n FROM t GROUP BY yearweek(d) ORDER BY EXTRACT(yearweek FROM d)
+----
+w int64  n int64
+202452   1
+202501   2
+202502   1
+
+# DuckDB keeps the two spellings apart.
+skipif duckdb
+query
+SELECT week(d) AS w, count(*) AS n FROM t GROUP BY EXTRACT(week FROM d) ORDER BY w
+----
+w int64  n int64
+1        2
+2        1
+52       1
