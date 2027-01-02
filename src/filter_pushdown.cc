@@ -478,7 +478,8 @@ class Pusher {
         if (!conditions.empty()) {
           const bool reached = Computes(*stage) && LetsThrough(*stage), fails = fails_ && reached && CanFail(*stage, asked_);
           for (const auto& condition : conditions) {
-            if (auto ahead = reached && ((condition.pays && !IsGrouping(*stage)) || (fails && FailsBeside(*stage, *condition.expr))) ? AheadOfValues(*stage, condition) : std::nullopt)
+            const bool here = reached && ((condition.pays && !IsGrouping(*stage)) || (fails && FailsBeside(*stage, *condition.expr)));
+            if (auto ahead = here ? AheadOfValues(*stage, condition) : std::nullopt)
               choices.push_back({at, condition.expr, std::move(*ahead)});
             // It cannot pass a grouping by other keys, and need not pass one by its own. Still the window has less to do.
             else if (condition.pays && stage->order.empty() && !stage->emit_row_position && !CanFailOnAnyRow(*condition.expr))
@@ -585,12 +586,18 @@ class Pusher {
     return columns[c]->column;
   }
 
-  // The column of the rows before a window that it hands on as this one, or none if rows of a partition can differ in it.
-  static std::optional<size_t> PartitionKey(const BoundPlan& stage, size_t c, bool compares) {
+  // The column of the rows before a window that it hands on as this one, or none if it computes it. It can leave out the last ones of them.
+  static std::optional<size_t> PassedOn(const BoundPlan& stage, size_t c) {
     const auto& window = *stage.window;
-    const auto below = window.pass_through.empty() ? c : c < window.pass_through.size() ? window.pass_through[c] : SIZE_MAX;
-    const auto keys = std::span(window.keys).first(window.partition_keys);
-    if (std::ranges::find(keys, below, &BoundPlan::OrderKey::column) == keys.end() || !SameInGroup(stage.schema.fields[c].type, compares)) return {};
+    if (c >= stage.schema.fields.size() - window.functions.size()) return {};
+    return window.pass_through.empty() ? c : window.pass_through[c];
+  }
+
+  // The same, but none as well if rows of a partition can differ in it.
+  static std::optional<size_t> PartitionKey(const BoundPlan& stage, size_t c, bool compares) {
+    const auto below = PassedOn(stage, c);
+    const auto keys = std::span(stage.window->keys).first(stage.window->partition_keys);
+    if (!below || std::ranges::find(keys, *below, &BoundPlan::OrderKey::column) == keys.end() || !SameInGroup(stage.schema.fields[c].type, compares)) return {};
     return below;
   }
 
@@ -600,11 +607,13 @@ class Pusher {
     const auto& window = *stage.window;
     const auto* from = stage.upstream.get();
     while (from && !from->order.empty()) from = from->upstream.get();
-    if (!from || !window.pass_through.empty() || from->aggregate || from->distinct != BoundPlan::Distinct::None || from->ExtendsRows() || from->single_row) return condition;
+    if (!from || !window.pass_through.empty() || from->aggregate || from->distinct != BoundPlan::Distinct::None || from->ExtendsRows() || from->single_row)
+      return condition;
     std::vector<size_t> keys;
-    for (const auto& key : std::span(window.keys).first(window.partition_keys)) if (from->values[key.column]->op != Op::Column) keys.push_back(key.column);
+    for (const auto& key : std::span(window.keys).first(window.partition_keys))
+      if (key.column < stage.schema.fields.size() - window.functions.size() && from->values[key.column]->op != Op::Column) keys.push_back(key.column);
     bool all = !keys.empty();
-    VisitColumnRefs(*condition, [&](size_t c) { all = all && c < from->values.size(); });
+    VisitColumnRefs(*condition, [&](size_t c) { all = all && PassedOn(stage, c); });
     if (!all) return condition;
     ExprCopies copies;
     const auto replace = [&](const auto& self, const ExprPtr& expr, const ExprPtr& written_out) -> ExprPtr {

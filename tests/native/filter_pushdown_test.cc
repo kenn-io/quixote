@@ -167,6 +167,8 @@ const std::vector<Case> kCases = {
     {"SELECT price FROM (SELECT day, price, row_number() OVER (PARTITION BY shop ORDER BY price) AS place FROM sales) WHERE day = 5 AND place = 2", {{5}}, {kRows}},
     {"SELECT price FROM (SELECT day, price, row_number() OVER (PARTITION BY day ORDER BY price) AS a, row_number() OVER (PARTITION BY shop ORDER BY price) AS b"
      " FROM sales) WHERE day = 5 AND a = 1 AND b = 2", {{5}}},
+    // The window leaves out the key that it makes of a list, and then the place of a row is the column with its number.
+    {"SELECT max(price) FROM (SELECT price, row_number() OVER (PARTITION BY [day] ORDER BY price) AS place FROM sales) WHERE place = 1", {{24}}, {25, kRows}},
     {"SELECT max(place) FROM (SELECT day + 1 AS next, row_number() OVER (PARTITION BY day // 7 ORDER BY price) AS place FROM sales) WHERE next = 1", {{50}}, {8, kRows}},
     {"SELECT max(place) FROM (SELECT day, row_number() OVER (PARTITION BY day ORDER BY price) AS place FROM sales ORDER BY price LIMIT 20) WHERE day = 5", {{1}}},
     // A row without a partner is one because of rows that the condition drops.
