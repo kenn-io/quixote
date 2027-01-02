@@ -547,24 +547,26 @@ void SetsThatFitStayInMemory() {
   CHECK(!rows.WrittenBy("SELECT sum(a), count(*), max(n) FROM (SELECT v % 40000 AS k, count(DISTINCT u) AS a, count(*) AS n FROM t GROUP BY k)", 72 << 20));
 }
 
-// The texts of a column, too. Here are 100,000 of 100 bytes, each three times, for two threads with 32 MiB. They need more than the quarter of it
-// that sets may have which do not say what they take.
+// The texts of a column, too. Here are 35,000 of 300 bytes, each about three times, for two threads with 32 MiB. They need more than the quarter of
+// it that sets may have which do not say what they take.
 void TextsThatFitStayInMemory() {
-  Rows rows(2, false, 300'000);
+  Rows rows(2, false, 100'000);
   const std::string count = "SELECT count(DISTINCT u), count(*), sum(v) FROM t";
-  const auto hold = [&](const std::string& text, const std::string& where = "true") { rows.answers.clear(), rows.stored = rows.session.Sql("SELECT v, " + text + " AS u FROM stored WHERE " + where + " ORDER BY v").Collect(); };
-  hold("repeat('x', 91) || (100000000 + v * 7919 % 100003)");
+  const auto hold = [&](const std::string& text, const std::string& where = "true") {
+    rows.answers.clear();
+    rows.stored = rows.session.Sql("SELECT v, " + text + " AS u FROM stored WHERE " + where + " ORDER BY v").Collect();
+  };
+  hold("repeat('x', 291) || (100000000 + v * 7919 % 35023)");
   CHECK(!rows.WrittenBy(count, 32 << 20));
   CHECK(rows.WrittenBy(count, 31 << 20));  // With less than 16 MiB for each thread a few long texts are too much.
   CHECK(!rows.WrittenBy("SELECT count(DISTINCT u), count(DISTINCT v % 100), count(*) FROM t", 32 << 20));
-  // Nobody knows how long a computed text is, and three times as many do not fit.
-  CHECK(rows.WrittenBy("SELECT count(DISTINCT u || 'x'), count(*), sum(v) FROM t", 32 << 20));
-  hold("repeat('x', 91) || (100000000 + v)");
+  CHECK(rows.WrittenBy("SELECT count(DISTINCT u || 'x'), count(*), sum(v) FROM t", 32 << 20));  // Nobody knows how long a computed text is.
+  // Three times as many do not fit, but 60,000 do. If one comes at the end that is very long, these have to go to disk before it.
+  hold("repeat('x', 291) || (100000000 + v)");
   CHECK(rows.WrittenBy(count, 32 << 20));
-  // 160,000 different ones fit as well. At the end comes one that is so long that the others have to go to disk before it.
-  hold("repeat('x', 91) || (100000000 + v)", "v < 160000");
+  hold("repeat('x', 291) || (100000000 + v)", "v < 60000");
   CHECK(!rows.WrittenBy(count, 32 << 20));
-  hold("CASE WHEN v < 160000 THEN repeat('x', 91) || (100000000 + v) ELSE repeat('y', 14000000) END", "v <= 160000");
+  hold("CASE WHEN v < 60000 THEN repeat('x', 291) || (100000000 + v) ELSE repeat('y', 14000000) END", "v <= 60000");
   CHECK(rows.WrittenBy(count, 32 << 20));
 }
 
