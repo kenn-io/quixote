@@ -1826,7 +1826,10 @@ void QueryState::FinishOutput() noexcept {
   if (IsForkedChild()) return;
   {
     std::lock_guard lock(runtime_->mutex);
-    if (phase_ == Phase::Active) runtime_->StopLocked(*this);
+    if (phase_ == Phase::Active) {
+      if (IsCancelPending()) runtime_->CancelLocked(*this);
+      if (phase_ == Phase::Active) runtime_->StopLocked(*this);
+    }
     // Accepted callbacks and outstanding Submit calls already own the drain.
     // Let them pump completion instead of dispatching other queries here.
     if (pending_) return;

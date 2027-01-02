@@ -533,8 +533,17 @@ void DelayedCancelCallbackStopsBetweenStepsAndPreservesErrorsAndPublish() {
   Session session(runtime, 32 << 20);
   const auto binding = detail::RuntimeAccess::Bind(session);
 
-  enum class Mode { ReadyMoreSteps, FinishStep, FailIO, PublishAndFinish };
-  for (const Mode mode : {Mode::ReadyMoreSteps, Mode::FinishStep, Mode::FailIO, Mode::PublishAndFinish}) {
+  enum class Mode {
+    ReadyMoreSteps,
+    FinishStep,
+    FailIO,
+    PublishAndFinish,
+    FinishOutputStep,
+    FailThenFinishOutput,
+    PublishThenFinishOutput,
+  };
+  for (const Mode mode : {Mode::ReadyMoreSteps, Mode::FinishStep, Mode::FailIO, Mode::PublishAndFinish,
+                          Mode::FinishOutputStep, Mode::FailThenFinishOutput, Mode::PublishThenFinishOutput}) {
     CancelSource cancel;
     std::latch in_step1{1}, release_step1{1};
     std::latch in_blocker{1}, release_blocker{1};
@@ -551,7 +560,16 @@ void DelayedCancelCallbackStopsBetweenStepsAndPreservesErrorsAndPublish() {
             if (mode == Mode::ReadyMoreSteps) return detail::InvokeResult::Ready;
             if (mode == Mode::FinishStep) return detail::InvokeResult::Finished;
             if (mode == Mode::FailIO) throw EngineError(ErrorCode::IO, "disk read failed");
-            state.MarkPublished();
+            if (mode == Mode::PublishAndFinish) {
+              state.MarkPublished();
+              return detail::InvokeResult::Finished;
+            }
+            if (mode == Mode::FailThenFinishOutput) {
+              state.Fail(std::make_exception_ptr(EngineError(ErrorCode::IO, "disk read failed")));
+            } else if (mode == Mode::PublishThenFinishOutput) {
+              state.MarkPublished();
+            }
+            state.FinishOutput();
             return detail::InvokeResult::Finished;
           }
           return detail::InvokeResult::Finished;
@@ -571,10 +589,10 @@ void DelayedCancelCallbackStopsBetweenStepsAndPreservesErrorsAndPublish() {
     CHECK(cancel.token().cancelled());
 
     release_step1.count_down();
-    if (mode == Mode::PublishAndFinish) {
+    if (mode == Mode::PublishAndFinish || mode == Mode::PublishThenFinishOutput) {
       query->Wait();
       CHECK(hook_calls.load() == 0);
-    } else if (mode == Mode::FailIO) {
+    } else if (mode == Mode::FailIO || mode == Mode::FailThenFinishOutput) {
       CHECK(ExpectError([&] { query->Wait(); }) == ErrorCode::IO);
       CHECK(hook_calls.load() == 1);
     } else {
@@ -582,6 +600,51 @@ void DelayedCancelCallbackStopsBetweenStepsAndPreservesErrorsAndPublish() {
       CHECK(hook_calls.load() == 1);
     }
     CHECK(steps.load() == 1);
+
+    release_blocker.count_down();
+    canceller.join();
+  }
+
+  // Real Collection::Finish() handoff (plain and filtered) when results precede worker completion
+  // and callback delivery is still blocked.
+  struct PauseOnEofSource final : BatchSource {
+    const Schema& schema() const override { return kNumbers; }
+    std::optional<Batch> Next() override {
+      if (!sent_) {
+        sent_ = true;
+        return FixtureBatch(kNumbers, {{7}});
+      }
+      in_eof.count_down();
+      release_eof.wait();
+      return std::nullopt;
+    }
+    void RequestCancel() noexcept override {}
+    std::latch in_eof{1}, release_eof{1};
+    bool sent_ = false;
+  };
+  for (const bool filtered : {false, true}) {
+    CancelSource cancel;
+    auto source = std::make_shared<PauseOnEofSource>();
+    std::latch in_blocker{1}, release_blocker{1};
+    std::optional<ErrorCode> code;
+    std::thread runner([&] {
+      Query q = session.FromSource(source);
+      if (filtered) q = q.Filter(Col("n").Greater(Lit(int64_t{0})));
+      code = ExpectError([&] { (void)q.Collect({.max_contexts = 1, .cancel = cancel.token()}); });
+    });
+
+    source->in_eof.wait();
+    const auto blocker = cancel.token().OnCancel([&] {
+      in_blocker.count_down();
+      release_blocker.wait();
+    });
+    std::thread canceller([&] { cancel.Cancel(); });
+    in_blocker.wait();
+    CHECK(cancel.token().cancelled());
+
+    source->release_eof.count_down();
+    runner.join();
+    CHECK(code == ErrorCode::Cancelled);
 
     release_blocker.count_down();
     canceller.join();
