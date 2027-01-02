@@ -18,6 +18,7 @@
 #else
 #include <fcntl.h>
 #include <unistd.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #endif
 
@@ -149,7 +150,7 @@ SpillDirectory::SpillDirectory(const std::filesystem::path& path) : path_(path) 
       close(fd_);
       fd_ = child;
     }
-    close(Create());  // Check the same create/unlink operation used by queries.
+    shared_ = std::make_unique<SharedSpillFile>(Create());  // This also checks the same create/unlink operation used by queries.
   } catch (...) {
     close(fd_);
     throw;
@@ -181,26 +182,106 @@ int SpillDirectory::Create(bool* full) const {
 }
 #endif
 
-SpillFile::SpillFile(std::shared_ptr<MemoryLedger> ledger) : SpillFile(ledger, ledger->spill->Create()) {}
-SpillFile::SpillFile(std::shared_ptr<MemoryLedger> ledger, SpillHandle file)
-    : ledger_(std::move(ledger)), fd_(file), profile_(ProfileScope::Current()) {}
+#if !defined(_WIN32)
+namespace {
+std::atomic<uint64_t> own_files{0};  // of all runtimes
+// A quarter of what the process may open. The application has files too, and so have the tables of the queries.
+uint64_t MostOwnFiles() {
+  rlimit limit;
+  const bool known = ::getrlimit(RLIMIT_NOFILE, &limit) == 0 && limit.rlim_cur != RLIM_INFINITY;
+  return std::min<uint64_t>(TestSpillLimits().own_files.load(std::memory_order_relaxed), known ? std::max<uint64_t>(limit.rlim_cur / 4, 8) : UINT64_MAX);
+}
+}  // namespace
+
+SharedSpillFile* SpillDirectory::SharedIfCrowded(int error) const {
+  if (error ? error != EMFILE && error != ENFILE : own_files.load(std::memory_order_relaxed) < MostOwnFiles()) return nullptr;
+  // A process that may not write long files would be killed for a write far behind the start of one.
+  rlimit longest;
+  if (::getrlimit(RLIMIT_FSIZE, &longest) != 0 || longest.rlim_cur != RLIM_INFINITY) return nullptr;
+  return shared_.get();
+}
+
+SharedSpillFile::SharedSpillFile(int fd) : fd_(fd), region_bytes_(TestSpillLimits().region_bytes) {}
+SharedSpillFile::~SharedSpillFile() { ::close(fd_); }
+
+SharedSpillFile::Regions::Place SharedSpillFile::Regions::At(uint64_t offset) {
+  const auto bytes = file_.region_bytes_, index = offset / bytes, within = offset % bytes;
+  std::lock_guard lock(mutex_);
+  if (numbers_.size() <= index) {
+    numbers_.reserve(index + 1);
+    std::lock_guard all(file_.mutex_);
+    while (numbers_.size() <= index) {
+      // The first free one, so that the file stays short.
+      const auto at = std::ranges::find(file_.taken_, false);
+      numbers_.push_back(static_cast<uint32_t>(at - file_.taken_.begin()));
+      if (at == file_.taken_.end()) file_.taken_.push_back(true);
+      else *at = true;
+    }
+  }
+  return {numbers_[index] * bytes + within, bytes - within};
+}
+
+void SharedSpillFile::Regions::KeepFirst(uint64_t bytes) {
+  std::lock_guard lock(mutex_);
+  const auto keep = bytes / file_.region_bytes_ + (bytes % file_.region_bytes_ != 0);
+  if (numbers_.size() <= keep) return;
+  std::lock_guard all(file_.mutex_);
+  for (; numbers_.size() > keep; numbers_.pop_back()) file_.taken_[numbers_.back()] = false;
+  const auto before = file_.taken_.size();
+  while (!file_.taken_.empty() && !file_.taken_.back()) file_.taken_.pop_back();
+  // If that fails, the space comes back later, or others write over it.
+  if (file_.taken_.size() != before) (void)!::ftruncate(file_.fd_, static_cast<off_t>(file_.taken_.size() * file_.region_bytes_));
+}
+#endif
+
+SpillLimits& TestSpillLimits() {
+  static SpillLimits limits;
+  return limits;
+}
+
+SpillFile::SpillFile(std::shared_ptr<MemoryLedger> ledger) : SpillFile(std::move(ledger), nullptr) {}
+SpillFile::SpillFile(std::shared_ptr<MemoryLedger> ledger, bool* full) : ledger_(std::move(ledger)), profile_(ProfileScope::Current()) {
+  const auto& directory = *ledger_->spill;
+#if defined(_WIN32)
+  fd_ = directory.Create(full);
+#else
+  auto* shared = directory.SharedIfCrowded();
+  if (!shared) try {
+    fd_ = directory.Create(full);
+    own_files.fetch_add(1, std::memory_order_relaxed);
+    return;
+  } catch (const FileError& error) {
+    shared = directory.SharedIfCrowded(error.error().value());
+    if (!shared) throw;
+  }
+  regions_ = std::make_unique<SharedSpillFile::Regions>(*shared);
+  fd_ = shared->fd();
+#endif
+}
 std::optional<SpillFile> SpillFile::TryCreate(const std::shared_ptr<MemoryLedger>& ledger) {
   bool full = false;
   try {
-    return SpillFile(ledger, ledger->spill->Create(&full));
+    return SpillFile(ledger, &full);
   } catch (const EngineError&) {
     if (!full) throw;
     return {};
   }
 }
 SpillFile::SpillFile(SpillFile&& other) noexcept
-    : ledger_(std::move(other.ledger_)), fd_(std::exchange(other.fd_, -1)), profile_(other.profile_),
+    : ledger_(std::move(other.ledger_)), fd_(std::exchange(other.fd_, -1)),
+#if !defined(_WIN32)
+      regions_(std::move(other.regions_)),
+#endif
+      profile_(other.profile_),
       size_(std::exchange(other.size_, 0)), rows_(std::exchange(other.rows_, 0)), failure_(std::move(other.failure_)) {}
 SpillFile& SpillFile::operator=(SpillFile&& other) noexcept {
   if (this == &other) return *this;
   Discard();
   ledger_ = std::move(other.ledger_);
   fd_ = std::exchange(other.fd_, -1);
+#if !defined(_WIN32)
+  regions_ = std::move(other.regions_);
+#endif
   profile_ = other.profile_;
   size_ = std::exchange(other.size_, 0);
   rows_ = std::exchange(other.rows_, 0);
@@ -213,7 +294,9 @@ void SpillFile::Discard() noexcept {
 #if defined(_WIN32)
     CloseHandle(Native(std::exchange(fd_, -1)));
 #else
-    close(std::exchange(fd_, -1));
+    const int fd = std::exchange(fd_, -1);
+    if (regions_) regions_.reset();
+    else close(fd), own_files.fetch_sub(1, std::memory_order_relaxed);
 #endif
     ledger_->ReleaseSpill(std::exchange(size_, 0), profile_);
     rows_ = 0;
@@ -227,7 +310,8 @@ void SpillFile::Truncate(uint64_t size, uint64_t rows) {
   end.EndOfFile.QuadPart = static_cast<LONGLONG>(size);
   if (!SetFileInformationByHandle(Native(fd_), FileEndOfFileInfo, &end, sizeof(end))) WinError("truncate");
 #else
-  if (ftruncate(fd_, size) < 0) IoError("truncate");
+  if (regions_) regions_->KeepFirst(size);
+  else if (ftruncate(fd_, size) < 0) IoError("truncate");
 #endif
   ledger_->ReleaseSpill(size_ - size, profile_);
   size_ = size;
@@ -269,7 +353,16 @@ uint64_t SpillFile::WriteAt(uint64_t offset, std::span<const std::byte> bytes, c
       WinError("write", error);
     }
 #else
-    const auto n = pwrite(fd_, bytes.data(), bytes.size(), off_t(offset));
+    SharedSpillFile::Regions::Place place{offset, bytes.size()};
+    if (regions_) try {
+      place = regions_->At(offset);
+    } catch (...) {
+      ledger_->FinishWrite(reserved, reserved - bytes.size(), profile_);
+      failed(reserved - bytes.size());
+      throw;
+    }
+    const auto [at, most] = place;
+    const auto n = pwrite(fd_, bytes.data(), std::min<uint64_t>(bytes.size(), most), off_t(at));
     if (n < 0 && errno == EINTR) continue;
     if (n <= 0) {
       const auto error = errno;
@@ -303,7 +396,8 @@ void SpillFile::Read(uint64_t offset, std::span<std::byte> bytes) const {
       throw EngineError(ErrorCode::IO, "truncated spill file");
     }
 #else
-    const auto n = pread(fd_, bytes.data(), bytes.size(), offset);
+    const auto [at, most] = regions_ ? regions_->At(offset) : SharedSpillFile::Regions::Place{offset, bytes.size()};
+    const auto n = pread(fd_, bytes.data(), std::min<uint64_t>(bytes.size(), most), off_t(at));
     if (n < 0 && errno == EINTR) continue;
     if (n <= 0) {
       if (profile_) ProfileSlot::Add(profile_->op.spill_bytes_read, requested - bytes.size());
