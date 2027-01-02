@@ -479,7 +479,8 @@ Table BuildTableConstraints(const detail::CatalogSnapshot& snapshot, bool includ
 
 // --- 6. information_schema.key_column_usage ---------------------------------
 
-Table BuildKeyColumnUsage(const detail::CatalogSnapshot& snapshot, bool include_temp) {
+Table BuildKeyColumnUsage(const detail::ActiveStatement& active, const detail::CatalogSnapshot& snapshot,
+                          bool include_temp, const FileMetadataInspector& inspect_file) {
   Schema schema{{
       {"constraint_catalog", Type::Utf8, false, {}},
       {"constraint_schema", Type::Utf8, false, {}},
@@ -503,10 +504,39 @@ Table BuildKeyColumnUsage(const detail::CatalogSnapshot& snapshot, bool include_
   };
   std::vector<Row> rows;
   ForEachLocalObject(snapshot, include_temp, [&](const detail::StoredCatalogObject& obj, bool) {
+    active.Check();
     if (obj.primary_key.empty()) return;
+    std::optional<InspectedFileMetadata> inspected;
+    if (const auto* file = std::get_if<detail::FileCatalogEntry>(&obj.payload); file && inspect_file) {
+      try {
+        inspected = inspect_file(file->format, file->paths);
+      } catch (const EngineError& error) {
+        if (error.code() == ErrorCode::Cancelled) throw;
+      }
+    }
     const auto cname = PrimaryKeyConstraintName(obj);
     for (size_t i = 0; i < obj.primary_key.size(); ++i) {
-      rows.push_back({obj.catalog, obj.schema, cname, obj.name, obj.primary_key[i], static_cast<int32_t>(i + 1)});
+      std::string col_name = obj.primary_key[i];
+      if (inspected) {
+        const auto folded = detail::FoldAscii(col_name);
+        bool matched = false;
+        for (const auto& field : inspected->schema.fields) {
+          if (detail::FoldAscii(field.name) == folded) {
+            col_name = field.name;
+            matched = true;
+            break;
+          }
+        }
+        if (!matched && inspected->unread) {
+          for (const auto& col : *inspected->unread) {
+            if (detail::FoldAscii(col.name) == folded) {
+              col_name = col.name;
+              break;
+            }
+          }
+        }
+      }
+      rows.push_back({obj.catalog, obj.schema, cname, obj.name, std::move(col_name), static_cast<int32_t>(i + 1)});
     }
   });
   if (rows.empty()) return Table::FromBatches(std::move(schema), {});
@@ -547,7 +577,7 @@ std::optional<Table> BuildInformationSchemaTable(const Session& session,
   if (folded_name == "columns") return BuildColumns(session, active, snapshot, include_temp, inspect_file, resolve_view);
   if (folded_name == "views") return BuildViews(snapshot, include_temp);
   if (folded_name == "table_constraints") return BuildTableConstraints(snapshot, include_temp);
-  if (folded_name == "key_column_usage") return BuildKeyColumnUsage(snapshot, include_temp);
+  if (folded_name == "key_column_usage") return BuildKeyColumnUsage(active, snapshot, include_temp, inspect_file);
   return std::nullopt;
 }
 

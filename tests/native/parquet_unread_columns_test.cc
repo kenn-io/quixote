@@ -16,6 +16,7 @@
 #include "quixote/sql.h"
 #include "run_test.h"
 #include "runtime_factory.h"
+#include "sql/catalog.h"
 
 using namespace quixote;
 using namespace quixote::test;
@@ -328,6 +329,86 @@ void ViewAndTableShareInformationSchemaMetadata() {
             "  AND EXISTS (SELECT 1 FROM t WHERE t.x = 'p') "
             "ORDER BY c.table_name, c.ordinal_position",
             expected);
+
+  // Now wrap the real Parquet scan hook so `t` is replaced on disk immediately after the first
+  // metadata inspection. Within one statement, a_view, t, and z_view must all keep the first
+  // inspected int64 schema from the shared statement metadata cache.
+  const auto int_file = Made(Numbers("x", {1, 2, 3}));
+  const auto text_file = Made(Texts("x", {"p", "q", "r"}, Coding::Plain, true));
+  const auto original_hooks = detail::CatalogAccess::Get(tables.session)->GetFormatHooks("parquet");
+  struct HookGuard {
+    Session& session;
+    detail::FileFormatSqlHooks hooks;
+    ~HookGuard() { detail::CatalogAccess::SetFormatHooks(session, "parquet", std::move(hooks)); }
+  } hook_guard{tables.session, original_hooks};
+
+  int scan_calls = 0;
+  bool swap_after_first = false;
+  detail::FileFormatSqlHooks wrapped = original_hooks;
+  wrapped.scan = [&](const Session& s, const std::vector<std::string>& paths,
+                     const detail::FileScanOptions& opts) -> Query {
+    Query q = original_hooks.scan(s, paths, opts);
+    if (paths.size() == 1 && paths[0] == tables.Path("t")) {
+      ++scan_calls;
+      if (swap_after_first && scan_calls == 1) Save(tables.dir / "t", *text_file);
+    }
+    return q;
+  };
+  detail::CatalogAccess::SetFormatHooks(tables.session, "parquet", std::move(wrapped));
+
+  Save(tables.dir / "t", *int_file);
+  scan_calls = 0;
+  swap_after_first = true;
+  const Lines int_expected = {
+      "a_view|i|int64", "a_view|x|int64", "a_view|s|utf8",
+      "t|i|int64", "t|x|int64", "t|s|utf8",
+      "z_view|i|int64", "z_view|x|int64", "z_view|s|utf8",
+  };
+  tables.Is("SELECT table_name, column_name, data_type FROM information_schema.columns "
+            "WHERE table_name IN ('a_view', 't', 'z_view') "
+            "ORDER BY table_name, ordinal_position",
+            int_expected);
+  CHECK(scan_calls == 1);
+
+  // If `t` is replaced between metadata inspection and planning a real scan of `t` in the same
+  // statement, planning must reject the schema mismatch instead of mixing old metadata with new rows.
+  Save(tables.dir / "t", *int_file);
+  scan_calls = 0;
+  swap_after_first = true;
+  tables.Refuses("SELECT c.table_name, c.column_name, c.data_type "
+                 "FROM information_schema.columns c "
+                 "WHERE c.table_name = 't' AND EXISTS (SELECT 1 FROM t WHERE t.i > 0)",
+                 "schema changed during statement planning", ErrorCode::IO);
+  CHECK(scan_calls == 2);
+}
+
+void PrimaryKeySpellingFollowsInspectedParquetSchema() {
+  Tables tables;
+  const auto initial = MakeFile({Numbers("OrderId", {1, 2, 3}), Numbers("SubKey", {10, 20, 30}),
+                                 Texts("v", {"a", "b", "c"}, Coding::Plain, true)});
+  const auto recased = MakeFile({Numbers("ORDERID", {1, 2, 3}), Numbers("subkey", {10, 20, 30}),
+                                 Texts("v", {"a", "b", "c"}, Coding::Plain, true)});
+  tables.Put("orders", initial);
+  tables.session.DeclarePrimaryKey("orders", {"OrderId", "SubKey"});
+
+  // Rewrite the file with different letter case; key_column_usage must follow the inspected spelling
+  // and join cleanly against information_schema.columns.
+  Save(tables.dir / "orders", *recased);
+  tables.Is("SELECT column_name, CAST(ordinal_position AS BIGINT) FROM information_schema.key_column_usage "
+            "WHERE table_name = 'orders' ORDER BY ordinal_position",
+            {"ORDERID|1", "subkey|2"});
+  tables.Is("SELECT k.column_name, c.data_type, CAST(k.ordinal_position AS BIGINT) "
+            "FROM information_schema.key_column_usage k "
+            "JOIN information_schema.columns c "
+            "  ON k.table_name = c.table_name AND k.column_name = c.column_name "
+            "WHERE k.table_name = 'orders' ORDER BY k.ordinal_position",
+            {"ORDERID|int64|1", "subkey|int64|2"});
+
+  // When inspection fails (file removed), key_column_usage falls back to the registered spelling.
+  std::filesystem::remove(tables.dir / "orders");
+  tables.Is("SELECT column_name, CAST(ordinal_position AS BIGINT) FROM information_schema.key_column_usage "
+            "WHERE table_name = 'orders' ORDER BY ordinal_position",
+            {"OrderId|1", "SubKey|2"});
 }
 
 void ManyRegisteredParquetFilesBoundOpenHandles() {
@@ -389,5 +470,6 @@ int main() {
   RUN(ARegisteredFileThatChanges());
   RUN(MultiFileUnreadNullability());
   RUN(ViewAndTableShareInformationSchemaMetadata());
+  RUN(PrimaryKeySpellingFollowsInspectedParquetSchema());
   RUN(ManyRegisteredParquetFilesBoundOpenHandles());
 }

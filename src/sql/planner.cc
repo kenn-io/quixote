@@ -356,6 +356,14 @@ detail::FileFormatSqlHooks FormatHooks(PlannerState& st, std::string_view format
   return hooks;
 }
 
+bool SameUnreadColumns(const std::shared_ptr<const detail::UnreadColumns>& a,
+                       const std::shared_ptr<const detail::UnreadColumns>& b) {
+  if (a == b) return true;
+  if (!a) return b->empty();
+  if (!b) return a->empty();
+  return *a == *b;
+}
+
 // Each reference gets its own query node, so sharing a scan does not make its readers
 // look like one repeated subplan.
 Query ScanFiles(PlannerState& st, const detail::FileFormatSqlHooks& hooks, const std::string& format,
@@ -381,11 +389,18 @@ Query ScanFiles(PlannerState& st, const detail::FileFormatSqlHooks& hooks, const
   }
   Query q = hooks.scan(st.session, paths, options);
   auto scan = detail::QueryAccess::Data(q).input->scan;
-  if (scan) {
-    files.schemas.insert_or_assign(key, StatementFileCache::Inspected{scan->schema(), scan->unread()});
-    files.scans[std::move(key)] = scan;
+  const Schema& actual_schema = scan ? scan->schema() : q.schema();
+  auto actual_unread = scan ? scan->unread() : detail::QueryAccess::UnreadOf(q);
+  if (auto it = files.schemas.find(key); it != files.schemas.end()) {
+    if (it->second.schema != actual_schema || !SameUnreadColumns(it->second.unread, actual_unread)) {
+      throw EngineError(ErrorCode::IO,
+                        "registered " + format + " file schema changed during statement planning");
+    }
+  } else {
+    files.schemas.emplace(key, StatementFileCache::Inspected{actual_schema, actual_unread});
   }
-  return scan ? detail::QueryAccess::WithUnread(q, scan->unread()) : q;
+  if (scan) files.scans[std::move(key)] = scan;
+  return scan ? detail::QueryAccess::WithUnread(q, std::move(actual_unread)) : q;
 }
 
 // Thrown only while the types of parameters are found, when an argument of a table function has no
