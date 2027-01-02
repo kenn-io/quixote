@@ -55,7 +55,7 @@ struct Condition {
   const char* sql;
   std::function<bool(int64_t cents)> keeps;
 };
-const std::vector<Condition> kConditions{{"sum(v) > 3", [](int64_t s) { return s > 300; }}, {"sum(v) >= 3", [](int64_t s) { return s >= 300; }},
+const std::vector<Condition> kConditions{{"sum(v) > 2", [](int64_t s) { return s > 200; }}, {"sum(v) >= 2", [](int64_t s) { return s >= 200; }},
                                          {"sum(v) < 0.5", [](int64_t s) { return s < 50; }}, {"0.5 >= sum(v)", [](int64_t s) { return s <= 50; }},
                                          {"sum(v) = 1.1", [](int64_t s) { return s == 110; }}, {"sum(v) <> 1.1", [](int64_t s) { return s != 110; }},
                                          {"sum(v) > 1000000", [](int64_t) { return false; }}};
@@ -105,6 +105,7 @@ void CheckSums(const Table& result, std::span<const Row> rows, const Condition& 
 bool Partitions(Steps& steps, const std::string& from, std::span<const Row> rows, const Condition& condition) {
   const auto result = steps.Run(Sums(from, condition));
   CheckSums(result, rows, condition);
+  CHECK((result.num_rows() > 0) == (&condition != &kConditions.back()));
   return MadePartitions(result);
 }
 
@@ -114,7 +115,11 @@ struct FewGroups {
 };
 
 // Each thread gets a batch, which is as large as a thread takes at once, so that the keys of every batch can be in order.
-constexpr int64_t kBatchRows = 16'000, kRows = 4 * kBatchRows;
+constexpr int64_t kBatchRows = 2'000, kRows = 4 * kBatchRows;
+struct ShortSteps {
+  ~ShortSteps() { ReadAheadSettings().step_rows = rows; }
+  const uint64_t rows = ReadAheadSettings().step_rows.exchange(kBatchRows);
+};
 struct Order {
   const char* name;
   std::function<int64_t(int64_t row)> key;
@@ -123,9 +128,9 @@ struct Order {
 const std::vector<Order> kOrders{{"in order", [](int64_t r) { return r / 4; }, false},
                                  {"no order", [](int64_t r) { return r * 7'919 % (kRows / 4); }, true},
                                  {"two times in order", [](int64_t r) { return r / 2 % (kRows / 4); }, true},
-                                 {"four times in order", [](int64_t r) { return r % kBatchRows - 5'000; }, true},
-                                 {"row groups in order, but not their rows", [](int64_t r) { return (r / 8'000 * 8'000 + r % 8'000 * 3'001 % 8'000) / 4; }, true},
-                                 {"two rows swapped", [](int64_t r) { return (r == 9'000 ? 55'000 : r == 55'000 ? 9'000 : r) / 4; }, true}};
+                                 {"four times in order", [](int64_t r) { return r % kBatchRows - 700; }, true},
+                                 {"row groups in order, but not their rows", [](int64_t r) { return (r / 1'000 * 1'000 + r % 1'000 * 301 % 1'000) / 4; }, true},
+                                 {"two rows swapped", [](int64_t r) { return (r == 1'100 ? 7'000 : r == 7'000 ? 1'100 : r) / 4; }, true}};
 
 Rows InOrder(const Order& order) {
   Rows rows;
@@ -135,15 +140,16 @@ Rows InOrder(const Order& order) {
 
 void OnlyKeysInOrderGoWithoutPartitions() {
   const FewGroups few;
+  const ShortSteps rows_of_a_batch;
   Steps steps;
   for (const auto& order : kOrders) {
     // A look at some rows of a table misses it if only two are at another place, and then it is no matter which way it goes.
     const bool seen = std::string_view(order.name) != "two rows swapped";
-    for (const auto type : {Type::Int64, Type::Int32}) {
+    for (const auto& type : {Type::Int64, Type::Int32}) {
       const auto rows = InOrder(order);
       steps.session.RegisterTable("t", MakeTable(rows, type, kBatchRows));
-      for (const auto& condition : {kConditions.front(), kConditions.back()})
-        if (Partitions(steps, "t", rows, condition) != order.partitions && seen) throw std::runtime_error(std::string("a table, ") + order.name);
+      for (const auto* condition : {&kConditions.front(), &kConditions.back()})
+        if (Partitions(steps, "t", rows, *condition) != order.partitions && seen) throw std::runtime_error(std::string("a table, ") + order.name);
     }
   }
 }
@@ -156,6 +162,7 @@ void Write(Session& session, std::span<const Row> rows, Type type, const std::fi
 // Only from files the sums come in eight bytes, and then each thread keeps the keys that it meets in order without a table.
 void FilesToo() {
   const FewGroups few;
+  const ShortSteps rows_of_a_batch;
   const auto directory = MakeTestDirectory("quixote-condition-on-a-sum");
   Steps steps;
   EnableParquetSql(steps.session);
@@ -164,10 +171,13 @@ void FilesToo() {
     for (const int64_t files : {1, 4}) {
       const auto rows = InOrder(order);
       for (int64_t f = 0; f < files; ++f)
-        Write(writer, std::span(rows).subspan(f * kRows / files, kRows / files), Type::Int64, directory / (std::to_string(f) + ".parquet"), 8'000);
-      for (const auto& condition : {kConditions.front(), kConditions.back()})
+        Write(writer, std::span(rows).subspan(f * kRows / files, kRows / files), Type::Int64, directory / (std::to_string(f) + ".parquet"), 1'000);
+      // Whether a context meets its keys in order depends on which row groups it gets.
+      for (int run = 0; run < 6; ++run) {
+        const auto& condition = run ? kConditions.front() : kConditions.back();
         if (Partitions(steps, "'" + (directory / "*.parquet").string() + "'", rows, condition) != order.partitions)
           throw std::runtime_error(std::to_string(files) + " files, " + order.name);
+      }
       for (int64_t f = 0; f < files; ++f) CHECK(std::filesystem::remove(directory / (std::to_string(f) + ".parquet")));
     }
   CHECK(std::filesystem::remove(directory));
