@@ -82,7 +82,9 @@ void AFilterSkipsTheOtherFiles() {
   CHECK(Rows(result) == Lines{"245"});
   uint64_t total = 0, pruned = 0;
   for (const auto& op : result.profile()->operators) total += op.row_groups_total, pruned += op.row_groups_pruned;
-  CHECK(total == 4 && pruned == 3);
+  const auto counts = std::to_string(pruned) + " of " + std::to_string(total);
+  if (counts != "3 of 4") std::fprintf(stderr, "skipped %s\n%s\n%s\n", counts.c_str(), query.Explain().c_str(), result.profile()->Summary().c_str());
+  CHECK(counts == "3 of 4");
 }
 
 // Together with union_by_name it comes after the columns of all files.
