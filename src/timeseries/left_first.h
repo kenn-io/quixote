@@ -17,6 +17,7 @@ namespace quixote::detail {
 struct FewRowsLimits {
   std::atomic<uint64_t> rows{1 << 20};
   std::atomic<uint64_t> bytes{64 << 20};  // and no more than a sixteenth of the query's memory
+  std::atomic<uint64_t> trial{1 << 16};   // of right rows, until a thread knows if it is worth it to test their keys
 };
 FewRowsLimits& FewRows();
 
@@ -39,6 +40,9 @@ class LeftFirst {
   // With what a scan on the right tests its rows. If that are both ends of the time, it leaves out the rows before and after that of all left ones.
   // A scan does not hear of a time that a view computes, if that can fail, or of an unsigned one.
   void ScanReads(std::span<const WaitingConditions::Value> values);
+  // Of the scan on the right, which waits for gate(). They get the keys of the left rows, if these are few beside its own rows. `time_column` is its
+  // column with the time, if it has one.
+  void Fill(std::shared_ptr<JoinFilters> filters, std::optional<size_t> time_column) { filters_ = std::move(filters), time_column_ = time_column; }
   // After Look() has said so: tells more about single right rows, if the left ones are few beside them and each has a range.
   const PieceFilter* pieces() const { return pieces_.get(); }
   // Looks at the rows that have come. Returns whether it is known if they are few. All contexts call this until then.
@@ -67,17 +71,27 @@ class LeftFirst {
   void Add(const Batch& batch, const QueryBudget& budget);
   void SetValues();
   void MakePieces(QueryState& query);
+  void MakeFilters(QueryState& query);
+  // The conditions on the time of a scan, and how many rows its row groups have that these leave.
+  struct TimeRange {
+    std::vector<std::shared_ptr<const BoundExpr>> conditions;
+    uint64_t rows;
+  };
+  std::optional<TimeRange> ShortTimeRange() const;
 
   const JoinPlan& join_;
   std::shared_ptr<OnlyRow> values_ = std::make_shared<OnlyRow>(std::make_shared<std::atomic<bool>>(false));
   WaitingConditions conditions_;
-  std::vector<Numbers> numbers_;
+  std::vector<Numbers> numbers_;  // The times come first.
+  size_t times_ = 0;              // how many of them are times
   std::vector<Text> texts_;
   size_t places_ = 0;
   std::optional<PieceFilter::Ends> ends_;
   uint64_t right_rows_ = 0;  // of a table or a scan
   std::vector<size_t> time_places_;  // of the ends of the time
   bool scan_knows_times_ = false;
+  std::shared_ptr<JoinFilters> filters_;
+  std::optional<size_t> time_column_;
   std::shared_ptr<const PieceFilter> pieces_;
   std::atomic<bool> known_{false}, looks_{false};
   // Of the context that looks.
