@@ -3393,6 +3393,15 @@ class SortState {
     });
   }
 
+  // The same for a merge while rows still come, which has the first blocks of `have` runs. A scan lets a thread read if all that it needs has room
+  // at that moment. If the merge took this room later, that thread would fail. Returns how many of the runs leave an eighth of the limit.
+  size_t RunsBesideInput(size_t have) const {
+    auto& state = *budget_->state();
+    if (input_finished_ || !state.StaysShort([&] { return state.Available() < state.limit / 8; })) return have;
+    const auto kept = state.limit / 8, missing = kept - std::min(kept, state.Available());
+    return have - std::min<uint64_t>(have, (missing + external_->largest_frame - 1) / external_->largest_frame);
+  }
+
   // Whether the index of a merge can take one more row. If there is no memory for that, a smaller frame goes out first.
   bool RoomForRow() {
     return order_.rows.size() < order_.rows.capacity() || GetsMemory([&] { order_.rows.reserve(2 * order_.rows.capacity()); });
@@ -3423,7 +3432,12 @@ class SortState {
             external_->refused = 0;
             run.eof = !run.head;
             run.row = 0;
-            if (external_->final_merge && !external_->emitted && LeavesNothingAbove()) MergeFewer(have + 1);
+            if (external_->emitted) return;
+            if (external_->final_merge) {
+              if (LeavesNothingAbove()) MergeFewer(have + 1);
+            } else if (const auto fit = RunsBesideInput(have + 1); fit <= have) {
+              MergeFewer(2 * std::max<size_t>(fit, 1));  // It takes half of these.
+            }
           });
           return InvokeResult::Ready;
         }
@@ -3433,35 +3447,36 @@ class SortState {
       std::array<MergeHead, ExternalSort::max_fan_in> heads;
       std::array<ExternalSort::Run*, ExternalSort::max_fan_in> run_of;
       size_t active = 0;
-      for (auto& run : runs) {
-        if (!run.head) continue;
-        heads[active].Open(ext.words, ext.sizes, *run.head, spill_ordinals_, run.row, run.head->num_rows());
-        run_of[active++] = &run;
-        batches_.push_back(*run.head);
-      }
-      MergeRows<ExternalSort::max_fan_in>(std::span(heads).first(active), ext.words, std::min<uint64_t>(ExternalSort::max_frame_rows, limit - ext.emitted),
-                                          FrameBudget(), [&] { return RoomForRow(); }, order_.rows);
-      for (size_t i = 0; i < active; ++i) run_of[i]->row = heads[i].row.row;
-      if (!order_.rows.empty()) {
+      std::optional<Batch> batch;
+      try {
+        for (auto& run : runs) {
+          if (!run.head) continue;
+          heads[active].Open(ext.words, ext.sizes, *run.head, spill_ordinals_, run.row, run.head->num_rows());
+          run_of[active++] = &run;
+          batches_.push_back(*run.head);
+        }
+        MergeRows<ExternalSort::max_fan_in>(std::span(heads).first(active), ext.words, std::min<uint64_t>(ExternalSort::max_frame_rows, limit - ext.emitted),
+                                            FrameBudget(), [&] { return RoomForRow(); }, order_.rows);
+        for (size_t i = 0; i < active; ++i) run_of[i]->row = heads[i].row.row;
         auto rows = std::span<const SortRow>(order_.rows);
         // Intermediate runs keep the whole candidate prefix. Only a final
         // merge knows which ranks belong before the requested page.
         if (ext.final_merge && ext.emitted < offset_)
           rows = rows.subspan(std::min<uint64_t>(rows.size(), offset_ - ext.emitted));
-        std::optional<Batch> batch;
-        const auto mode = (ext.final_merge || !spill_ordinals_) ? MaterializeMode::Public : MaterializeMode::SpillFromRuns;
-        try {
-          if (!rows.empty()) batch.emplace(Materialize(rows, mode));
-        } catch (const EngineError& error) {
-          if (error.code() != ErrorCode::ResourceLimit) throw;
-          if (!MergeFewer(runs.size())) {
-            if (!TriesAgain()) throw;
-            for (size_t i = order_.rows.size(); i--;) run_of[order_.rows[i].batch]->row = order_.rows[i].row;  // These rows come again.
-          }
-          order_.rows.clear();
-          batches_.clear();
-          return InvokeResult::Ready;
+        if (!rows.empty()) batch.emplace(Materialize(rows, (ext.final_merge || !spill_ordinals_) ? MaterializeMode::Public : MaterializeMode::SpillFromRuns));
+        // The batch has its place before the merge goes on, because Publish() cannot be tried again.
+        if (batch && ext.final_merge && collect_ && collected_.size() == collected_.capacity()) collected_.reserve(2 * collected_.size() + 1);
+      } catch (const EngineError& error) {
+        if (error.code() != ErrorCode::ResourceLimit) throw;
+        if (!MergeFewer(runs.size())) {
+          if (!TriesAgain()) throw;
+          for (size_t i = order_.rows.size(); i--;) run_of[order_.rows[i].batch]->row = order_.rows[i].row;  // These rows come again.
         }
+        order_.rows.clear();
+        batches_.clear();
+        return InvokeResult::Ready;
+      }
+      if (!order_.rows.empty()) {
         ext.refused = 0;
         ext.emitted += order_.rows.size();
         order_.rows.clear();
