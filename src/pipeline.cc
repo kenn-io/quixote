@@ -7677,7 +7677,8 @@ void StopStages(std::span<Stage> stages) {
       if (replay) {
         replay->StopReader(*source);
       } else if (previous.output->source_claimed &&
-                 (!finished || (source->poll_source && previous.output->input_stopped.load(std::memory_order_acquire)))) {
+                 (!finished || (source->poll_source && previous.output->input_stopped.load(std::memory_order_acquire))) &&
+                 !previous.output->source_cancelled.exchange(true)) {
         source->CancelSource();
       }
     }
@@ -9593,7 +9594,7 @@ PreparedPipeline MakePipeline(std::shared_ptr<Input> input, std::shared_ptr<cons
       auto inner = std::move(pipeline.cancel_sources);
       pipeline.cancel_sources = [input, output, inner = std::move(inner)] {
         if (inner) inner();
-        if (output->source_claimed) input->CancelSource();
+        if (output->source_claimed && !output->source_cancelled.exchange(true)) input->CancelSource();
       };
     }
     return pipeline;
@@ -9644,7 +9645,7 @@ PreparedPipeline MakePipeline(std::shared_ptr<Input> input, std::shared_ptr<cons
       if (stage.cancel) stage.cancel();
       if (!stage.source_input) continue;
       if (stage.source_input->source_replay) stage.source_input->source_replay->Cancel(*stage.source_input);
-      else if (stage.output->source_claimed) stage.source_input->CancelSource();
+      else if (stage.output->source_claimed && !stage.output->source_cancelled.exchange(true)) stage.source_input->CancelSource();
     }
   };
   // A context goes through one branch of a union after the other, and through the stages of each from the last to the first.

@@ -11,6 +11,7 @@
 #include "path_text.h"
 #include "column.h"
 #include "common_columns.h"
+#include "folder_columns.h"
 #include "compression.h"
 #include "made_once.h"
 #include "made_up_column.h"
@@ -1297,12 +1298,29 @@ struct BoundMetadata {
     for (size_t f = 0; f < files.size(); ++f)
       table_files.push_back(table ? TableFile{files[f].first, &inputs[f].values, inputs[f].field_ids.get(), f} : TableFile{files[f].first});
     const auto& filename = options.filename_column;
+    // The columns behind those of the files, and the values that each file has for them.
+    FolderColumns behind;
+    if (options.hive_partitioning) {
+      std::vector<std::string_view> paths;
+      for (size_t f = 0; f < inputs.size(); ++f) paths.push_back(inputs[f].path.empty() ? std::string_view(files[f].first) : inputs[f].path);
+      behind = ColumnsOfFolders(paths, options.union_by_name);
+    }
+    const auto folders = behind.fields.size();
+    const auto is_folder = [&](const auto& column) {
+      const auto same = [&](const Field& field) { return FoldAscii(field.name) == FoldAscii(column.name); };
+      return std::ranges::any_of(std::span(behind.fields).first(folders), same);
+    };
+    behind.values.resize(inputs.size());
+    if (!filename.empty()) {
+      behind.fields.push_back({filename, Type::Utf8, false});
+      for (size_t f = 0; f < inputs.size(); ++f) behind.values[f].push_back(Value::Utf8(inputs[f].path));
+    }
     const auto decode = [&](std::vector<Footer> some, std::optional<std::vector<std::string>> names, const TableColumns* as,
                             bool each_whole = false) {
-      const bool named = !filename.empty() && !each_whole;
-      for (size_t f = 0; f < files.size(); ++f) table_files[f].path = named ? &inputs[f].path : nullptr;
+      const bool more = !behind.fields.empty() && !each_whole;
+      for (size_t f = 0; f < files.size(); ++f) table_files[f].behind = more ? &behind.values[f] : nullptr;
       return DecodeFooters(std::move(some), std::move(names), ledger, share, as, table_files, options.binary_as_string, each_whole,
-                           named ? filename : std::string{});
+                           more ? std::span<const Field>(behind.fields) : std::span<const Field>{});
     };
     std::vector<FileMetadata> decoded;
     // The types and rules for NULL of all files. False if a column has none for all. `noted` has the same types, but lengths of time
@@ -1310,7 +1328,7 @@ struct BoundMetadata {
     const auto join = [&](const TableColumns* as) {
       data.schema = as ? as->schema() : decoded.front().schema;
       data.unread = as ? nullptr : decoded.front().unread;
-      if (as && !filename.empty()) data.schema.fields.push_back(decoded.front().schema.fields.back());
+      if (as) for (const auto& field : std::span(decoded.front().schema.fields).last(behind.fields.size())) data.schema.fields.push_back(field);
       std::vector<Type> noted;
       for (const auto& field : data.schema.fields) noted.push_back(field.type);
       std::shared_ptr<UnreadColumns> merged_unread;
@@ -1347,17 +1365,33 @@ struct BoundMetadata {
       return true;
     };
     std::exception_ptr differs;
-    const bool compare = !table && files.size() > 1;  // Files with the same columns need no more than this first look.
+    const bool compare = !table && (files.size() > 1 || folders);  // Files with the same columns need no more than this first look.
     try {
       decoded = decode(compare ? footers : std::move(footers), columns, table);
     } catch (const EngineError& error) {
       if (!compare || (error.code() != ErrorCode::Invalid && error.code() != ErrorCode::NotImplemented)) throw;
       differs = std::current_exception();
     }
-    if (differs || !join(table)) {
+    // The value of a folder comes before a column of the files with its name.
+    const auto has_folder = [&] {
+      const auto& first = decoded.front();
+      return std::ranges::any_of(std::span(first.schema.fields).first(first.schema.fields.size() - behind.fields.size()), is_folder) ||
+             (first.unread && std::ranges::any_of(*first.unread, is_folder));
+    };
+    if (differs || (folders && !table && has_folder()) || !join(table)) {
       if (!compare) throw EngineError(ErrorCode::Internal, "a Parquet file does not have the types of its table");
       decoded.clear();
-      auto common = Compare(decode(footers, std::nullopt, nullptr, true), table_files, columns, options.union_by_name, differs);
+      auto whole = decode(footers, std::nullopt, nullptr, true);
+      if (folders) {
+        // A NULL for the folder would hide what the file has.
+        for (const auto& [name, f] : behind.without) {
+          const auto same = [&](const auto& column) { return FoldAscii(column.name) == FoldAscii(name); };
+          if (std::ranges::any_of(whole[f].schema.fields, same) || (whole[f].unread && std::ranges::any_of(*whole[f].unread, same)))
+            throw EngineError(ErrorCode::Invalid, "hive_partitioning: '" + name + "' is a folder in the path of some files, and a column in '" + files[f].first + "', whose path does not have it");
+        }
+        for (auto& file : whole) RemoveColumns(file, is_folder);
+      }
+      auto common = Compare(whole, table_files, columns, options.union_by_name, differs);
       std::vector<std::string> names;
       for (const auto& column : common.columns) names.push_back(column.name);
       std::optional<TableColumns> all;
@@ -1393,6 +1427,23 @@ struct BoundMetadata {
       }
       parts.push_back(std::make_unique<Partition>(std::move(files[f].first), files[f].second, inputs[f].file, std::move(part)));
     }
+  }
+
+  // As if the file did not have them. Only for CompareFiles().
+  static void RemoveColumns(FileMetadata& file, const auto& removed) {
+    const auto places = PlacesOfOthers(file.unread.get(), file.schema.fields.size());
+    std::vector<size_t> gone;
+    for (size_t c = places.size(); c-- > 0;) {
+      if (!removed(file.schema.fields[c])) continue;
+      gone.push_back(places[c]);
+      file.schema.fields.erase(file.schema.fields.begin() + c);
+      file.encodings.erase(file.encodings.begin() + c);
+    }
+    if (!file.unread) return;
+    UnreadColumns unread;
+    for (const auto& column : *file.unread) (removed(column) ? (void)gone.push_back(column.place) : unread.push_back(column));
+    for (auto& column : unread) column.place -= std::ranges::count_if(gone, [&](size_t place) { return place < column.place; });
+    file.unread = std::make_shared<const UnreadColumns>(std::move(unread));
   }
 
   // What the files have in common, or those of `columns`. `differs` is why they are not all the same, if there is an error for that.
@@ -6217,7 +6268,7 @@ std::shared_ptr<ScanPlan> MakeScan(const std::vector<ScanFile>& files, std::shar
   if (!(table && table->by_id()) && std::ranges::any_of(files, [](const auto& f) { return f.field_ids != nullptr; }))
     throw EngineError(ErrorCode::Invalid, "ParquetFile::field_ids needs ParquetColumn::field_ids in ParquetScanOptions");
   // A single file gives the scan its schema otherwise.
-  const auto plan = files.size() > 1 || table || !options.filename_column.empty() ? std::make_shared<Plan>(files, ledger, std::move(columns), share, table, options) :
+  const auto plan = files.size() > 1 || table || options.hive_partitioning || !options.filename_column.empty() ? std::make_shared<Plan>(files, ledger, std::move(columns), share, table, options) :
       std::make_shared<Plan>(file ? file : OpenFile(path), ledger, columns, share, options.binary_as_string);
   plan->range_rows = range_rows;
   size_t ranges = 0;
@@ -6333,8 +6384,26 @@ std::shared_ptr<detail::ScanPlan> OpenParquet(const Session& session, const std:
 Query ScanExpandedParquet(const Session& session, const std::vector<std::string>& expanded,
                           std::optional<std::vector<std::string>> columns, detail::FileScanOptions options = {},
                           Reader reader = Reader::Other) {
-  return detail::QueryAccess::Make(
-      session, std::make_shared<detail::Input>(OpenParquet(session, expanded, std::move(columns), options, reader)));
+  if (!columns || !options.hive_partitioning)
+    return detail::QueryAccess::Make(session, std::make_shared<detail::Input>(OpenParquet(session, expanded, std::move(columns), options, reader)));
+  // Some of the names are those of folders. As in SQL, a column that cannot be read is only an error if it is one of `columns`.
+  auto all = OpenParquet(session, expanded, std::nullopt, options, Reader::Sql);
+  if (columns->empty()) {  // The folders are checked, and the rows still count.
+    options.hive_partitioning = false;
+    return detail::QueryAccess::Make(session, std::make_shared<detail::Input>(OpenParquet(session, expanded, std::move(columns), options, reader)));
+  }
+  std::vector<Expr> some;
+  for (const auto& name : *columns) {
+    if (std::ranges::count(*columns, name) > 1) throw EngineError(ErrorCode::Invalid, "duplicate Parquet column: " + name);
+    if (std::ranges::find(all->schema().fields, name, &Field::name) == all->schema().fields.end()) {
+      const auto unread = all->unread();
+      const auto bad = unread ? std::ranges::find(*unread, name, &detail::UnreadColumn::name) : detail::UnreadColumns::const_iterator{};
+      if (unread && bad != unread->end()) throw EngineError(bad->code, bad->why);
+      throw EngineError(ErrorCode::Invalid, "unknown Parquet column: " + name);
+    }
+    some.push_back(Col(name));
+  }
+  return detail::QueryAccess::Make(session, std::make_shared<detail::Input>(std::move(all))).Select(std::move(some));
 }
 
 // Reads the footers for SQL. The session keeps them for its next statements.
@@ -6427,7 +6496,7 @@ Query ScanParquet(const Session& session, std::vector<ParquetFile> files,
 }
 
 Query ScanParquet(const Session& session, std::vector<ParquetFile> files, ParquetScanOptions options) {
-  const detail::FileScanOptions of_files{.binary_as_string = options.binary_as_string, .union_by_name = options.union_by_name};
+  const detail::FileScanOptions of_files{.binary_as_string = options.binary_as_string, .union_by_name = options.union_by_name, .hive_partitioning = options.hive_partitioning};
   if (options.columns.empty()) {
     if (!options.file_number_column.empty() || !options.row_number_column.empty())
       throw EngineError(ErrorCode::Invalid, "the numbers of files and rows need the list of columns in ParquetScanOptions");
@@ -6437,6 +6506,8 @@ Query ScanParquet(const Session& session, std::vector<ParquetFile> files, Parque
     });
   }
   if (options.union_by_name) throw EngineError(ErrorCode::Invalid, "union_by_name of ParquetScanOptions is for a scan without a list of columns");
+  if (options.hive_partitioning)
+    throw EngineError(ErrorCode::Invalid, "hive_partitioning of ParquetScanOptions is for a scan without a list of columns. ParquetFile::values gives a file its values");
   const detail::parquet_scan::TableColumns table(std::move(options), detail::RuntimeAccess::Ledger(detail::RuntimeAccess::Bind(session)));
   if (files.empty()) return session.FromTable(Table::FromBatches(table.schema(), {}));
   return PlanFiles(session, files, [&](const CancelToken& cancel) {
