@@ -25,6 +25,9 @@ one in time. With little memory, queries use all their threads in most cases whe
   cancel. That needed a part that several readers share, such as `WITH … AS MATERIALIZED`, and a limit that ran out at one certain moment (#1703).
 - **Fewer errors.** A query that failed because a number or a time did not fit can have an answer now, if a join does not need that row and no longer reads
   it (#1605, #1617, #1709). No answer changes by that.
+- **Programs with several open results:** if they hold so much memory that a new query has no room, it fails after 30 seconds without any read, and the
+  error says what to do. And reading on in an open result can wait for queries that run. In rare cases it then gets less memory than it had at first, and a
+  later read fails with an error that says so. For a program with a thread for each result, nothing changes (#1742).
 - **Some things hold more memory than before:** a copy of a Parquet file, sorts of tables in very many tiny pieces, and tables made from Parquet files. A
   session also keeps up to 64 MiB for the files that it has read. [The last section](#disappoint-0100) has the numbers.
 
@@ -136,6 +139,8 @@ Each change was measured against the code right before it, mostly on workstation
 
 Each row is from one pull request. "Before" is the code right before it, which had some of the other repairs already.
 
+- **A program can keep many results or ADBC cursors open** and read them in any order, also with one thread. Before, three or four of them made the next
+  query wait for ever, even `SELECT 1` (#1742).
 - **Queries that failed by chance with little memory** although the limit was enough: a join above a sort that goes to disk (#1694), and writing a Parquet
   file with a few KiB for each thread (#1721).
 - **Parquet files of Impala 1.2** with columns of few different values could not be read ("truncated Parquet packed run"). Thanks to
@@ -182,9 +187,6 @@ Each row is from one pull request. "Before" is the code right before it, which h
   gets 13 to 26 % faster for that. With 4, one of two examples takes 5.7 and not 5.2 ms (#1675).
 - **`count(DISTINCT x)` by a key with one group for 64 rows** takes longer with 64 threads if all pairs are different: 182 and not 111 ms for 20 million
   rows (#1678).
-- **A program with three or four open streams or ADBC cursors** whose rows it has not all taken cannot run another query with the default settings: it
-  waits for ever, as in 0.9.0. Read an open result to its end or close it, or give the session a lower `query_memory_limit`, such as 256 MiB. We are
-  repairing this (#1040).
 - **Groupings by text with several threads and little memory** can write to the directory for temporary files although all would fit, as in 0.9.0. With
   1,000 texts, 3 million rows, 16 threads and a limit of 24 MiB, that takes 0.56 seconds, and 0.06 in 0.8.0. More memory avoids it (#1659).
 - **A sort that also computes a text from a category,** as in `SELECT upper(d), i FROM t ORDER BY i` over a registered table, takes about 1.5 times as long
