@@ -271,3 +271,16 @@ def test_sql_date_functions_take_parameters():
                 cur.execute(f"SELECT {call}", (value,))
                 assert cur.fetchall() == [(want,)], (call, value)
         assert cur.adbc_prepare("SELECT strftime(upper(?), ?)").types == [pa.string(), pa.date32()]
+
+
+def test_a_date_at_a_time_of_the_day_takes_only_the_day():
+    """A Date64 from outside can have a time of the day itself."""
+    stored = pa.array([64_800_000, 86_400_000, -21_600_000, None], pa.int64())
+    with qe.Session() as session:
+        session.register("dates", pa.table({"d": pa.Array.from_buffers(pa.date64(), 4, stored.buffers())}))
+        at = pa.table(session.sql("""SELECT d + TIME '12:00:00' AS a, TIME '12:00:00' + d AS b, d + '12:00:00.000000001'::TIME(9) AS c, d::TIMESTAMP AS whole
+                                     FROM dates""").collect()).cast(pa.schema([(name, pa.int64()) for name in ("a", "b", "c", "whole")])).to_pydict()
+    noon = [43_200_000_000, 129_600_000_000, -43_200_000_000, None]
+    assert at["a"] == at["b"] == noon
+    assert at["c"] == [None if n is None else n * 1000 + 1 for n in noon]
+    assert at["whole"] == [64_800_000_000, 86_400_000_000, -21_600_000_000, None]  # As before.

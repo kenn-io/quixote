@@ -18,6 +18,7 @@ void HostWriteFile::Write(std::span<const std::byte> bytes) {
   io.bytes += bytes.size();
 }
 void HostWriteFile::Finish() {
+  if (cancel_.token().cancelled()) ThrowCancelled();
   finish_called_ = true;
   try {
     const ApplicationCall call;

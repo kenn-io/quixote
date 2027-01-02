@@ -432,6 +432,17 @@ there. That copies no pair, which matters if the keys are long texts. Then the c
 are added up. A key can become frequent at any time, so this does not rely on the sample.
 Without memory for the counts, the pairs go on to the second step, which then counts them.
 
+If the keys choose and only the keys with the most different `x` are wanted, as in
+`ORDER BY count(DISTINCT x) DESC LIMIT 10`, the rows wait until the input ends if there is
+memory for them. A key cannot have more values than rows. So each partition first counts the
+rows of each key, and makes groups only for those with the most
+(`RadixGroupState::GroupTheBestPrefixes`). That gives it ten keys and the number of values of
+each. Another key can only win if it has more rows than the last of the ten has values. Those
+that do have their turn in a second round, and nobody else can win then. With a second sort
+key, as many rows are enough. The best of one partition spare the others work, too. Where
+every key has as many rows, a partition sees that from the counts and makes all groups. A key
+with very many rows ends the waiting, so that its partition can become crowded.
+
 With two or three different arguments of `count(DISTINCT)`, each gets a grouping of its own
 in two steps, and an inner join by the keys puts them together (`distinct_join.h`). All
 other aggregates are in the first grouping. Every grouping has every group, because none
@@ -688,9 +699,26 @@ batch that a query reads.
 
 The numbers must earn their memory. `TextEntries::WorthKeeping` has the limits for a
 dictionary, and all numbers and dictionaries of a table together take at most a tenth of
-it, the longest texts first. That is decided when the rows of a statement are all there.
+it, the longest texts first. Beyond that, a column keeps numbers that take at most 2/7
+of its own texts and offsets: 2 bytes beside 3 characters. Without this, a table of
+one or two narrow columns had no numbers, and a grouping was four times faster once it had
+one more column. That is decided when the rows of a statement are all there.
 Until then the numbers are memory that the query gives up before anything fails
 (`BudgetState::AddSpare`). A sort writes texts only, because its rows mix dictionaries.
+
+A scan can compute a function of a text once for each entry of its dictionary
+(`ReadEntryValues`). A query that groups by `upper(t)` then asks the scan for one more
+column. It has the numbers of `t` and a dictionary of its own, or plain values for a
+function such as `length(t)`, so no step behind the scan knows of it. So far only Arrow
+tables do this. The allowed functions are in a list, because a value has to be the same
+for the same text at any time. An expression that can make a text more than 16 times as
+long, or 1 KiB longer, is left to the query. The values for all entries are made when
+enough rows want them, and if all that a scan has made take at most a sixteenth of the
+memory limit. Until then the scan computes only what the rows of a step need, and an entry
+that no row has never fails a query. Two entries can get the same value, as `A` and `a`
+do from `lower`. So different numbers can stand for equal texts. Every step that reads
+numbers has to look at the texts of the entries, or to check the dictionary for equal
+ones first, as `DictCanonicalizer` does.
 
 Parquet page views retain their backing allocation. A refill may reclaim that
 allocation only when it has one owner, belongs to the same active query budget,
@@ -759,8 +787,9 @@ enough. So a stream alone keeps its reservation.
 - A stream takes the whole back before a context of it runs again. Finished batches are delivered without
   that. It waits for active queries and comes before queued ones.
 - A new stream must leave room for the largest amount that one idle stream has to take back, unless the two
-  can never fit together. So a stream that has begun can go on, whatever was started after it. Queries
-  that end by themselves need not leave that room.
+  can never fit together. So a stream can go on, whatever was started after it, unless several of them begin
+  with little and keep much later. To count what they may keep later would admit no more of them than
+  without this. Queries that end by themselves need not leave that room.
 - If all other reservations belong to idle streams and the whole is still not free, the stream goes on with what
   is there. An allocation beyond that takes more as soon as it is free, or fails with `ResourceLimit`.
 - The thread that waits cannot read at the same time. So streams that it has read last are idle at once, and

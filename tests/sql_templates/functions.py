@@ -226,6 +226,7 @@ OF_DATES = [
     "make_timestamp(2024, 1, 2, 3, 4, 5.678901)", "make_timestamp(2024, 12, 31, 23, 59, 60.0)", "make_timestamp(2024, 1, 1, 24, 0, 0)",
     "make_timestamp(2024, 1, 1, 0, 0, 59.9999999)", "make_timestamp(2024, 1, n + 2, 3, 4, n + 1.25)", "date_add(d, INTERVAL 1 DAY)::TIMESTAMP",
     "date_add(ts, INTERVAL '1 month')", "date_add(d, 5)", "epoch_ms(d)", "epoch_ms(n)", "epoch_ms(1700000000123)", "epoch_ms(NULL)", "to_timestamp(n)",
+    "make_timestamp_ms(n)", "make_timestamp_ms(1700000000123)", "make_timestamp_ms(-1)", "make_timestamp_ms(NULL)", "make_timestamp_ns(n)", "make_timestamp_ns(1700000000123456789)", "make_timestamp_ns(NULL)", "epoch_ns(make_timestamp_ns(n))",
     "to_timestamp(1.5)", "to_timestamp(-1.5)", "to_timestamp(0.0000005)", "to_timestamp(0.0000015)", "to_timestamp(n + 0.25)", "to_timestamp(NULL)",
     "datepart('year', d)", "datepart('dow', ts)",
     *(f"{part}({value})" for part in ("epoch", "quarter", "week", "weekofyear", "dayofweek", "weekday", "isodow", "dayofyear") for value in ("d", "ts"))]

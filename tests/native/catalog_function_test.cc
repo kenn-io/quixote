@@ -25,6 +25,7 @@
 #include "quixote/error.h"
 #include "quixote/query.h"
 #include "quixote/sql.h"
+#include "quixote/table_function.h"
 #include "runtime_factory.h"
 #include "sql/ast.h"
 #include "sql/catalog.h"
@@ -1348,6 +1349,70 @@ void ListingAsksNoHost() {
   CHECK(f.session.ListTables().size() == 1 && f.host.TakeCalls().empty());
 }
 
+// information_schema reads only the local session catalog and never calls host catalogs,
+// while leaving <host>.information_schema.* routed to the host.
+void InformationSchemaAsksNoHost() {
+  // information_schema reads only the local session catalog and never calls host catalogs
+  // or host table-function bind callbacks, while leaving <host>.information_schema.* routed to the host.
+  Fixture f;
+  int fn_binds = 0;
+  bool fail_fn_bind = false;
+  TableFunction host_fn;
+  host_fn.bind = [&](const BindContext& ctx, const TableFunctionCall&) -> Query {
+    ++fn_binds;
+    if (fail_fn_bind) throw ProviderError("bind must not be called");
+    return ctx.session().FromTable(Reviews({1}, {5}));
+  };
+  f.session.RegisterTableFunction("host_reviews", std::move(host_fn));
+  f.session.Execute("CREATE TEMP VIEW fn_view AS SELECT id FROM host_reviews()");
+  fail_fn_bind = true;
+  fn_binds = 0;
+
+  f.session.Execute("CREATE TEMP VIEW totals AS SELECT sum(rating) AS total FROM feedback.public.reviews");
+  f.session.RegisterTable("local_reviews", Reviews({1, 2}, {5, 4}));
+  f.session.DeclarePrimaryKey("local_reviews", {"id"});
+  f.session.RegisterQuery("registered_q", f.session.FromTable(Reviews({3}, {9})));
+
+  f.session.RegisterCatalog("feedback", [&](const auto&, const TableName& name) -> std::optional<Query> {
+    f.host.calls.push_back(std::string(name.schema) + "." + std::string(name.table));
+    throw ProviderError("offline");
+  });
+  f.host.TakeCalls();
+
+  CHECK(f.session.Sql("SELECT schema_name FROM information_schema.schemata").Collect().num_rows() == 3);
+  CHECK(f.Run("SELECT count(*) FROM information_schema.tables") == Cells{4});
+  CHECK(f.Run("SELECT count(*) FROM information_schema.columns WHERE table_name = 'totals' AND column_name = 'total'") ==
+        Cells{1});
+  CHECK(f.Run("SELECT count(*) FROM information_schema.columns WHERE table_name = 'fn_view' AND column_name = 'id'") ==
+        Cells{1});
+  CHECK(fn_binds == 0);
+  CHECK(f.Run("SELECT count(*) FROM information_schema.tables "
+              "WHERE table_schema = 'temp' AND table_name = 'registered_q' "
+              "AND table_type = 'LOCAL TEMPORARY' AND is_insertable_into = 'NO'") == Cells{1});
+  CHECK(f.Run("SELECT count(*) FROM information_schema.views WHERE table_name IN ('totals', 'fn_view')") == Cells{2});
+  CHECK(f.Run("SELECT count(*) FROM information_schema.table_constraints "
+              "WHERE table_name = 'local_reviews' AND constraint_type = 'PRIMARY KEY' AND enforced = 'NO'") == Cells{1});
+  CHECK(f.Run("SELECT count(*) FROM information_schema.key_column_usage "
+              "WHERE table_name = 'local_reviews' AND column_name = 'id' AND ordinal_position = 1") == Cells{1});
+  CHECK(f.host.TakeCalls().empty());
+
+  // A planned information_schema query retains its planning-time snapshot across later catalog mutations.
+  auto planned = f.session.Sql("SELECT count(*) AS n FROM information_schema.tables");
+  f.session.Execute("CREATE TABLE added_later (x BIGINT)");
+  CHECK(Values(planned.Collect()) == Cells{4});
+  CHECK(f.Run("SELECT count(*) FROM information_schema.tables") == Cells{5});
+
+  // A foreign catalog's own information_schema still routes to that host catalog.
+  bool asked_host = false;
+  try {
+    (void)f.session.Sql("SELECT * FROM feedback.information_schema.tables");
+  } catch (const ProviderError&) {
+    asked_host = true;
+  }
+  CHECK(asked_host);
+  CHECK(f.host.TakeCalls() == (std::vector<std::string>{"information_schema.tables"}));
+}
+
 // Finding the types of parameters plans a statement twice. It is one statement all the same.
 void CancelEndsTheSearchForTypes() {
   Fixture f;
@@ -1387,6 +1452,7 @@ int main() {
       {"runtime close", ClosingTheRuntimeReachesAWaitingLookup},
       {"close drops", NoStatementMissesItsCatalog},
       {"close at any time", CloseAtAnyTime},              {"listing", ListingAsksNoHost},
+      {"information_schema", InformationSchemaAsksNoHost},
       {"types", CancelEndsTheSearchForTypes},
   };
   int failed = 0;

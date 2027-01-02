@@ -233,7 +233,11 @@ struct SelectItemAst {
   std::vector<std::string> replace;
 };
 
-enum class TableRefKind : uint8_t { Table, Subquery, TableFunc, Join };
+enum class TableRefKind : uint8_t {
+  Table, Subquery,
+  Summary,  // SUMMARIZE: a row for each column of `subquery`, or of the table in `left`, which can have columns that cannot be read
+  TableFunc, Join
+};
 
 struct TableRefAst {
   TableRefKind kind = TableRefKind::Table;
@@ -594,8 +598,7 @@ SqlExecutionResult ExecuteStatement(Session& session, const StatementAst& stmt,
 // Runs the statements one after the other, each of which commits on its own. Returns the result of the last. Only a
 // single statement can have parameters.
 SqlExecutionResult ExecuteScript(Session& session, std::string_view text, const std::map<std::string, Query>& tables,
-                                 const ExecutionOptions& options, const TableResolver& resolver = {},
-                                 const ParamValues& params = {});
+                                 const ExecutionOptions& options, const TableResolver& resolver = {}, const ParamValues& params = {});
 
 // EXPLAIN ANALYZE in two parts, for callers that run the profiled query as their
 // own stream: the query an EXPLAIN statement describes, and the one-row "plan"

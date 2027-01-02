@@ -72,12 +72,12 @@ void CancelSource::End(CancelledTokens& to_tell) noexcept {
   auto& state = token_.state_;
   std::lock_guard lock(state->mutex);
   if (state->cancelled || state->ended) return;
-  state->ended = true;
   if ((state->outer && state->outer->IsCancelled()) ||
       (state->extra_outer && state->extra_outer->IsCancelled())) {
     state->cancelled = true;
     state->next_to_tell = std::exchange(to_tell.first_, state);
   }
+  state->ended = true;
 }
 
 void CancelSource::End() noexcept {

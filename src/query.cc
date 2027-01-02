@@ -535,9 +535,8 @@ uint64_t MostMemory(const QueryData& data, const ExecutionOptions& options) {
   return most && !CallsApplication(data) ? most : 0;
 }
 
-std::unique_ptr<StreamData> StartExecution(const std::shared_ptr<const QueryData>& source,
-                                           const ExecutionOptions& options, bool collect,
-                                           std::function<void()> on_stop = {}, bool stored = false) {
+std::unique_ptr<StreamData> StartExecution(const std::shared_ptr<const QueryData>& source, const ExecutionOptions& options,
+                                           bool collect, std::function<void()> on_stop = {}, bool stored = false) {
   const auto& data = *source;
   RuntimeAccess::CheckProcess(data.binding);
   const auto counts = QueryContexts(data, options, collect);
@@ -561,7 +560,7 @@ std::unique_ptr<StreamData> StartExecution(const std::shared_ptr<const QueryData
   };
   execution->query = RuntimeAccess::Start(data.binding, std::move(pipeline.invoke),
       options.memory_limit, std::move(cancel), contexts, pipeline.reservation, pipeline.serial_start, execution->profiler,
-      counts.usual, &execution->output->complete, collect ? MostMemory(data, options) : 0, !collect, options.cancel);
+      counts.usual, &execution->output->complete, collect ? MostMemory(data, options) : 0, !collect, options.tag, true, options.cancel);
   execution->cancel->query = execution->query;
   return execution;
 }
@@ -888,6 +887,10 @@ Query detail::QueryAccess::SetOperation(const Query& left, const Query& other, S
   bool nested = false;
   for (size_t i = 0; i < fields.size(); ++i) {
     auto& field = schema.fields[i];
+    if (field.type != fields[i].type && field.name != fields[i].name)
+      throw EngineError(ErrorCode::Invalid, "set operation column type mismatch at column " + std::to_string(i + 1) + ": '" + field.name + "' is " +
+          field.type.ToString() + " in the first query, and '" + fields[i].name + "' is " + fields[i].type.ToString() +
+          " in the second. Columns go together by their place, not by their name. Select them in the same order, or cast one of them");
     if (field.type != fields[i].type)
       throw EngineError(ErrorCode::Invalid, "set operation column type mismatch at " + field.name + ": " + field.type.ToString() +
           " in the first query, and " + fields[i].type.ToString() + " in the second. Cast one of them");
@@ -1281,6 +1284,9 @@ std::optional<QueryProfile> ResultStream::profile() const {
     if (auto result = completion->Get()) return *result;
   return {};
 }
+uint64_t ResultStream::execution_id() const noexcept {
+  return (data_ && data_->query) ? data_->query->execution_id() : 0;
+}
 std::shared_ptr<detail::ProfileCompletion> detail::QueryAccess::Completion(const ResultStream& stream) {
   return stream.data_ ? stream.data_->completion : nullptr;
 }
@@ -1310,8 +1316,8 @@ const QueryData& QueryAccess::Data(const Query& query) { return *query.data_; }
 const std::shared_ptr<const QueryData>& QueryAccess::Share(const Query& query) { return query.data_; }
 Query QueryAccess::Of(std::shared_ptr<const QueryData> data) { return Query(std::move(data)); }
 
-SinkExecution QueryAccess::StartSink(const Query& query, SinkFactory factory, std::size_t preparations,
-                                     const ExecutionOptions& options, SinkOverlap overlap) {
+SinkExecution QueryAccess::StartSink(const Query& query, SinkFactory factory, std::size_t preparations, const ExecutionOptions& options,
+                                     SinkOverlap overlap) {
   const auto& data = *query.data_;
   RuntimeAccess::CheckProcess(data.binding);
   const auto counts = QueryContexts(data, options, false);
@@ -1382,7 +1388,7 @@ SinkExecution QueryAccess::StartSink(const Query& query, SinkFactory factory, st
         ProfileScope activity(writer);
         return index < producers + preparations ? sink->Prepare(state, *output, index - producers) : sink->Write(state, index);
       }, options.memory_limit, std::move(cancel), producers + preparations + 1, {}, false, execution->profiler,
-      counts.usual, nullptr, overlap.calls_application ? 0 : MostMemory(data, options), false, options.cancel);
+      counts.usual, nullptr, overlap.calls_application ? 0 : MostMemory(data, options), false, options.tag, true, options.cancel);
   return SinkExecution(std::move(execution));
 }
 

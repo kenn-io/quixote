@@ -253,14 +253,13 @@ bool PartitionsFrom(size_t limit, int64_t repeats, uint64_t claimed_rows = Repea
   return MadePartitions(stream.profile());
 }
 
-// The groups that a context has would have to move to the partitions. That does not pay if its table already makes one group
-// of several rows, or if most of the input is read.
-void ContextsKeepTablesThatPay() {
-  CHECK(PartitionsFrom(64, 1) && !PartitionsFrom(64, 4));
-  // The context that comes first reads all rows, so it has 2,048 groups after half of them.
-  CHECK(PartitionsFrom(1536, 1) && !PartitionsFrom(2560, 1));
+// The groups that the contexts have would have to move to the partitions. Near the end of the input that does not pay.
+void ContextsKeepTheirTablesNearTheEnd() {
+  CHECK(PartitionsFrom(64, 1) && PartitionsFrom(64, 4));
+  // The context that comes first reads all rows, and each starts a group. So it has 3,200 groups after 78 percent of them.
+  CHECK(PartitionsFrom(3200, 1) && !PartitionsFrom(3700, 1));
   // More rows come than the scan has said, so the end can be far away.
-  CHECK(PartitionsFrom(2560, 1, 1024));
+  CHECK(PartitionsFrom(3700, 1, 1024));
 }
 
 // A key that needs the same part several times. Partitions compute it once for the rows of a tile, and once more for the
@@ -493,7 +492,7 @@ int main() try {
   ThreadsShareTheLastCaches();
   SmallInputsDoNotRepayPartitions();
   QueriesPartitionWhenItPays();
-  ContextsKeepTablesThatPay();
+  ContextsKeepTheirTablesNearTheEnd();
   PartitionsKeepRepeatedPartsForTheirRows();
   RowsThatAScanDropsDoNotCount();
   AllContextsGroupTheRowsOfTheLastReader();
