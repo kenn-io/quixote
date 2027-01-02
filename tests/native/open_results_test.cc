@@ -267,7 +267,9 @@ void NewsFromOutsideComeWhileSomebodyReads() {
   Open late{QueryAccess::Make(engine.session, std::make_shared<Input>(source)).Stream({.max_contexts = 1})};
   CHECK(late.Read());
   Open other{engine.Numbers().Stream({.memory_limit = 60 * M})};
-  // The first one gives its memory to the second, which another thread reads then. So that one keeps it for a while.
+  // This thread has read the first one, so that gives its memory to the second as soon as it rests. Another thread reads that one after
+  // this, and so it keeps the memory for a while.
+  CHECK(other.Read());
   OnAnotherThread([&] { CHECK(other.Read()); });
   CHECK(engine.reserved() > 60 * M && engine.reserved() < engine.limit);
   // Whoever reads it now can be asleep before the news come, so the reader has to know this before it sleeps.
