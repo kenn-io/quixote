@@ -1,0 +1,108 @@
+# A condition on one side of a join also drops groups of the other side before they are formed. The groups that stay have all of their rows.
+statement ok
+CREATE TABLE sales AS SELECT * FROM (VALUES (1, 'a', 1.5, 10), (1, 'a', 1.5, 20), (2, 'b', 2.5, 30), (3, 'c', 0.5, 40), (3, 'c', 0.5, NULL), (4, NULL, NULL, 50), (NULL, 'a', 1.5, 60), (NULL, NULL, NULL, 70)) AS v(shop, kind, size, price)
+
+statement ok
+CREATE TABLE shops AS SELECT * FROM (VALUES (1, 'a', 1.5), (2, 'b', 2.5), (3, NULL, 0.5), (NULL, 'c', NULL), (5, 'd', 1.5)) AS v(shop, kind, size)
+
+statement ok
+CREATE TABLE areas AS SELECT * FROM (VALUES (1, 'north'), (2, 'north'), (3, 'south'), (4, 'south')) AS v(shop, area)
+
+query
+SELECT s.shop, g.n, g.total FROM shops s JOIN (SELECT shop, count(*) AS n, sum(price)::BIGINT AS total FROM sales GROUP BY shop) g ON s.shop = g.shop WHERE s.shop < 3 ORDER BY 1
+----
+shop int64  n int64  total int64
+1           2        30
+2           1        30
+
+query
+SELECT s.shop, g.n, g.total FROM shops s JOIN areas a ON s.shop = a.shop JOIN (SELECT shop, count(*) AS n, sum(price)::BIGINT AS total FROM sales GROUP BY shop) g ON a.shop = g.shop WHERE s.shop IN (1, 3, 5) ORDER BY 1
+----
+shop int64  n int64  total int64
+1           2        30
+3           2        40
+
+# No row of the groups has the shop NULL or a shop that the condition leaves out, whatever the condition makes of NULL.
+query
+SELECT s.shop, g.n FROM shops s JOIN (SELECT shop, count(*) AS n FROM sales GROUP BY shop) g ON s.shop = g.shop WHERE s.shop IS NOT NULL AND (s.shop = 2 OR s.shop > 2) ORDER BY 1
+----
+shop int64  n int64
+2           1
+3           2
+
+query
+SELECT s.kind, g.n FROM shops s JOIN (SELECT kind, count(*) AS n FROM sales GROUP BY kind) g ON s.kind = g.kind WHERE s.kind < 'c' OR s.kind IS NULL ORDER BY 1
+----
+kind utf8  n int64
+a          3
+b          1
+
+query
+SELECT s.shop, s.size, g.n FROM shops s JOIN (SELECT size, count(*) AS n FROM sales GROUP BY size) g ON s.size = g.size WHERE s.size > 1 ORDER BY 1
+----
+shop int64  size decimal128(2, 1)  n int64
+1           1.5                    3
+2           2.5                    1
+5           1.5                    3
+
+query
+SELECT s.shop, d.kind FROM shops s JOIN (SELECT DISTINCT shop, kind FROM sales) d ON s.shop = d.shop AND s.kind = d.kind WHERE s.shop <> 2 AND s.kind <= 'b' ORDER BY 1
+----
+shop int64  kind utf8
+1           a
+
+# The column of the groups is a count, which is known only after the grouping.
+query
+SELECT a.shop, g.shop AS other, g.n FROM areas a JOIN (SELECT shop, count(*) AS n FROM sales GROUP BY shop) g ON a.shop = g.n WHERE a.shop < 2 ORDER BY 2 NULLS LAST
+----
+shop int64  other int64  n int64
+1           2            1
+1           4            1
+
+# A limit takes its rows before the condition.
+query
+SELECT a.shop, g.n FROM areas a JOIN (SELECT shop, count(*) AS n FROM sales GROUP BY shop ORDER BY shop LIMIT 2) g ON a.shop = g.shop WHERE a.shop > 1 ORDER BY 1
+----
+shop int64  n int64
+2           1
+
+query
+SELECT a.shop, g.n FROM areas a LEFT JOIN (SELECT shop, count(*) AS n FROM sales GROUP BY shop) g ON a.shop = g.shop AND g.shop < 3 WHERE a.shop > 1 ORDER BY 1
+----
+shop int64  n int64
+2           1
+3           NULL
+4           NULL
+
+# A NULL without a type can be compared with a text, and the numbers that it is joined with cannot.
+query
+SELECT g.shop FROM (SELECT NULL AS shop) s JOIN (SELECT DISTINCT shop::INTEGER AS shop FROM sales) g ON s.shop = g.shop WHERE s.shop = 'north'
+----
+shop int32
+
+query
+SELECT s.shop FROM (SELECT DISTINCT shop::INTEGER AS shop FROM sales) s JOIN (SELECT DISTINCT NULL AS shop FROM sales) g ON s.shop = g.shop WHERE g.shop = 'north'
+----
+shop int32
+
+# Both columns are a DECIMAL(20, 0), but only one is declared so. The other is a whole number too large for a BIGINT, and stays one with `//`.
+query
+SELECT s.x FROM (SELECT 10000000000000000000::DECIMAL(20, 0) AS x) s JOIN (SELECT DISTINCT 10000000000000000000 AS x FROM sales) g ON s.x = g.x WHERE typeof(s.x // 2) = 'DOUBLE'
+----
+x decimal128(20, 0)
+10000000000000000000
+
+query
+SELECT g.x FROM (SELECT 10000000000000000000 AS x) s JOIN (SELECT DISTINCT 10000000000000000000::DECIMAL(20, 0) AS x FROM sales) g ON s.x = g.x WHERE typeof(s.x // 2) <> 'DOUBLE'
+----
+x decimal128(20, 0)
+10000000000000000000
+
+# This condition fails for shop 4. There is one among the groups, but none among the shops, which it is for.
+query
+SELECT s.shop, g.n FROM shops s JOIN (SELECT shop, count(*) AS n FROM sales GROUP BY shop) g ON s.shop = g.shop WHERE 10 // (s.shop - 4) < 0 ORDER BY 1
+----
+shop int64  n int64
+1           2
+2           1
+3           2

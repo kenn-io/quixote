@@ -1,0 +1,101 @@
+# A list, a struct or a map as text. A value has quotes only where a reader could take it for something else.
+query
+SELECT [1, 2]::VARCHAR AS l, {'a': 1, 'b c': 'x y'}::VARCHAR AS s, MAP {'k': 1, 'k 2': NULL}::VARCHAR AS m, [[1, 2], [], NULL]::VARCHAR AS n, ([]::INTEGER[])::VARCHAR AS e, (NULL::INTEGER[])::VARCHAR AS z
+----
+l utf8  s utf8                   m utf8           n utf8              e utf8  z utf8
+[1, 2]  {'a': 1, 'b c': x y}     {k=1, k 2=NULL}  [[1, 2], [], NULL]  []      NULL
+
+query nosort
+SELECT unnest([['a', 'b c'], ['', 'null', 'a,b'], ['it''s', 'x\y'], [' lead', 'trail '], ['a=b', '(p)', 'a:b'], ['ä', 'a-b']])::VARCHAR AS t
+----
+t utf8
+[a, b c]
+['', 'null', 'a,b']
+['it\'s', 'x\\y']
+[' lead', 'trail ']
+['a=b', '(p)', 'a:b']
+[ä, a-b]
+
+# Every other type has the text of its own cast. A time has colons in it.
+query
+SELECT [1.5::DOUBLE, 1e300]::VARCHAR AS f, [1.50::DECIMAL(5, 2)]::VARCHAR AS d, [DATE '2024-01-01']::VARCHAR AS day, [TIMESTAMP '2024-01-01 01:02:03.4']::VARCHAR AS ts, [true, NULL]::VARCHAR AS b, [INTERVAL 1 DAY]::VARCHAR AS i, ['\x00a'::BLOB]::VARCHAR AS raw
+----
+f utf8         d utf8  day utf8      ts utf8                    b utf8        i utf8   raw utf8
+[1.5, 1e+300]  [1.50]  [2024-01-01]  ['2024-01-01 01:02:03.4']  [true, NULL]  [1 day]  ['\\x00a']
+
+statement ok
+CREATE TABLE places (id INTEGER, tags VARCHAR[], place STRUCT(x INTEGER, y INTEGER))
+
+statement count 3
+INSERT INTO places VALUES (1, ['cafe', 'bar'], {'x': 1, 'y': 2}), (2, NULL, {'x': NULL, 'y': 0}), (3, [], NULL)
+
+query
+SELECT id, tags::VARCHAR AS t, place::VARCHAR AS a, length(CAST(tags AS VARCHAR)) AS n, TRY_CAST([place] AS VARCHAR) AS l FROM places ORDER BY id
+----
+id int32  t utf8       a utf8               n int64  l utf8
+1         [cafe, bar]  {'x': 1, 'y': 2}     11       [{'x': 1, 'y': 2}]
+2         NULL         {'x': NULL, 'y': 0}  NULL     [{'x': NULL, 'y': 0}]
+3         []           NULL                 2        [NULL]
+
+# Inside of another list, and as a key.
+query
+SELECT [[id], [id + 1]]::VARCHAR[] AS l, tags::VARCHAR = '[]' AS empty FROM places ORDER BY id
+----
+l list<item: utf8>  empty boolean
+["[1]", "[2]"]      false
+["[2]", "[3]"]      NULL
+["[3]", "[4]"]      true
+
+query
+SELECT place.y::VARCHAR || place::VARCHAR AS k, count(*) AS n FROM places GROUP BY k ORDER BY k
+----
+k utf8                n int64
+0{'x': NULL, 'y': 0}  1
+2{'x': 1, 'y': 2}     1
+NULL                  1
+
+# An error inside stays one. Nothing becomes a text that nobody asked for.
+statement error Invalid
+SELECT [10 // (id - 1)]::VARCHAR FROM places
+----
+division
+
+statement error Type
+SELECT coalesce(tags, 'none') FROM places
+----
+incompatible SQL types
+
+statement error Type
+SELECT upper(tags) FROM places
+----
+use CAST
+
+statement error Type
+SELECT id FROM places WHERE place LIKE '%x%'
+----
+use CAST
+
+# DuckDB reads such a text, too.
+skipif duckdb
+statement error Type
+SELECT '[1, 2]'::VARCHAR::INTEGER[]
+----
+cannot cast utf8 to list<item: int32>
+
+# Nor inside of another value.
+statement error Type
+SELECT map_extract(MAP {['[1]']: 7}, [[1]])
+----
+use CAST
+
+statement error Type
+SELECT map_extract(MAP {{'a': '[1]'}: 7}, {'more': 1, 'a': [1]})
+----
+use CAST
+
+# Lists of bare NULLs are put together first and then written.
+query
+SELECT [list_concat([NULL], [NULL])]::VARCHAR[] AS a, list_concat([NULL], [NULL])::VARCHAR AS b, {'a': list_concat([NULL], [2])}::STRUCT(a VARCHAR) AS c, [coalesce([NULL], [NULL])]::VARCHAR[] AS d
+----
+a list<item: utf8>  b utf8        c struct<a: utf8>  d list<item: utf8>
+["[NULL, NULL]"]    [NULL, NULL]  {a: "[NULL, 2]"}   ["[NULL]"]
