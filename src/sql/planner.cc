@@ -2885,10 +2885,16 @@ std::vector<std::string> UniqueOutputNames(std::vector<std::string> names) {
   return names;
 }
 
+// A key that was computed for PARTITION BY, and its column.
+struct ComputedKey {
+  const ExprAst* written;
+  std::string physical;
+};
+
 // Adds the windows from `start` on to `rel`. Functions over the same partitions and order share a
 // sort, whatever their frames are. So do totals of whole partitions, or of all rows, with functions
-// that order them.
-void ApplyWindowStages(PlannerState& st, Relation& rel, const std::vector<WindowBinding>& windows, size_t start = 0) {
+// that order them. Computed keys stay in `rel`, for other windows and for the output.
+void ApplyWindowStages(PlannerState& st, Relation& rel, const std::vector<WindowBinding>& windows, std::vector<ComputedKey>& computed, size_t start = 0) {
   struct Function {
     const WindowBinding* binding;
     bool whole = false;  // Has no order of its own, and takes the whole partition in that of others.
@@ -2934,13 +2940,21 @@ void ApplyWindowStages(PlannerState& st, Relation& rel, const std::vector<Window
     for (const auto& c : rel.columns) pre_proj.push_back(Col(c.physical));
     bool added_temp = false;
 
+    std::vector<ColumnRef> kept;
     for (const auto& pe : keys.partition_by) {
+      if (const auto known = std::ranges::find_if(computed, [&](const auto& key) { return AstStructurallyEqual(*key.written, pe, &rel.columns); });
+          known != computed.end()) {
+        part_names.push_back(known->physical);
+        continue;
+      }
       auto bv = BindExpr(st, pe, rel.columns);
       if (bv.is_untyped_null) bv = DefaultUntypedNull(st, std::move(bv), Type::Int32);
       if (detail::ExprAccess::Get(bv.expr).op == detail::Op::Column) {
         part_names.push_back(detail::ExprAccess::Get(bv.expr).name);
       } else {
         std::string tmp = st.FreshCol("__wp");
+        computed.push_back({&pe, tmp});
+        kept.push_back({"", "", tmp, tmp, tmp, bv.type, true, true, false, bv.whole});
         pre_proj.push_back(std::move(bv.expr).Alias(tmp));
         part_names.push_back(std::move(tmp));
         added_temp = true;
@@ -2962,6 +2976,7 @@ void ApplyWindowStages(PlannerState& st, Relation& rel, const std::vector<Window
       order_keys.push_back({std::move(col_name), oe.descending, oe.nulls_first});
     }
     if (added_temp) rel.query = rel.query.Select(std::move(pre_proj));
+    rel.columns.insert(rel.columns.end(), kept.begin(), kept.end());
 
     // Without partitions one function that needs a single thread would keep the others there too.
     // Those of each kind get a window, which costs one more sort. A function that only runs on ranges
@@ -4875,6 +4890,7 @@ Relation PlanSelectOnce(PlannerState& st, const SelectAst& sel, const std::vecto
   // Materialize window functions used inside IN / ANY / ALL probes before mark lowering binds them,
   // recording them in `windows` so later clauses reuse the same columns instead of recomputing.
   std::vector<WindowBinding> windows;
+  std::vector<ComputedKey> partition_keys;
   size_t materialized_windows = 0;
   auto materialize_probe_windows = [&](auto& self, ExprAst& ast, bool in_probe) -> void {
     detail::CheckStack(ast.nesting);
@@ -4889,7 +4905,7 @@ Relation PlanSelectOnce(PlannerState& st, const SelectAst& sel, const std::vecto
     if (in_probe && ast.kind == ExprKind::Call && ast.window) {
       auto bv = BindExpr(st, ast, rel.columns, nullptr, &windows);
       if (windows.size() > materialized_windows) {
-        ApplyWindowStages(st, rel, windows, materialized_windows);
+        ApplyWindowStages(st, rel, windows, partition_keys, materialized_windows);
         materialized_windows = windows.size();
       }
       std::string phys;
@@ -5138,7 +5154,12 @@ Relation PlanSelectOnce(PlannerState& st, const SelectAst& sel, const std::vecto
   }
 
   order_scope.reset();
-  ApplyWindowStages(st, rel, windows, materialized_windows);
+  ApplyWindowStages(st, rel, windows, partition_keys, materialized_windows);
+  // A condition on SELECT date_trunc('day', t) AS day, ... OVER (PARTITION BY date_trunc('day', t)) has to be one on the key. Then it can go
+  // below the window, see PushFiltersBelowGroupings.
+  for (size_t i = 0; i < items.size() && !partition_keys.empty(); ++i)
+    for (const auto& key : partition_keys)
+      if (AstStructurallyEqual(items[i].expr, *key.written, &rel.columns)) proj_exprs[i] = Col(key.physical).Alias(out_names[i]);
   if (!qualify_computed.empty()) {
     std::vector<Expr> qproj;
     qproj.reserve(rel.columns.size() + qualify_computed.size());
