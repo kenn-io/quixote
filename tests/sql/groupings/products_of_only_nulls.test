@@ -1,0 +1,47 @@
+# Sums of products where a column is NULL in every row, in some whole blocks of 512 rows, or nowhere. It stands on each side of the operator, as a
+# column and as a CASE that no row fulfils.
+statement ok
+CREATE TABLE numbers AS SELECT range AS id, range % 3 AS g, CAST(NULL AS DECIMAL(15, 2)) AS nothing, CAST(CASE WHEN range // 512 % 2 = 1 THEN range END AS DECIMAL(15, 2)) AS blocks, CAST(range * 0.5 AS DECIMAL(15, 2)) AS half FROM range(2000)
+
+query
+SELECT g, sum(nothing * half) AS a, sum(half * nothing) AS b, sum(half * (1 - nothing)) AS c, sum(nothing + half) AS d, count(nothing * half) AS n, avg(nothing) AS e FROM numbers GROUP BY g ORDER BY g
+----
+g int64  a decimal128(38, 4)  b decimal128(38, 4)  c decimal128(38, 4)  d decimal128(38, 2)  n int64  e float64
+0        NULL                 NULL                 NULL                 NULL                 0        NULL
+1        NULL                 NULL                 NULL                 NULL                 0        NULL
+2        NULL                 NULL                 NULL                 NULL                 0        NULL
+
+query
+SELECT g, sum(CASE WHEN id < 0 THEN half END * half) AS a, sum(half * CASE WHEN id < 0 THEN half END) AS b, sum(half - CASE WHEN id < 0 THEN half END) AS c, sum(CASE WHEN id < 0 THEN half END) AS d FROM numbers GROUP BY g ORDER BY g
+----
+g int64  a decimal128(38, 4)  b decimal128(38, 4)  c decimal128(38, 2)  d decimal128(38, 2)
+0        NULL                 NULL                 NULL                 NULL
+1        NULL                 NULL                 NULL                 NULL
+2        NULL                 NULL                 NULL                 NULL
+
+query
+SELECT g, sum(blocks * half) AS a, sum(half * (1 - blocks)) AS b, sum(blocks * nothing) AS c, count(blocks + half) AS n FROM numbers GROUP BY g ORDER BY g
+----
+g int64  a decimal128(38, 4)  b decimal128(38, 4)  c decimal128(38, 4)  n int64
+0        295678759.5000       -295476153.0000      NULL                 326
+1        295559847.5000       -295357590.0000      NULL                 325
+2        294095597.0000       -293893921.0000      NULL                 325
+
+# Without keys other loops compute the same. The sums by group above have to add up to these.
+query
+SELECT sum(nothing * half) AS a, sum(half * nothing) AS b, sum(half * (1 - nothing)) AS c, sum(nothing) AS d, sum(CASE WHEN id < 0 THEN half END * half) AS e, sum(blocks * half) AS f, sum(half * (1 - blocks)) AS h FROM numbers
+----
+a decimal128(38, 4)  b decimal128(38, 4)  c decimal128(38, 4)  d decimal128(38, 2)  e decimal128(38, 4)  f decimal128(38, 4)  h decimal128(38, 4)
+NULL                 NULL                 NULL                 NULL                 NULL                 885334204.0000       -884727664.0000
+
+query
+SELECT sum(half * nothing) AS a FROM numbers WHERE id > 100
+----
+a decimal128(38, 4)
+NULL
+
+query
+SELECT CAST(sum(CAST(nothing AS BIGINT)) AS BIGINT) AS a, avg(CAST(nothing AS BIGINT)) AS b, CAST(sum(CAST(blocks AS BIGINT)) AS BIGINT) AS c, avg(CAST(blocks AS BIGINT)) AS d, CAST(sum(CAST(blocks AS SMALLINT)) AS BIGINT) AS e, count(blocks) AS n FROM numbers
+----
+a int64  b float64  c int64  d float64           e int64  n int64
+NULL     NULL       1213080  1242.9098360655737  1213080  976
