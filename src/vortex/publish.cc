@@ -36,8 +36,15 @@ std::string MakeStageDir(const std::string& target, bool overwrite) {
 }
 }  // namespace
 
+TemporaryPath::TemporaryPath(const std::string& target, bool overwrite, std::string stage_dir, bool owns_dir)
+    : target_(target), overwrite_(overwrite) {
+  Init(std::move(stage_dir), owns_dir);
+}
+
 TemporaryPath::TemporaryPath(const std::string& target, bool overwrite)
-    : TemporaryPath(target, overwrite, MakeStageDir(target, overwrite)) {}
+    : target_(target), overwrite_(overwrite) {
+  Init(MakeStageDir(target_, overwrite_), true);
+}
 
 TemporaryPath TemporaryPath::OpenStaged(const std::string& target, bool overwrite, std::string stage_dir) {
   if (target.empty() || target.find('\0') != std::string::npos)
@@ -45,18 +52,18 @@ TemporaryPath TemporaryPath::OpenStaged(const std::string& target, bool overwrit
   struct stat info;
   if (!overwrite && ::stat(target.c_str(), &info) == 0)
     throw FileError(std::errc::file_exists, "Vortex output already exists", target);
-  return TemporaryPath(target, overwrite, std::move(stage_dir));
+  return TemporaryPath(target, overwrite, std::move(stage_dir), false);
 }
 
-TemporaryPath::TemporaryPath(const std::string& target, bool overwrite, std::string stage_dir)
-    : target_(target), stage_dir_(std::move(stage_dir)), overwrite_(overwrite) {
+void TemporaryPath::Init(std::string stage_dir, bool owns_dir) {
+  stage_dir_ = std::move(stage_dir);
   // Stage inside an owner-only (0700) sibling directory and hold open fds to
   // both the directory and the 0600 file so another OS user cannot substitute
   // the path between creation, Vortex's open, and atomic publication. Publish
   // then gives the complete file its permissions.
-  bool owned_dir = false;
+  bool owned_dir = owns_dir;
   bool created_file = false;
-  auto cleanup_ctor = [&]() noexcept {
+  auto cleanup = [&]() noexcept {
     if (file_fd_ >= 0) ::close(std::exchange(file_fd_, -1));
     if (dir_fd_ >= 0) {
       if (created_file) ::unlinkat(dir_fd_, kStagedFileName, 0);
@@ -65,54 +72,41 @@ TemporaryPath::TemporaryPath(const std::string& target, bool overwrite, std::str
     if (owned_dir && !stage_dir_.empty()) ::rmdir(stage_dir_.c_str());
     stage_dir_.clear();
   };
-  dir_fd_ = ::open(stage_dir_.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
-  if (dir_fd_ < 0) {
-    const int error = errno;
-    cleanup_ctor();
-    Fail(target_, error);
-  }
-  struct stat dir_st{};
-  if (::fstat(dir_fd_, &dir_st) != 0) {
-    const int error = errno;
-    cleanup_ctor();
-    Fail(target_, error);
-  }
-  if (!S_ISDIR(dir_st.st_mode) || !IsOurs(dir_st)) {
-    cleanup_ctor();
-    throw EngineError(ErrorCode::IO, "Vortex staging directory permissions changed for '" + target_ + "'");
-  }
-  owned_dir = true;
-  file_fd_ = ::openat(dir_fd_, kStagedFileName, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0666);
-  if (file_fd_ < 0) {
-    const int error = errno;
-    cleanup_ctor();
-    Fail(target_, error);
-  }
-  created_file = true;
-  struct stat file_st{};
-  const auto look = [&] { return ::fstat(file_fd_, &file_st) == 0; };
-  bool known = look();
-  usual_mode_ = file_st.st_mode & 0777;  // That of a new file of this user.
-  if (known && usual_mode_ != 0600) {
-    (void)::fchmod(file_fd_, 0600);
-    known = look();
-  }
-  if (!known) {
-    const int error = errno;
-    cleanup_ctor();
-    Fail(target_, error);
-  }
-  if (!S_ISREG(file_st.st_mode) || !IsOurs(file_st)) {
-    cleanup_ctor();
-    throw EngineError(ErrorCode::IO, "Vortex temporary file permissions changed for '" + target_ + "'");
-  }
-  stage_dev_ = file_st.st_dev;
-  stage_ino_ = file_st.st_ino;
+  try {
+    dir_fd_ = ::open(stage_dir_.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+    if (dir_fd_ < 0) Fail(target_);
+    struct stat dir_st{};
+    if (::fstat(dir_fd_, &dir_st) != 0) Fail(target_);
+    if (!S_ISDIR(dir_st.st_mode) || !IsOurs(dir_st)) {
+      throw EngineError(ErrorCode::IO, "Vortex staging directory permissions changed for '" + target_ + "'");
+    }
+    owned_dir = true;
+    file_fd_ = ::openat(dir_fd_, kStagedFileName, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0666);
+    if (file_fd_ < 0) Fail(target_);
+    created_file = true;
+    struct stat file_st{};
+    const auto look = [&] { return ::fstat(file_fd_, &file_st) == 0; };
+    bool known = look();
+    usual_mode_ = file_st.st_mode & 0777;  // That of a new file of this user.
+    if (known && usual_mode_ != 0600) {
+      (void)::fchmod(file_fd_, 0600);
+      known = look();
+    }
+    if (!known) Fail(target_);
+    if (!S_ISREG(file_st.st_mode) || !IsOurs(file_st)) {
+      throw EngineError(ErrorCode::IO, "Vortex temporary file permissions changed for '" + target_ + "'");
+    }
+    stage_dev_ = file_st.st_dev;
+    stage_ino_ = file_st.st_ino;
 #if defined(__APPLE__)
-  write_path_ = "/dev/fd/" + std::to_string(file_fd_);
+    write_path_ = "/dev/fd/" + std::to_string(file_fd_);
 #else
-  write_path_ = "/proc/self/fd/" + std::to_string(file_fd_);
+    write_path_ = "/proc/self/fd/" + std::to_string(file_fd_);
 #endif
+  } catch (...) {
+    cleanup();
+    throw;
+  }
 }
 
 TemporaryPath::~TemporaryPath() {

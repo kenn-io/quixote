@@ -1067,7 +1067,7 @@ void TheFootersTogetherDecideAsEach(const std::string& dir) {
     const auto query = session.Sql("SELECT count(*) AS n FROM t WHERE " + condition);
     const auto& data = quixote::detail::QueryAccess::Data(query);
     const auto& bottom = [&]() -> const auto& {
-      const auto* stage = data.plan.get();
+      const auto* stage = data.Plan().get();
       while (stage->upstream) stage = stage->upstream.get();
       return *stage;
     }();

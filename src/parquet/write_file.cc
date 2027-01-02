@@ -76,11 +76,12 @@ class LocalWriteFile final : public WriteFile {
     const auto target = win32::Widen(path_);
     const DWORD renamed = Rename(target);
     const auto file = std::exchange(file_, INVALID_HANDLE_VALUE);
-    if (!CloseHandle(file)) FileFailed(path_);
     if (renamed == ERROR_SUCCESS) {
       temporary_.clear();
+      (void)CloseHandle(file);
       return;
     }
+    if (!CloseHandle(file)) FileFailed(path_);
     if (renamed != ERROR_INVALID_PARAMETER && renamed != ERROR_NOT_SUPPORTED && renamed != ERROR_INVALID_FUNCTION)
       FileFailed(path_, renamed);
     // Volumes without POSIX renames. Without MOVEFILE_REPLACE_EXISTING the move fails if

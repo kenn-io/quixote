@@ -2712,6 +2712,18 @@ BoundPlan BindFilter(const BoundPlan& input, std::span<const Expr> predicates) {
   return plan;
 }
 
+FilterStep PrepareFilterStep(const std::shared_ptr<const BoundPlan>& input, std::span<const Expr> predicates) {
+  auto base = NeedsStage(*input) ? std::make_shared<BoundPlan>(StageInput(*input)) : input;
+  std::vector<std::shared_ptr<const BoundExpr>> bound;
+  bound.reserve(predicates.size());
+  for (const auto& predicate : predicates) {
+    auto binding = Bind(ExprAccess::Get(predicate), *base, false);
+    if (binding.field.type != Type::Boolean) throw EngineError(ErrorCode::Type, "filter requires a boolean expression");
+    bound.push_back(std::move(binding.expr));
+  }
+  return {std::move(base), std::move(bound)};
+}
+
 namespace {
 // Which aggregates that are bound in a way of their own are in some expressions, found in one walk.
 struct SpecialAggregates {

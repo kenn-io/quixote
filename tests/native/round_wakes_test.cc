@@ -198,7 +198,7 @@ void WorkBetweenRoundsIsTold() {
   f.session.RegisterQuery("one", QueryAccess::Make(f.session, std::make_shared<Input>(one)));
   const auto sql = f.session.Sql("WITH RECURSIVE s(k) AS (SELECT n FROM one UNION ALL SELECT k + n FROM s JOIN one ON n <= k WHERE k < " + std::to_string(kRounds) + ") SELECT k FROM s");
   auto plan = std::make_shared<IteratePlan>(*QueryAccess::Data(sql).input->iterate);
-  plan->round.root = {plan->step->input, plan->step->plan};
+  plan->round.root = {plan->step->input, plan->step->Plan()};
   const auto seed = std::make_shared<OutputState>(), output = std::make_shared<OutputState>();
   seed->internal_sink = output->internal_sink = true;
   seed->PushBatch(FixtureBatch(one->fields, {{1}}));

@@ -77,11 +77,17 @@ class ErrorSlot {
 
 SessionHandle NewSession();
 
-// Vortex 0.93 never fully frees a session that has run a scan (about 90 KB
-// each), so plans and writers share one session. Sessions cache footers by
-// path: when a path seen before now names a different file (device, inode,
-// size, modification or change time), later callers get a fresh session, as
-// they do after 4096 distinct paths. Holders of a previous session keep it alive.
+// Vortex has no executor threads of its own and drives queued tasks while
+// waiting on FFI calls. Runs a lightweight failing FFI call to pump pending
+// tasks (such as aborted sinks or pruned scan cleanups).
+void RunVortexTasks(const vx_session* session) noexcept;
+
+// Plans and writers share a Vortex session so repeated scans reuse cached
+// footers without rebuilding session state on every call. Sessions cache
+// footers by path: when a path seen before now names a different file (device,
+// inode, size, modification or change time), or after enough distinct paths,
+// later callers get a fresh session and the old one is released once active
+// scans drop their handles.
 std::shared_ptr<const SessionHandle> SharedSession(std::span<const std::string> paths);
 
 // Vortex reads every path as a glob pattern. Returns the absolute, normalized

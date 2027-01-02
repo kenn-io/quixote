@@ -5,6 +5,7 @@
 #include "stack_guard.h"
 #include "string_ops_view.h"
 #include "table_input.h"
+#include "temporal.h"
 #include "text_hash.h"
 #include "utf8.h"
 #include "vendor/arrow/bit_util.h"
@@ -285,6 +286,55 @@ void ValidateRequired(const Field& f, const Column& c, uint64_t first, uint64_t 
   children(begin, end);
 }
 
+bool HasTime(const Type& type) {
+  if (type.is_time()) return true;
+  if (!type.is_nested()) return false;
+  for (const auto& child : type.fields())
+    if (HasTime(child.type)) return true;
+  return false;
+}
+
+// Validate TIME values only on ranges visible through every ancestor and non-null at the leaf.
+void ValidateTimes(const Field& f, const Column& c, uint64_t first, uint64_t count) {
+  if (!count || !HasTime(f.type)) return;
+  const auto start = c.offset + first, end = start + count;
+  if (f.type.is_time()) {
+    const auto day = static_cast<uint64_t>(TicksPerDay(f.type));
+    const auto* raw = c.values.data();
+    const auto* bits = c.validity.size() ? reinterpret_cast<const uint8_t*>(c.validity.data()) : nullptr;
+    auto check = [&]<class Word>() {
+      bool fit = true;
+      for (auto row = start; row < end; ++row) {
+        if (bits && !bits::GetBit(bits, row)) continue;
+        Word value;
+        std::memcpy(&value, raw + row * sizeof(Word), sizeof(Word));
+        fit &= static_cast<uint64_t>(int64_t{value}) < day;
+      }
+      if (!fit) throw EngineError(ErrorCode::Invalid, "TIME values must be within a day");
+    };
+    if (f.type.id() == TypeId::kTime32) check.template operator()<int32_t>();
+    else check.template operator()<int64_t>();
+    return;
+  }
+  auto children = [&](uint64_t begin, uint64_t stop) {
+    if (!c.children || begin == stop) return;
+    if (f.type.has_list_offsets()) {
+      const auto lo = StringOffset(c, begin), hi = StringOffset(c, stop);
+      ValidateTimes(f.type.fields().front(), c.children->columns.front(), lo, hi - lo);
+    } else {
+      for (size_t i = 0; i < f.type.fields().size(); ++i)
+        ValidateTimes(f.type.fields()[i], c.children->columns[i], begin, stop - begin);
+    }
+  };
+  uint64_t begin = start;
+  if (c.validity.size()) for (auto row = start; row < end; ++row) {
+    if ((uint8_t(c.validity.data()[row / 8]) & (1u << (row % 8))) != 0) continue;
+    children(begin, row);
+    begin = row + 1;
+  }
+  children(begin, end);
+}
+
 // Resolve the buffer and offset width once per column. Foreign offsets may
 // be unaligned, and only the selected slice (including its end) is readable.
 int64_t ValidateOffsets(const Column& column, uint64_t end, bool list) {
@@ -379,7 +429,10 @@ void ValidateColumn(const Field& field, uint64_t rows, const Column& column, boo
       (column.validity.size() != 0 && column.validity.size() < bitmap_size)) {
     throw EngineError(ErrorCode::Invalid, "column buffers are shorter than their row range");
   }
-  if (check_nulls) ValidateRequired(field, column, 0, rows);
+  if (check_nulls) {
+    ValidateRequired(field, column, 0, rows);
+    ValidateTimes(field, column, 0, rows);
+  }
 }
 
 std::shared_ptr<NestedColumns> AllocateChildren(const std::shared_ptr<QueryBudget>& budget,

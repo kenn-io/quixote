@@ -136,7 +136,7 @@ std::vector<Cell> Run(const std::shared_ptr<PagedScan>& source, uint64_t limit =
   output->internal_sink = consumer == Consumer::Stage || consumer == Consumer::AnyOrder;
   output->ordered_output = consumer != Consumer::AnyOrder;
   output->rows_stay = consumer == Consumer::Keeps;
-  auto body = MakePipeline(data.input, data.plan, output, false, contexts, limit).invoke;
+  auto body = MakePipeline(data.input, data.Plan(), output, false, contexts, limit).invoke;
   std::vector<Cell> received;
   auto query = RuntimeAccess::Start(session, [&, body = std::move(body)](QueryState& state, size_t index) {
     auto result = body(state, index);

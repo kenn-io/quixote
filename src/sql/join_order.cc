@@ -65,8 +65,8 @@ std::pair<Expr, Expr> LookUpKeys(const std::vector<ColumnRef>& left_cols, Expr l
 
 bool CanSafelyPushFilterOntoLeaf(const Query& query) {
   const auto& data = detail::QueryAccess::Data(query);
-  if (!data.plan) return false;
-  const auto& plan = *data.plan;
+  if (!data.filter && !data.plan) return false;
+  const auto& plan = *data.Plan();
   // BindFilter stages a new downstream stage above aggregate/limit/sort/single_row plans,
   // so existing computations always finish before the new filter executes.
   if (plan.aggregate || plan.row_limit || !plan.order.empty() || plan.single_row) {
@@ -145,7 +145,7 @@ bool MayOverflow(const detail::JoinChild& part, std::unordered_set<const detail:
 bool MayOverflow(const Query& query) {
   const auto& data = detail::QueryAccess::Data(query);
   std::unordered_set<const detail::Input*> seen;
-  return MayOverflow({data.input, data.plan}, seen);
+  return MayOverflow({data.input, data.Plan()}, seen);
 }
 bool MayOverflow(const std::vector<ColumnRef>& cols, const Expr& expr) {
   return MayOverflow(detail::BindSelect(detail::BindInput(ColumnsFor(cols, expr)), {expr}).values);
@@ -177,7 +177,7 @@ bool CanFailInside(const detail::JoinChild& part, std::unordered_set<const detai
 bool CanFailInside(const Query& query) {
   const auto& data = detail::QueryAccess::Data(query);
   std::unordered_set<const detail::Input*> seen;
-  return CanFailInside({data.input, data.plan}, seen);
+  return CanFailInside({data.input, data.Plan()}, seen);
 }
 
 JoinFreedom FreedomOf(PlannerState& st, const std::vector<MultiLeafPred>& multi, const std::vector<ExprAst>& with_subqueries,
@@ -957,7 +957,7 @@ Relation OrderAndExecuteInnerJoins(PlannerState& st,
     // A streaming limit can disable shared materialization. Only reuse
     // non-throwing filters and projections on repeatable inputs.
     const auto& data = detail::QueryAccess::Data(leaves[leaf_idx].query);
-    const auto& plan = *data.plan;
+    const auto& plan = data.StageShape();
     node.repeatable = leaf_filter_safe[leaf_idx] && (data.input->table || data.input->scan) &&
                       !plan.upstream && !plan.aggregate && !plan.ExtendsRows() && !plan.row_limit &&
                       !plan.single_row && plan.order.empty();

@@ -705,6 +705,7 @@ std::optional<std::pair<int64_t, int64_t>> IntegerBounds(const std::optional<std
     high = static_cast<uint32_t>(high);
   }
   if (low > high) return {};
+  if (type.is_time() && (low < 0 || high >= TicksPerDay(type))) return {};
   return std::pair{low, high};
 }
 }  // namespace
@@ -753,6 +754,7 @@ std::optional<std::pair<Int128, Int128>> ExtremeNumbers(const ColumnRange& stats
     const auto limit = Int128{1} << (type.is_unsigned_integer() ? bits : bits - 1);
     if (high >= limit || low < (type.is_unsigned_integer() ? Int128{0} : -limit)) return {};
   }
+  if (type.is_time() && (low < 0 || high >= TicksPerDay(type))) return {};
   return std::pair{low, high};
 }
 

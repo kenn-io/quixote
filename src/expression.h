@@ -675,6 +675,11 @@ BoundPlan BindInput(const Schema& schema);
 bool ContainsReduction(const ExprNode& node);
 BoundPlan BindFilter(const BoundPlan& input, std::span<const Expr> predicates);
 inline BoundPlan BindFilter(const BoundPlan& input, const Expr& predicate) { return BindFilter(input, std::span(&predicate, 1)); }
+struct FilterStep {
+  std::shared_ptr<const BoundPlan> base;
+  std::vector<std::shared_ptr<const BoundExpr>> bound;
+};
+FilterStep PrepareFilterStep(const std::shared_ptr<const BoundPlan>& input, std::span<const Expr> predicates);
 BoundPlan BindSelect(const BoundPlan& input, const std::vector<Expr>& expressions);
 // Whether a cast of SQL writes a list, a struct or a map as a text, also one inside of another value.
 bool CastWritesNested(const Type& from, const Type& to);

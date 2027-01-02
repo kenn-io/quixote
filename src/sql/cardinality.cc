@@ -1137,7 +1137,7 @@ QueryStats EstimateInput(const Input& input, const std::optional<detail::ScanFil
     // Nothing tells the number of rounds. This is the seed and one round over as many rows.
     const auto& recursion = *input.iterate;
     const QueryStats seed = EstimatePlan(*recursion.seed.input, *recursion.seed.plan, {}, memo);
-    const QueryStats step = EstimatePlan(*recursion.step->input, *recursion.step->plan, {}, memo);
+    const QueryStats step = EstimatePlan(*recursion.step->input, *recursion.step->Plan(), {}, memo);
     stats.rows = seed.rows + step.rows;
     stats.base_rows = seed.base_rows + step.base_rows;
     memo.compound_inputs.insert_or_assign(&input, Estimate{stats, std::move(wanted)});
@@ -1459,7 +1459,8 @@ JoinCardEstimate EstimateEquiJoinCardinality(
 
 QueryStats EstimateQueryStats(const Query& query, std::span<const std::string> columns, bool look, FileLooks* files) {
   const auto& data = detail::QueryAccess::Data(query);
-  const auto& fields = data.plan->schema.fields;
+  const auto& plan = *data.Plan();
+  const auto& fields = plan.schema.fields;
   Columns wanted;
   for (const auto& name : columns)
     if (const auto field = std::ranges::find(fields, name, &Field::name); field != fields.end())
@@ -1467,7 +1468,7 @@ QueryStats EstimateQueryStats(const Query& query, std::span<const std::string> c
   EstimateMemo memo;
   memo.look = look;
   memo.files = files;
-  return EstimatePlan(*data.input, *data.plan, std::move(wanted), memo);
+  return EstimatePlan(*data.input, plan, std::move(wanted), memo);
 }
 
 std::atomic<uint64_t>& RowsWorthAFileLook() {

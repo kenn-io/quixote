@@ -21,7 +21,8 @@ class TemporaryPath {
   static TemporaryPath OpenStaged(const std::string& target, bool overwrite, std::string stage_dir);
 
  private:
-  TemporaryPath(const std::string& target, bool overwrite, std::string stage_dir);
+  TemporaryPath(const std::string& target, bool overwrite, std::string stage_dir, bool owns_dir);
+  void Init(std::string stage_dir, bool owns_dir);
   std::string target_, stage_dir_, write_path_;
   int dir_fd_ = -1, file_fd_ = -1;
   dev_t stage_dev_ = 0;

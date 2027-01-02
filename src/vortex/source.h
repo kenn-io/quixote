@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #pragma once
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -10,6 +11,7 @@
 
 namespace quixote::detail::vortex {
 class ArrowFilter;
+struct MappedFile;
 
 // One local Vortex file: its columns and exact row count, read at open.
 class FileSource {
@@ -32,9 +34,13 @@ class FileSource {
   uint64_t rows() const noexcept { return rows_; }
   const std::string& path() const noexcept { return path_; }
   const vx_data_source* get() const noexcept { return source_.get(); }
+  const std::shared_ptr<const MappedFile>& mapping() const noexcept { return mapping_; }
 
  private:
-  FileSource(DataSourceHandle source, std::string path, std::vector<Column> columns, uint64_t rows);
+  FileSource(std::shared_ptr<const MappedFile> mapping, DataSourceHandle source, std::string path,
+             std::vector<Column> columns, uint64_t rows);
+  // Declared before source_ so vx_data_source_free runs before unmapping.
+  std::shared_ptr<const MappedFile> mapping_;
   DataSourceHandle source_;
   std::string path_;
   std::vector<Column> columns_;
@@ -61,6 +67,7 @@ class RangeReader {
   std::optional<Batch> Next(uint64_t max_converted_bytes = UINT64_MAX, ArrowFilter* strings = nullptr);
 
  private:
+  std::shared_ptr<const MappedFile> mapping_;
   std::string path_;
   ArrowArrayStream stream_{};
   ArrowSchema schema_{};
