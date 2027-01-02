@@ -3064,8 +3064,11 @@ size_t ComputedUses(const ExprNode& node, const BoundPlan& input) {
   return uses;
 }
 // How often the first part of a node is planned. A BETWEEN of lists or structs compares it with both ends, and a symmetric one twice. Nobody
-// knows the types yet, but others are not nested so deep that it matters.
-int TimesRead(const ExprNode& node) { return !node.left ? 0 : node.op != Op::Between ? 1 : node.value ? 4 : 2; }
+// knows the types yet, but the result of another BETWEEN is none of these. Other parts are not nested so deep that it matters.
+int TimesRead(const ExprNode& node) {
+  if (!node.left) return 0;
+  return node.op != Op::Between || node.left->op == Op::Between ? 1 : node.value ? 4 : 2;
+}
 // Whether the expressions have at most `most` nodes as trees. Nearly every call of the API asks this about a few nodes, so it takes no memory.
 // It also says no if it would have to remember more nodes than have room here.
 bool FewNodes(std::initializer_list<std::span<const Expr>> lists, size_t most) {

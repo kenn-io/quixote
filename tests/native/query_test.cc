@@ -3261,7 +3261,11 @@ void ExpressionsThatRepeatTheirPartsAreRefused() {
   CHECK(refuses([&] { return rows.Select({nested(40).Alias("n")}); }));
   // Each of these fits alone, and the sum of them does not.
   CHECK(rows.Select({nested(5).Alias("n")}).Collect().num_rows() == 2);
-  CHECK(refuses([&] { return rows.Select({doubled(5, nested(5)).Alias("n")}); }));
+  CHECK(refuses([&] { return rows.Select({doubled(4, nested(5)).Alias("n")}); }));
+  // What a BETWEEN gives is no list. So a long row of them, each about the one before, repeats nothing.
+  Expr chain = n.Greater(Lit(int64_t{3}));
+  for (int i = 0; i < 40; ++i) chain = quixote::detail::ExprAccess::Between(chain, Lit(false), Lit(true));
+  CHECK(rows.Filter(chain).Collect().num_rows() == 2);
 
   // An expression that is only long stays allowed, also if it uses some of its parts several times, and a short one that uses a part often.
   CHECK(Values(rows.Select({Greatest(std::vector(150, n.Add(n))).Alias("most")}).Collect(), 0) == (std::vector<Cell>{6, 8}));
