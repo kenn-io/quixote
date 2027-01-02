@@ -32,6 +32,10 @@ def struct(**fields):
     ("SELECT $1 IN (SELECT $2) AS a, upper($2) AS b", pa.string()),
     ("SELECT x, upper($2) AS b FROM (SELECT $1 AS x UNION ALL SELECT $2) q", pa.string()),
     ("SELECT x, upper($2) AS b FROM (SELECT $1 AS x) l JOIN (SELECT $2 AS x) r USING (x)", pa.string()),
+    ("SELECT x FROM (SELECT $1 AS x) l SEMI JOIN (SELECT $2 AS x) r USING (x) WHERE upper($2) IS NULL", pa.string()),
+    ("SELECT x FROM (SELECT $1 AS x) l ANTI JOIN (SELECT $2 AS x) r USING (x) WHERE upper($2) IS NULL", pa.string()),
+    # hex takes more than texts. They are only its first choice.
+    ("SELECT coalesce($1, $2) AS a, hex($1) AS b", pa.string()),
 ])
 def test_what_is_known_of_one_parameter_decides_the_other(cursor, sql, kind):
     assert cursor.adbc_prepare(sql).types == [kind, kind]
@@ -43,6 +47,15 @@ def test_a_value_and_the_list_it_is_looked_up_in(cursor):
     for first in ("$1 = ANY($2)", "$1 = ANY(coalesce($2, []))", "list_contains($2, $1)"):
         types = cursor.adbc_prepare(f"SELECT {first} AS a, $2 = ['x'] AS b").types
         assert types == [pa.string(), pa.list_(pa.field("item", pa.string()))], first
+    sql = "SELECT $1 = ANY($2) AS a, hex($1) AS b"
+    assert cursor.adbc_prepare(sql).types == [pa.string(), pa.list_(pa.field("item", pa.string()))]
+    cursor.execute(sql, ("x", None))
+    assert cursor.fetchall() == [(False, "78")]
+
+
+def test_a_path_that_is_not_known_yet(cursor):
+    """The statement cannot be planned without the file, but the other two parameters have their types."""
+    assert cursor.adbc_prepare("SELECT coalesce($1, $2) AS a, upper($1) AS b FROM read_parquet($3)").types == [pa.string()] * 3
 
 
 def test_a_chain_of_parameters(cursor):
@@ -72,6 +85,17 @@ def test_two_places_of_one_parameter_in_both_orders(cursor, first, second, kind,
         assert cursor.adbc_prepare(sql).types == [kind], sql
         cursor.execute(sql, (None,))
         assert cursor.fetchall() == [tuple(want)], sql
+
+
+def test_two_parameters_that_each_have_two_places(cursor):
+    """Neither works without the other."""
+    places = "coalesce({0}, {{'a': 1, 'b': NULL}}) AS a{1}, coalesce({0}, {{'a': 2.5::DOUBLE, 'b': 'x'}}) AS b{1}"
+    kind = struct(a=pa.float64(), b=pa.string())
+    for more, kinds in ((places.format("$2", 2), [kind, kind]), ("coalesce($2, $3) AS a2, upper($2) AS b2", [kind, pa.string(), pa.string()])):
+        sql = f"SELECT {places.format('$1', 1)}, {more}"
+        assert cursor.adbc_prepare(sql).types == kinds, sql
+        cursor.execute(sql, (None,) * len(kinds))
+        assert cursor.fetchall()[0][:2] == ({"a": 1.0, "b": None}, {"a": 2.5, "b": "x"}), sql
 
 
 def test_places_that_take_no_common_type_are_refused(cursor):
