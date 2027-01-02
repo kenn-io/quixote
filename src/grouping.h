@@ -152,6 +152,7 @@ NumericPartitionTestHooks& NumericPartitionHooks();
 struct PrepareMergeTestHooks {
   std::atomic<size_t> serial_headroom_spills{0};
   std::atomic<size_t> parallel_headroom_spills{0};
+  std::atomic<size_t> tables{0};  // How many contexts had groups, in the last merge.
 };
 PrepareMergeTestHooks& PrepareMergeHooks();
 // Counts the frames of groups that other contexts than the first one have written to disk.
@@ -686,6 +687,10 @@ struct GroupContext {
   // batch: one bit and a small count for each, where the ordinary form has a
   // full entry. Read by other contexts under the pipeline's lock, like `settled`.
   bool bitmap = false;
+  bool takes_part = false;  // Whether this context has begun a table. See Pipeline::MayGroup.
+  // See Pipeline::ExpectTable: the rows that it has grouped, its groups and their bytes, and how many keys there seem to be in all.
+  uint64_t grouped_rows = 0, table_groups = 0, table_bytes = 0;
+  double keys = 0;
 
   void Init(std::pmr::memory_resource* resource, const BoundPlan& plan) {
     state.emplace(resource, plan, &key_storage.emplace(resource));

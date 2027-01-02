@@ -178,6 +178,9 @@ class GroupCensus {
 // How many groups `rows` rows have, if `seen` of them have `groups`. Of n keys that are all as likely, k rows meet about
 // n * (1 - exp(-k / n)). In another order of the keys the number can be far off, so it may only decide about speed.
 double ExpectedGroups(double groups, double seen, double rows);
+// The two steps of that: how many keys there are, which is infinite if none came twice, and how many of them so many rows have.
+double ExpectedKeys(double groups, double seen);
+double GroupsOfKeys(double keys, double rows);
 
 // High-cardinality hash-partitioned grouping state.
 //
@@ -322,6 +325,8 @@ class RadixGroupState {
   // If `groups_stay`, the groups of all partitions are in memory in the end, and
   // not only those that a limit keeps.
   void Defer(std::optional<uint64_t> input_rows = {}, uint64_t cheap_bytes = 0, bool groups_stay = false);
+  // What one context takes for the rows that it has not handed on yet, if each partition gets some.
+  uint64_t StagingBytes() const { return num_partitions_ * (chunk_rows_ * layout_.row_stride + (layout_.text_offsets.empty() ? 0 : 4096)); }
   bool Deferring() const { return deferring_.load(std::memory_order_relaxed); }
   // What so many rows take while they wait after Defer, or nothing if rows of this plan do not wait.
   // `text` is the average of their keys.

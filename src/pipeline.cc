@@ -990,6 +990,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       groups_[i].Init(table_memory, *plan_);
       if (spill_ && bounded_input_groups_) spill_->next_growth[i] = OwnTableGrowth(i);
     }
+    BeginWithFewTables();
     if (has_distinct_) {
       std::pmr::memory_resource* table_memory = resource_.get();
       if (spill_) table_memory = &spill_->memory;
@@ -1265,6 +1266,82 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     return (expected - groups) * static_cast<double>(groups_.size() * GroupRowBytes()) <= static_cast<double>(GroupHeadroom()) / 4;
   }
 
+  // With little memory not all contexts group at once. Each has a table of its own, and if the keys are not in order, each table gets
+  // most groups. So one begins. After a step it shows how often keys repeat, and that tells how large the tables become. If there is room
+  // for twice as many tables, as many others join, and so on. At the end of the input nobody waits. Sets of
+  // distinct values ask for their room themselves. All of this is under the lock.
+  bool WithFewTables() const { return may_group_ < groups_.size(); }
+  void BeginWithFewTables() {
+    if (groups_.size() < 2 || groups_.size() >= UINT16_MAX || has_distinct_) return;
+    // A step can start a group with each row. Later ones can bring several times as many, and a table that is full has to move.
+    const auto rows = ReadAheadSettings().step_rows.load(std::memory_order_relaxed);
+    // A text has 32 bytes here, and an entry in a pool and a place in the lookup of that.
+    const auto texts = static_cast<uint64_t>(std::ranges::count_if(plan_->keys, [](const auto& e) { return InternedGroupKey(e->type); }));
+    if (budget_->state()->limit / groups_.size() >= 8 * rows * (GroupRowBytes() + 56 * texts)) return;
+    may_group_ = 1;
+    if (spill_ && bounded_input_groups_) std::ranges::fill(spill_->next_growth, 0);
+  }
+  bool MayGroup(size_t index) {
+    if (!WithFewTables() || eof_ || finished_inputs_ || groups_[index].takes_part) return true;
+    if (grouping_ >= may_group_) return false;
+    ++grouping_;
+    if (spill_ && bounded_input_groups_ && !radix_) spill_->next_growth[index] = OwnTableGrowth(index);
+    return groups_[index].takes_part = true;
+  }
+  // After a step of a context that had so many rows: how many keys there are, going by how many rows had a group already.
+  void ExpectTable(size_t index, uint64_t rows) {
+    auto& group = groups_[index];
+    group.grouped_rows += rows;
+    if (!group.state || !group.state->size()) return;
+    const auto groups = static_cast<double>(group.state->size());
+    group.keys = ExpectedKeys(groups, std::max(groups, static_cast<double>(group.grouped_rows)));
+    group.table_groups = group.state->size();
+    group.table_bytes = group.state->FilledBytes();
+  }
+  // Whether so many contexts can each have a table, if they share the rows that are left. If each key comes once, more tables take no
+  // more than one. If all keys come often, each table has all of them.
+  bool TablesFit(size_t tables) const {
+    double keys = 0;
+    uint64_t rows = 0, groups = 0, bytes = 0;
+    for (const auto& group : groups_) {
+      // The rows of one context can repeat by chance where others find new keys. So the largest number counts.
+      keys = std::max(keys, group.keys);
+      rows += group.grouped_rows;
+      bytes += group.table_bytes;
+      groups += group.table_groups;
+    }
+    if (!groups) return false;
+    const auto all = static_cast<double>(input_rows_known_ ? std::max(rows, input_rows_) : 8 * rows), n = static_cast<double>(tables);
+    // A table that is full gets twice the room, and stands beside that until all groups have moved. And each context has arrays for
+    // the rows of a step.
+    const auto needed = 4 * n * GroupsOfKeys(keys, all / n) * static_cast<double>(bytes) / static_cast<double>(groups);
+    return needed <= static_cast<double>(GroupHeadroom() + bytes);
+  }
+  // Whether others that wait may group now.
+  bool LetMoreGroup() {
+    size_t fit = groups_.size();
+    if (radix_ && !eof_) {
+      // In partitions each group is there once, but each context has a chunk of rows for each partition, and as many wait there.
+      fit = std::min<uint64_t>(grouping_ + GroupHeadroom() / 4 / (2 * radix_->StagingBytes()), fit);
+    } else if (!eof_) {
+      // Twice as many at a time, so that the new ones can say what they find. If the keys come in turn, such as a row for each device
+      // every minute, the first context can meet the same few of them again and again. But if each has come several times, it knows.
+      const auto sure = std::ranges::all_of(groups_, [](const auto& group) { return group.table_groups <= group.grouped_rows / 8; });
+      if (!sure) fit = std::min<size_t>(2 * may_group_, fit);
+      while (fit > may_group_ && !TablesFit(fit)) fit /= 2;
+    }
+    if (fit <= may_group_) return false;
+    may_group_ = static_cast<uint16_t>(fit);
+    return true;
+  }
+  // With little memory the partitions begin early. But to group rows in them takes several times as long as in tables that hold few
+  // groups. So they wait as long as enough tables fit, or one if it is that small.
+  bool FewTablesPay() const {
+    if (may_group_ == UINT16_MAX) return false;
+    const auto keys = std::ranges::max_element(groups_, {}, &GroupContext::keys)->keys;
+    return TablesFit(keys <= 32768 ? 1 : std::max<size_t>(2, groups_.size() / 4));
+  }
+
   // Adds the new groups of this context to the census. Returns whether there are so many that the partitions should not
   // wait for a context to reach its limit. Call it without the lock: it hashes the groups.
   bool CountGroups(std::size_t index, uint64_t rows) {
@@ -1446,6 +1523,11 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       if (spillable && spill_->coordinating) return InvokeResult::Waiting;
       if (TakeWaiting(DrainOrdered())) turn_moved = true;
       if (texts_ && texts_->alone && !texts_->own[index].alone && LeaveMemory(index)) wake_after_lock = true;
+      // To merge the tables or to write them to disk, all contexts have to come, also those that still wait for a table of their own.
+      if (eof_ && WithFewTables()) {
+        may_group_ = static_cast<uint16_t>(groups_.size());
+        wake_after_lock = true;
+      }
       if (spillable && !finished_) {
         // A batch already in flight when partitioning starts still goes into
         // its local table. Both sources are flushed after all batches settle.
@@ -1663,6 +1745,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
         if (ordered_.front_ready()) (void)output_->BlockProducer();
         return InvokeResult::Resting;
       }
+      if (!MayGroup(index)) return InvokeResult::Waiting;
       // It gave up its place in this stage when the read began. If it took one again, it would wake contexts that wait
       // for room, although there is none, and they would wake it, for as long as the read takes.
       if (scan_ && (scan_->IsReading(index) || scan_->HasToRest(query, index)) && !(held_ && (*held_)[index].due))
@@ -1871,6 +1954,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
           if (next.status == ScanStatus::Finished) {
             local.finished = true;
             if (++finished_inputs_ == locals_.size()) eof_ = true;
+            if (WithFewTables()) wake_all = true;  // Those without a table have to hear of the end, too.
             // No more rows come for its own table.
             if (radix_) radix_->KeepRoomForOwn(index, 0);
             else if (spill_ && (distinct_ || (bounded_input_groups_ && spill_->numeric.empty())))
@@ -2218,6 +2302,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       // A context that puts its bitmap aside for the disk does so without this
       // lock. It has had the bitmap since an earlier batch, so `bitmap` says so
       // until it has the lock again. Then it sets `spilled`, which is for good.
+      if (may_group_ != UINT16_MAX) ExpectTable(index, rows_added);
       if (!groups_.empty() && !radix_ &&
           (!spillable || (!spill_->spilled && spill_->numeric.empty() && spill_->phase == GroupSpill::Phase::Input)) &&
           // The partitions group rows by the stored plan, which shows a distinct aggregate
@@ -2233,7 +2318,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
         if (const size_t set = PartitionedGroupingActivationGroups().load(std::memory_order_relaxed))
           threshold = set;
         if (!g.compact_sums() && g.KeyRanges().empty() && g.OrderedKeys().empty() &&
-            (many_groups || (batches >= 2 && g.size() > threshold) || g.size() > threshold * 2) && !TablePays(index) &&
+            (many_groups || (batches >= 2 && g.size() > threshold) || g.size() > threshold * 2) && !TablePays(index) && !FewTablesPay() &&
             std::ranges::none_of(groups_, [](const GroupContext& context) { return context.bitmap; })) {
           const auto headroom = GroupHeadroom();
           // If almost every row starts a group, the initial table buys
@@ -2307,6 +2392,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       if (Page() && Page()->complete && !eof_ && groups_[index].state && groups_[index].state->size() >= Page()->rows)
         StopInput();
       if (locals_[index].apart.empty()) --active_;
+      if (WithFewTables() && LetMoreGroup()) wake_all = true;
       // The last active reader wakes context zero if it is waiting to start a flush.
       if (spillable && !active_ && spill_->phase == GroupSpill::Phase::Flush) wake_all = true;
       if ((!scan_ && OthersMayWait()) || (eof_ && !active_)) wake_all = true;
@@ -4508,6 +4594,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     size_t to_merge = 0;
     for (size_t i = 0; i < groups_.size(); ++i)
       if (i != largest) to_merge += groups_[i].state->size();
+    PrepareMergeHooks().tables.store(std::ranges::count_if(groups_, [](const auto& group) { return group.state->size() > 0; }), std::memory_order_relaxed);
     // Appended groups can repeat a key within one state, the largest included.
     // Only the parallel merge of every state into new ones leaves one group
     // per key. A state appends only when that merge is certain, so this adds
@@ -6683,6 +6770,8 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
   bool input_rows_known_ = false;
   // Whether the set of a distinct aggregate knows all groups but those without a value, and nothing else needs them.
   bool sets_have_groups_ = false;
+  // See MayGroup. How many contexts may have a table of groups now, and how many have begun one.
+  uint16_t may_group_ = UINT16_MAX, grouping_ = 0;
   size_t partition_limit_ = RadixGroupState::kActivateGroups;  // See PartitionLimit.
   bool passes_on_ = false;  // See PassesAllOn.
   std::optional<GroupCensus> census_;  // If the partitions can start early.
