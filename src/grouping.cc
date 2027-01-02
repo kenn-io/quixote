@@ -1966,6 +1966,20 @@ void GroupState::MergeRow(size_t id, const GroupState& other, size_t i) {
       return;
     }
   }
+  // Few rows that came late need not make a table of the others.
+  if (compact_sums_ && !other.compact_sums_) {
+    auto& target = accumulators_[id];
+    auto sum = other.Decimal(i, 0);
+    sum.Add(OrderedSum(id));
+    const auto narrow = static_cast<int64_t>(static_cast<uint64_t>(sum.low));
+    DecimalSum same;
+    same.Add(narrow);
+    if (same.low == sum.low && same.high == sum.high && other.accumulators_[i].count <= UINT64_MAX - target.count) {
+      target.sum = static_cast<uint64_t>(narrow);
+      target.count += other.accumulators_[i].count;
+      return;
+    }
+  }
   ExpandOrderedSums();
   if (other.compact_sums_) {
     auto& n = accumulators_[id].count;

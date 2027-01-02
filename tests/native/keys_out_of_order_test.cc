@@ -100,7 +100,8 @@ const std::vector<Case> kCases{
     {"in order, 150 rows each", [](int64_t r) { return Cell(r / 150); }, false},
     {"two times", [](int64_t r) { return Cell(r % (kRows / 2)); }, true},
     {"four times", [](int64_t r) { return Cell(r % kBatchRows * 1'003 - 5'000'000); }, true},
-    {"a few come again", [](int64_t r) { return Cell(r - r / kBatchRows * 1'000); }, true},
+    {"a few come again", [](int64_t r) { return Cell(r - r / kBatchRows * 150); }, false},
+    {"many come again", [](int64_t r) { return Cell(r - r / kBatchRows * 5'000); }, true},
     {"none comes again, but the halves are swapped", [](int64_t r) { return Cell((r + kRows / 2) % kRows); }, true}};
 
 void ATableShowsItsOrder() {

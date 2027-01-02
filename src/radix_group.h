@@ -382,7 +382,7 @@ class RadixGroupState {
   // also one that many groups share and the table stores once, so the groups
   // of a call can take far more memory encoded than in the table.
   bool FlushLocalGroupState(size_t worker, GroupContext& local_ctx, size_t max_rows = SIZE_MAX,
-                            size_t max_bytes = SIZE_MAX);
+                            size_t max_bytes = SIZE_MAX, bool last = true);
 
   // The bytes of the partials that wait in the partitions.
   size_t PartialBytes() const { return partial_bytes_.load(std::memory_order_relaxed); }

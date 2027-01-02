@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#include "late_rows.h"
 #include "profile.h"
 #include "parquet/write.h"
 #include "quixote/parquet.h"
@@ -777,7 +778,7 @@ class State final : public ScanState {
   State(const Plan& plan, std::shared_ptr<QueryBudget> budget,
         const ScanProjection& projection, std::size_t contexts, std::span<const ScanKeyFilter> keys);
   ScanResult Next(QueryState&, std::size_t, uint64_t max_rows, ScanWork&) override;
-  bool IsOutOfOrder(size_t) const override;
+  bool IsOutOfOrder(size_t, bool but_for_a_few) const override;
   std::optional<uint64_t> NextOrdinal(std::size_t) const override;
   std::optional<uint64_t> WaitsForRow(std::size_t, uint64_t, std::size_t) const override;
   std::optional<std::span<const Column>> BorrowOutput(std::size_t, uint32_t) override;
@@ -2826,10 +2827,11 @@ bool MatchesKeys(const FileLayout& layout, const RowGroup& group, std::span<cons
   return true;
 }
 
-bool State::IsOutOfOrder(size_t column) const {
+bool State::IsOutOfOrder(size_t column, bool but_for_a_few) const {
   const auto type = plan_.schema().fields[column].type;
   if (plan_.positions || type.is_unsigned_integer() || !(type.integer_bits() || type.is_date() || type.has_unit())) return false;
   std::optional<Int128> previous;
+  std::pmr::vector<std::pair<int64_t, int64_t>> ranges(boundaries_.get_allocator().resource());
   for (const auto& group : plan_.metadata.groups) {
     const auto& layout = plan_.Layout(group);
     const auto& stats = group.Column(column);
@@ -2837,10 +2839,14 @@ bool State::IsOutOfOrder(size_t column) const {
     const auto bounds = ExtremeNumbers(stats, layout.encodings[column], type);
     // Of several sorted files a condition can leave one.
     if (!bounds || !MayMatch(layout, group, selected_, predicates_)) continue;
+    if (but_for_a_few) {
+      ranges.push_back({static_cast<int64_t>(bounds->first), static_cast<int64_t>(bounds->second)});
+      continue;
+    }
     if (previous && bounds->first < *previous) return true;
     previous = bounds->second;
   }
-  return false;
+  return LateRows::FarFromOrder(ranges, ranges.get_allocator().resource());
 }
 
 // The positions to fetch that lie in these rows of a group.
