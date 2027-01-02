@@ -5,6 +5,7 @@
 #include "chosen_order.h"
 #include "parquet/file.h"
 #include "parquet/file_metadata.h"
+#include "parquet/nested_reader.h"
 #include "parquet/write.h"
 #include "pipeline.h"
 #include "query.h"
@@ -405,7 +406,7 @@ void RowsInUseCountAfterTheirReader(const std::filesystem::path& dir) {
 }
 // A list column is put together for its whole row group, and not batch by batch. So a reader needs the memory for that, and a limit
 // that is enough for one of them is enough for a query that could have eight.
-void ListsNeedTheirWholeRowGroup(const std::filesystem::path& dir) {
+void PiecesOfNestedColumnsFit(const std::filesystem::path& dir) {
   constexpr uint32_t kRows = 3'000, kRowGroups = 8;
   const auto path = (dir / "lists.parquet").string();
   // Each text is in the file once for its row group, so the column takes far less there than in memory.
@@ -438,6 +439,33 @@ void ListsNeedTheirWholeRowGroup(const std::filesystem::path& dir) {
         if (!works(8, columns, filters, static_cast<uint64_t>(more * static_cast<double>(limit)), seed))
           throw std::runtime_error(std::string(columns) + (filters ? " with a filter: " : ": ") + std::to_string(limit) + " bytes are enough for one context, and " + std::to_string(more) + " times that is not for eight");
   }
+}
+// A nested column comes in pieces. So what it takes depends on these, and not on how many rows a row group has.
+void RowGroupsOfListsCanBeLarge(const std::filesystem::path& dir) {
+  auto& limits = detail::parquet_scan::NestedPieces();
+  limits.bytes = 32 << 10, limits.few_rows = 100;
+  const auto least = [&](uint32_t rows, const char* columns) {
+    const auto path = (dir / (std::string(columns) + std::to_string(rows) + ".parquet")).string();
+    WriteParquet(Session(MakeTestRuntime({1, 1, 64 << 20}), 64 << 20).Sql("SELECT [i, i * 7919 % 1000003, i * 104729 % 1000003] AS numbers, {'a': i * 7919 % 1000003, 'b': [i]} AS pair FROM range(48000) t(i)"),
+                 path, {.row_group_rows = rows, .page_rows = 1000});
+    for (uint64_t limit = 64 << 10;; limit += limit / 4) {
+      Session session(MakeTestRuntime({1, 1, 64 << 20}), limit);
+      try {
+        uint64_t read = 0;
+        for (auto stream = ScanParquet(session, path, std::vector<std::string>{columns}).Stream(); const auto batch = stream.Next();) read += batch->num_rows();
+        CHECK(read == 48'000);
+        return limit;
+      } catch (const EngineError& error) {
+        if (error.code() != ErrorCode::ResourceLimit) throw;
+      }
+    }
+  };
+  for (const char* columns : {"numbers", "pair"}) {
+    const auto small = least(3000, columns), large = least(48'000, columns);
+    if (large > small + small / 2) throw std::runtime_error(std::string(columns) + ": a large row group needs " + std::to_string(large) + " bytes, and small ones need " + std::to_string(small));
+  }
+  const detail::parquet_scan::PieceLimits usual;
+  limits.bytes = usual.bytes.load(), limits.few_rows = usual.few_rows.load();
 }
 // The scan has only as many contexts as the file has parts, and the stage asks for all of its own whether their rows can wait.
 void MoreContextsThanParts(const std::filesystem::path& dir) {
@@ -533,7 +561,8 @@ int main() {
   RUN(WideTablesDecodeFewEntries(dir));
   RUN(FilesOfAUnionFitTogether(dir));
   RUN(RowsInUseCountAfterTheirReader(dir));
-  RUN(ListsNeedTheirWholeRowGroup(dir));
+  RUN(PiecesOfNestedColumnsFit(dir));
+  RUN(RowGroupsOfListsCanBeLarge(dir));
   RUN(MoreContextsThanParts(dir));
   RUN(LargerLimitsAreEnoughToo(dir));
   RUN(OtherSourcesNeedNoMore());

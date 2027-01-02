@@ -846,6 +846,26 @@ void NestedColumnsAreReadOnce() {
   }
 }
 
+// A nested column comes in pieces. So its first rows need a small part of the file, as those of other columns do, and one row does not need what
+// comes after it.
+void FewRowsOfANestedColumnNeedFewBytes() {
+  const auto file = std::make_shared<Recorded>(Pages(
+      "SELECT range AS i, [range * 7919 % 1000003, range * 104729 % 1000003] AS l,"
+      " struct_pack(x := range * 7919 % 1000003, y := [range * 104729 % 1000003]) AS s FROM range(60000)", 60'000, 1000));
+  Session session(MakeTestRuntime({1, 1, 512 * MiB}), 256 * MiB);
+  session.RegisterQuery("t", ScanParquet(session, {{.file = file}}));
+  const Reads reads_by(Way::Pages);
+  const auto bytes_of = [&](const std::string& sql, const Strings& expected) {
+    file->Take();
+    CHECK(Rows(session.Sql(sql).Collect()) == expected);
+    uint64_t bytes = 0;
+    for (const auto& [begin, end] : file->Take()) bytes += end - begin;
+    return bytes;
+  };
+  CHECK(bytes_of("SELECT l[2] + s.y[1] FROM (SELECT l, s FROM t LIMIT 3) q", {"0", "209458", "418916"}) < file->size() / 10);
+  CHECK(bytes_of("SELECT l[1] - s.x, s.y[1] FROM (SELECT l, s FROM t WHERE i = 2) q", {"0|209458"}) < file->size() / 4);
+}
+
 // Without a NULL in it, a column that is only counted costs no request. It lies between two that are read.
 void CountedColumnsAreNotRead() {
   const auto file = std::make_shared<Recorded>(Pages(
@@ -1474,6 +1494,7 @@ int main(int count, char** names) {
       {"never read and finish", ThoseThatNeverReadSeeTheEnd},
       {"memory ahead", ReadingAheadNeedsNoMoreMemory},
       {"nested", NestedColumnsAreReadOnce},
+      {"few rows of nested columns", FewRowsOfANestedColumnNeedFewBytes},
       {"counted", CountedColumnsAreNotRead},
       {"known", KnownColumnsAreNotRead},
       {"no rows", NoRowsNeedNoOtherIndex},

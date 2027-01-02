@@ -575,6 +575,8 @@ std::vector<FileRange> NestedReader::Rest(const PageInput& input) const {
   const auto& a = *assembly_;
   std::vector<FileRange> rest;
   for (size_t i = 0; i < a.leaves.size(); ++i) {
+    // Nobody has checked the place of a leaf yet that was not read before.
+    if (const auto& range = a.leaves[i].range; range.offset < 0 || range.length < 0 || range.length > a.footer - std::min(range.offset, a.footer)) continue;
     const auto& own = a.open && a.order[a.at] == i ? input : a.leaves[i].input;
     rest.push_back({own.next_offset(), own.part_end()});
   }

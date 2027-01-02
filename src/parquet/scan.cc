@@ -1614,15 +1614,14 @@ class Plan final : public ScanPlan {
     }
     return bytes;
   }
-  // How many rows a piece of a nested column has, and what it takes. See NestedReader.
-  std::pair<double, double> PieceOf(const RowGroup& group, size_t c, const std::vector<ColumnRange>& ranges) const {
+  // About how many rows a piece of a nested column has. See NestedReader.
+  double RowsOfPiece(const RowGroup& group, size_t c, const std::vector<ColumnRange>& ranges) const {
     double bytes = 0;
     for (size_t i = 0; i < ranges.size(); ++i) bytes += LeafBytes(Layout(group).leaves[c][i], ranges[i]);
     const auto each = bytes / static_cast<double>(std::max<int64_t>(group.rows, 1));
     const auto& limits = NestedPieces();
     const auto most = static_cast<double>(std::min(group.rows, limits.rows.load(std::memory_order_relaxed)));
-    const auto rows = std::max(std::min(each > 0 ? static_cast<double>(limits.bytes.load(std::memory_order_relaxed)) / each : most, most), 1.0);
-    return {rows, rows * each};
+    return std::max(std::min(each > 0 ? static_cast<double>(limits.bytes.load(std::memory_order_relaxed)) / each : most, most), 1.0);
   }
   // About what a reader holds while it goes through a part of a row group with so many rows: of each column a page and
   // the values of a batch, and the dictionary. A batch ends with the first page that does. That page is gone before the next
@@ -1647,7 +1646,7 @@ class Plan final : public ScanPlan {
         if (type.is_nested()) {
           const auto& leaves = Layout(group).leaves[c];
           const auto ranges = group.Nested(c);
-          const auto [piece_rows, piece_bytes] = PieceOf(group, c, ranges);
+          const auto piece_rows = RowsOfPiece(group, c, ranges);
           batch = std::min(batch, piece_rows);
           for (size_t i = 0; i < ranges.size(); ++i) {
             const auto pages = std::max(positive(ranges[i].data_pages), 1.0);
