@@ -341,10 +341,13 @@ void PartsOfARowGroup(const std::string& file) {
   }
 }
 
-// All of the numbers and dictionaries take at most a tenth part of the table. The longest texts come first.
+// All of the numbers and dictionaries take at most a tenth part of the table, and the longest texts come first. But a column always keeps
+// numbers that take at most 2/7 of its texts. `short` and `digits` have texts of two letters, and two bytes are more than that. `code` has
+// three, and it is at the limit.
 void ATenthPartOfTheTable(const std::string& file) {
   Session session(MakeTestRuntime({2, 1, uint64_t{1} << 30}), 256 << 20);
-  (void)WriteParquet(session.Sql("SELECT i, CAST(i % 5 AS VARCHAR) AS short, CAST(i % 7 AS VARCHAR) AS digit, 'name ' || i % 7 AS name, 'a much longer text ' || i % 7 AS long FROM range(100000) t(i)"), file);
+  (void)WriteParquet(session.Sql("SELECT i, chr(65 + i * 31 % 676 // 26) || chr(65 + i * 31 % 676 % 26) AS short, chr(97 + i * 31 % 600 // 26) || chr(97 + i * 31 % 600 % 26) AS digits, 'name ' || i % 7 AS name, "
+                                 "'a much longer text ' || i % 7 AS long, 'X' || chr(65 + i * 31 % 676 // 26) || chr(65 + i * 31 % 676 % 26) AS code, CAST(i % 5 AS VARCHAR) AS digit FROM range(100000) t(i)"), file);
   session.RegisterQuery("file", ScanParquet(session, file));
   const auto numbered = [&](const std::string& columns) {
     (void)session.Execute("CREATE OR REPLACE TABLE t AS SELECT " + columns + " FROM file");
@@ -358,7 +361,8 @@ void ATenthPartOfTheTable(const std::string& file) {
     return found;
   };
   REQUIRE(numbered("short") == "");
-  REQUIRE(numbered("short, name") == "name ");
+  REQUIRE(numbered("digit") == "digit " && numbered("code") == "code " && numbered("code, i") == "code ");
+  REQUIRE(numbered("short, name") == "name " && numbered("short, code") == "code ");
   REQUIRE(numbered("short, name, long") == "short name long ");
   REQUIRE(numbered("short, i, i + 1 AS j, i + 2 AS k") == "short ");
   // A table that refers to the rows of another one has the same limit, and changes nothing there.
@@ -367,16 +371,16 @@ void ATenthPartOfTheTable(const std::string& file) {
   const auto part = stored("part"), wide = stored("wide");
   REQUIRE(!Numbered(part, 0) && Numbered(part, 1) == part.batches().size() && Numbered(wide, 0) == wide.batches().size());
   // So does one that an UPDATE makes smaller. Whoever still reads the old one keeps its numbers.
-  REQUIRE(numbered("short, digit, 'a text that no other row has ' || i AS own") == "short digit ");
+  REQUIRE(numbered("short, digits, 'a text that no other row has ' || i AS own") == "short digits ");
   const auto before = stored("t");
   (void)session.Execute("UPDATE t SET own = upper(own)");
   REQUIRE(Numbered(stored("t"), 0) && Numbered(stored("t"), 1));
-  (void)session.Execute("UPDATE t SET own = ''");
+  (void)session.Execute("UPDATE t SET own = 'eight ch'");
   REQUIRE(!Numbered(stored("t"), 0) != !Numbered(stored("t"), 1));
   REQUIRE(Numbered(before, 0) == before.batches().size() && Numbered(before, 1) == before.batches().size());
   // And where a DELETE leaves only the rows with short texts.
-  REQUIRE(numbered("short, digit, CASE WHEN i % 2 = 0 THEN 'a text that no other row has, and that is quite long ' || i ELSE '' END AS own") == "short digit ");
-  (void)session.Execute("DELETE FROM t WHERE own <> ''");
+  REQUIRE(numbered("short, digits, CASE WHEN i % 2 = 0 THEN 'a text that no other row has, and that is quite long ' || i ELSE 'eight ch' END AS own") == "short digits ");
+  (void)session.Execute("DELETE FROM t WHERE own <> 'eight ch'");
   REQUIRE(!Numbered(stored("t"), 0) != !Numbered(stored("t"), 1));
 }
 
