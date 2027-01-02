@@ -15,6 +15,7 @@
 #include "made_up_column.h"
 #include "kernels_output.h"
 #include "nested_reader.h"
+#include "open_files.h"
 #include "utf8.h"
 #include "file_metadata.h"
 #include "bloom_filter.h"
@@ -39,6 +40,8 @@
 #include <cstring>
 #include <chrono>
 #include <deque>
+#include <map>
+#include <mutex>
 #include <unordered_set>
 #if defined(__APPLE__)
 #include <numeric>
@@ -106,6 +109,7 @@ class LocalFile final : public VectoredFile {
     return Describe(current) && current.changed == version_.changed;
   }
   static Version VersionAt(const std::string& path) { return LocalFile(path).version(); }
+  static std::unique_ptr<LocalFile> Shared(const std::string& path) { return std::make_unique<LocalFile>(path); }
   // A file that changed less than two seconds before `now` could change again without a new
   // time, because some file systems count in steps. FAT has no time of change.
   static bool Settled(const Version& version, std::chrono::system_clock::time_point now) {
@@ -172,15 +176,23 @@ class LocalFile final : public VectoredFile {
 
   // Without `wait`, it fails or goes on where opening would wait, such as for the writer of a named pipe.
   explicit LocalFile(const std::string& path, bool wait = true) : path_(path) {
-    fd_ = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | (wait ? 0 : O_NONBLOCK));
-    if (fd_ < 0) IOError(path);
-    struct stat stat;
-    if (::fstat(fd_, &stat) < 0) {
-      const auto error = errno; ::close(fd_); IOError(path, error);
-    }
-    size_ = stat.st_size;
-    version_ = Describe(stat);
-    regular_ = S_ISREG(stat.st_mode);
+    fd_ = Open(path, wait, version_, regular_);
+    size_ = version_.size;
+  }
+  // For many threads and queries. Only this one can be closed while nobody reads it.
+  static std::unique_ptr<LocalFile> Shared(const std::string& path) {
+    SharedDescriptor::MakeRoom();
+    auto file = std::make_unique<LocalFile>(path, false);
+    file->shared_.emplace(std::exchange(file->fd_, -1), [of = file.get()] {
+      Version now;
+      bool regular;
+      const int fd = Open(of->path_, false, now, regular);
+      now.changed = of->version_.changed;  // See CheckFile().
+      if (now == of->version_) return fd;
+      ::close(fd);
+      FileChanged(of->path_);
+    });
+    return file;
   }
   bool SameFile(const LocalFile& other) const {
     return regular_ && other.regular_ && version_.device == other.version_.device &&
@@ -188,7 +200,7 @@ class LocalFile final : public VectoredFile {
   }
   bool Unchanged() const {
     struct stat stat;
-    return ::fstat(fd_, &stat) == 0 && Describe(stat).changed == version_.changed;
+    return ::fstat(Fd(*this), &stat) == 0 && Describe(stat).changed == version_.changed;
   }
   // A file that changed less than two seconds before `now` could change again without a new
   // time, because some file systems count in steps. Some have no time of change of their own.
@@ -202,7 +214,7 @@ class LocalFile final : public VectoredFile {
   }
   bool SameContent() const override {
     struct stat stat;
-    if (::fstat(fd_, &stat) < 0) return false;
+    if (::fstat(Fd(*this), &stat) < 0) return false;
     const auto current = Describe(stat);
     return current.size == version_.size && current.written == version_.written;
   }
@@ -210,7 +222,7 @@ class LocalFile final : public VectoredFile {
 #if defined(__APPLE__)
     if (auto* map = map_.load(std::memory_order_relaxed); map && map != MAP_FAILED) ::munmap(map, size_);
 #endif
-    ::close(fd_);
+    if (fd_ >= 0) ::close(fd_);
   }
   int64_t size() const override { return size_; }
   std::string_view path() const override { return path_; }
@@ -220,14 +232,19 @@ class LocalFile final : public VectoredFile {
   void Prepare(int64_t offset, int64_t bytes) const noexcept override {
     // One call on Linux reads no more than the read-ahead of the disk, which is often 128 KiB.
     constexpr int64_t step = 128 << 10;
-    for (int64_t size; bytes > 0; offset += size, bytes -= size) {
-      size = std::min(step, bytes);
+    try {
+      const Fd fd(*this);
+      for (int64_t size; bytes > 0; offset += size, bytes -= size) {
+        size = std::min(step, bytes);
 #if defined(__APPLE__)
-      radvisory range{offset, static_cast<int>(size)};
-      (void)::fcntl(fd_, F_RDADVISE, &range);
+        radvisory range{offset, static_cast<int>(size)};
+        (void)::fcntl(fd, F_RDADVISE, &range);
 #else
-      (void)::posix_fadvise(fd_, offset, size, POSIX_FADV_WILLNEED);
+        (void)::posix_fadvise(fd, offset, size, POSIX_FADV_WILLNEED);
 #endif
+      }
+    } catch (const EngineError&) {
+      // The read that follows says it.
     }
   }
 #else
@@ -262,7 +279,7 @@ class LocalFile final : public VectoredFile {
 #if defined(__linux__)
     iovec range{bytes.data(), bytes.size()};
     ProfileScope io(ProfileScope::Current(), "ParquetScan.IO", ProfilePhase::Read);
-    const auto got = ::preadv2(fd_, &range, 1, offset, RWF_NOWAIT);
+    const auto got = ::preadv2(Fd(*this), &range, 1, offset, RWF_NOWAIT);
     if (got < 0) {
       if (errno == EAGAIN || errno == EINTR || errno == EOPNOTSUPP) return 0;
       IOError(path_);
@@ -279,7 +296,7 @@ class LocalFile final : public VectoredFile {
     bytes = bytes.first(InMemory(offset, bytes.size()));
     if (bytes.empty()) return 0;
     ProfileScope io(ProfileScope::Current(), "ParquetScan.IO", ProfilePhase::Read);
-    const auto got = ::pread(fd_, bytes.data(), bytes.size(), offset);
+    const auto got = ::pread(Fd(*this), bytes.data(), bytes.size(), offset);
     if (got < 0) {
       if (errno == EINTR) return 0;
       IOError(path_);
@@ -293,7 +310,7 @@ class LocalFile final : public VectoredFile {
   void Read(int64_t offset, std::span<std::byte> bytes) const override {
     while (!bytes.empty()) {
       ProfileScope io(ProfileScope::Current(), "ParquetScan.IO", ProfilePhase::Read);
-      const auto got = ::pread(fd_, bytes.data(), bytes.size(), offset);
+      const auto got = ::pread(Fd(*this), bytes.data(), bytes.size(), offset);
       if (got < 0) { if (errno == EINTR) continue; IOError(path_); }
       if (got == 0) FileTruncated(path_);
       io.bytes = got;
@@ -309,7 +326,7 @@ class LocalFile final : public VectoredFile {
                                 {second.data(), second.size()}}};
     const auto got = [&] {
       ProfileScope io(ProfileScope::Current(), "ParquetScan.IO", ProfilePhase::Read);
-      auto got = ::preadv(fd_, ranges.data(), ranges.size(), offset);
+      auto got = ::preadv(Fd(*this), ranges.data(), ranges.size(), offset);
       if (got > 0) io.bytes = got;
       return got;
     }();
@@ -333,8 +350,9 @@ class LocalFile final : public VectoredFile {
   // For InMemory(). A file on a network drive has none, because even a read of what is in memory can ask the server first.
   void* Map() const {
     struct statfs drive;
-    if (!regular_ || size_ <= 0 || ::fstatfs(fd_, &drive) != 0 || !(drive.f_flags & MNT_LOCAL)) return MAP_FAILED;
-    return ::mmap(nullptr, size_, PROT_READ, MAP_SHARED, fd_, 0);
+    const Fd fd(*this);
+    if (!regular_ || size_ <= 0 || ::fstatfs(fd, &drive) != 0 || !(drive.f_flags & MNT_LOCAL)) return MAP_FAILED;
+    return ::mmap(nullptr, size_, PROT_READ, MAP_SHARED, fd, 0);
   }
   // How many of these bytes, from the first one on, are in memory now. macOS has no read that takes only these, but it tells it of the
   // pages of a mapping. Nobody reads through this mapping, so it does no harm if the file gets shorter. A page can go before the read
@@ -361,9 +379,31 @@ class LocalFile final : public VectoredFile {
   }
   mutable std::atomic<void*> map_{nullptr};
 #endif
+  static int Open(const std::string& path, bool wait, Version& version, bool& regular) {
+    const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | (wait ? 0 : O_NONBLOCK));
+    if (fd < 0) IOError(path);
+    struct stat stat;
+    if (::fstat(fd, &stat) < 0) {
+      const auto error = errno; ::close(fd); IOError(path, error);
+    }
+    version = Describe(stat);
+    regular = S_ISREG(stat.st_mode);
+    return fd;
+  }
+  // The descriptor for one call.
+  class Fd {
+   public:
+    explicit Fd(const LocalFile& file) : fd_(file.fd_) { if (file.shared_) fd_ = use_.emplace(*file.shared_); }
+    operator int() const { return fd_; }
+
+   private:
+    std::optional<SharedDescriptor::Use> use_;
+    int fd_;
+  };
   Version version_;
   bool regular_;
   int fd_;
+  std::optional<SharedDescriptor> shared_;  // In place of `fd_`.
   std::string path_;
   int64_t size_;
 };
@@ -621,6 +661,52 @@ struct Partition {
   bool empty;  // No rows.
 };
 
+// The local file of a part, if it is still the one that was planned. All who read it at the same time get the same one, as they name the place of each
+// read. A named pipe in its place has another version, and waiting for its writer could take forever.
+std::shared_ptr<LocalFile> OpenPart(const Partition& part) {
+  const auto check = [&](std::shared_ptr<LocalFile> file) {
+    CheckFile(*file, *part.version, *part.layout.columns);
+    return file;
+  };
+#if defined(_WIN32)
+  return check(LocalFile::Shared(part.path));
+#else
+  using Place = std::pair<dev_t, ino_t>;
+  struct Files {
+    std::mutex mutex;
+    std::map<Place, std::weak_ptr<LocalFile>> files;
+    // The one that stands there now, if it has this version.
+    std::shared_ptr<LocalFile> Find(const LocalFile::Version& version) const {
+      const auto at = files.find({version.device, version.inode});
+      auto file = at == files.end() ? nullptr : at->second.lock();
+      return file && file->version() == version ? file : nullptr;
+    }
+  };
+  static auto& open = *new Files;  // It never goes, as a query can end while the process does.
+  const auto now = LocalFile::VersionAt(part.path);
+  {
+    std::unique_lock lock(open.mutex);
+    if (auto file = open.Find(now)) {
+      lock.unlock();
+      return check(std::move(file));
+    }
+  }
+  const std::shared_ptr<LocalFile> mine(LocalFile::Shared(part.path).release(), [](LocalFile* file) {
+    const std::unique_ptr<LocalFile> closes_last(file);
+    std::lock_guard lock(open.mutex);
+    const auto at = open.files.find({file->version().device, file->version().inode});
+    if (at != open.files.end() && at->second.expired()) open.files.erase(at);
+  });
+  std::shared_ptr<LocalFile> other;
+  {
+    std::lock_guard lock(open.mutex);
+    other = open.Find(mine->version());  // Somebody can have been faster.
+    if (!other) open.files[{mine->version().device, mine->version().inode}] = mine;
+  }
+  return check(other ? std::move(other) : mine);
+#endif
+}
+
 // Each extra ticket starts another range in the preceding ticket's group.
 struct RangeBoundary { size_t ticket; int64_t row; };
 
@@ -636,7 +722,7 @@ struct Context {
   Context(const std::shared_ptr<QueryBudget>& budget, std::pmr::memory_resource* resource)
       : decoder(budget), columns(resource), chunks(resource), needed_all(resource), levels(resource), indices(resource), position_matches(resource), mask(resource), answers(resource), entry_pauses(resource), new_entries(resource), passing_entries(resource), unused_mask(resource), candidates(resource), filters(resource), output(resource), summary(resource), entries(resource), tellable(resource) {}
   const Partition* partition = nullptr;
-  std::unique_ptr<LocalFile> opened;
+  std::shared_ptr<LocalFile> opened;
   std::optional<HostFile> host;
   std::unique_ptr<Windows> windows;  // Null if the application reads no file.
   const File* file = nullptr;
@@ -661,9 +747,7 @@ struct Context {
   void OpenForRead() {
     unverified = true;
     if (file) return;
-    // A named pipe in place of the file has another version. Waiting for its writer could take forever.
-    opened = std::make_unique<LocalFile>(partition->path, false);
-    CheckFile(*opened, *partition->version, *partition->layout.columns);
+    opened = OpenPart(*partition);
     file = vectored = opened.get();
     system_reads_ahead.reset();
   }
@@ -1797,7 +1881,7 @@ class Plan final : public ScanPlan {
     ZstdDecoder decoder(budget);
     std::pmr::vector<int16_t> levels(&resource);
     std::pmr::vector<uint32_t> indices(&resource);
-    std::unique_ptr<LocalFile> opened;  // Of several files.
+    std::shared_ptr<LocalFile> opened;  // Of several files.
     size_t opened_index = SIZE_MAX;
     std::vector<SomeOfFile> out;
     // Several places can lie in one row group or one page, where the same rows would come again.
@@ -1833,9 +1917,8 @@ class Plan final : public ScanPlan {
         const auto& part = *bound->parts[group.file_index];
         input = part.file.get();
         if (!input && opened_index != group.file_index) {
-          opened = std::make_unique<LocalFile>(part.path, false);
+          opened = OpenPart(part);
           opened_index = group.file_index;
-          parquet_scan::CheckFile(*opened, *part.version, *part.layout.columns);
         }
         if (!input) input = opened.get();
       }
@@ -2923,12 +3006,12 @@ bool State::SeemInMemory(std::span<const size_t> unindexed) const {
   const auto looks = std::min<size_t>(unindexed.size(), 16);
   for (size_t look = 0; look < looks; ++look) try {
     const auto& group = plan_.metadata.groups[GroupAt(unindexed[look * unindexed.size() / looks])];
-    std::unique_ptr<LocalFile> opened;  // Of several local files each reader opens its own.
+    std::shared_ptr<LocalFile> opened;  // Of several local files each reader opens its own.
     const File* file = plan_.file.get();
     if (!file) {
       const auto& part = *plan_.bound->parts[group.file_index];
       if (part.file) file = part.file.get();
-      else file = (opened = std::make_unique<LocalFile>(part.path, false)).get();
+      else file = (opened = OpenPart(part)).get();
     }
     if (!file->CanReadAvailable()) return false;
     for (size_t i = 0; i < 8; ++i) {
@@ -4102,7 +4185,7 @@ ScanResult State::Next(QueryState& query, std::size_t index, uint64_t max_rows,
   return result;
 }
 
-// Each active context holds at most one partition descriptor. Pruned groups
+// Each active context holds at most one partition. Pruned groups
 // and metadata-only projections need no page reads.
 void State::UseFile(Context& context, const RowGroup& group, const FileLayout& layout) {
   if (!plan_.file && !selected_.empty() && context.layout != &layout) {
