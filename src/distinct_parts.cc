@@ -108,11 +108,13 @@ void DistinctParts::LeaveTexts(Block& block) {
   }
 }
 
-// The rows of this block no longer hold the common blocks, which have the texts of all partitions.
+// The rows of this block no longer hold the common blocks, which have the texts of all partitions. But if they are long, and the copy is not small
+// beside what is free, they stay there: nobody has asked for its memory.
 void DistinctParts::TakeTextsAlong(Block& block) {
   const std::span texts(reinterpret_cast<Text*>(block.rows), block.count);
   size_t bytes = 0;
   for (const auto& text : texts) bytes += sizeof(uint32_t) + text.View().size();
+  if (bytes > budget_->state()->Room() / 16 / contexts_.size()) return;
   auto* const own = NewTextBlock(bytes);
   own->users.store(1, std::memory_order_relaxed);
   for (auto& text : texts) text.bytes = Write(*own, text.View());
@@ -181,7 +183,7 @@ void DistinctParts::Send(Context& c, size_t p, bool may_pass) {
     // The system can stop a thread in the middle of a pass. Until it goes on, the rows that wait for it would hold all texts that come meanwhile.
     if (block.count && part.busy.load(std::memory_order_relaxed) && UnkeptTextBytes() >= budget_->state()->Room() / 8) {
       TakeTextsAlong(block);
-      c.first_texts[p] = block.first_text;  // If the next step throws, this context still has the rows.
+      c.first_texts[p] = block.first_text;  // If the next step throws, this context still has the rows, and adds no more.
     }
   }
   size_t waiting = 0;

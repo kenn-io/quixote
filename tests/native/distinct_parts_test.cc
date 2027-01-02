@@ -187,10 +187,22 @@ void RepeatsDoNotPileUp() {
 }
 
 // The system can stop a thread in the middle of a pass. The others go on, and what comes for its partition must not hold the texts of all partitions.
-// Here the first context stops at the first memory that its pass asks for, and the second one brings all other rows. An eighth of them are for that
-// partition. The second context gets memory `left` times. Returns the most that was taken, or nothing if that did not suffice.
-std::optional<size_t> TakenBesideAStoppedPass(size_t rows, uint64_t limit, size_t left) {
-  const Input input{"repeats", Kind::Text, rows, [](size_t i) { const auto bytes = std::string(200, 'x') + std::to_string(i * 7919 % 2'000); return Row{{}, 0, bytes, HashText(bytes)}; }, 32, 8, 2};
+// Here the first context stops at the first memory that its pass asks for. The second one brings the other rows, among them 2,000 texts that the first
+// one did not have. An eighth of them are for that partition, or all.
+struct StoppedPass {
+  size_t rows, first;  // So many are from the first context.
+  size_t length = 200;
+  bool one_partition = false;
+  uint64_t limit = 16 << 20;
+  size_t left = SIZE_MAX;     // So many times the second context gets memory.
+  size_t largest = SIZE_MAX;  // And no more than that at once.
+};
+// Returns the most that was taken, or nothing if the second context got too little.
+std::optional<size_t> TakenBeside(const StoppedPass& test) {
+  const Input input{"repeats", Kind::Text, test.rows, [&](size_t i) {
+    const auto bytes = std::string(test.length, 'x') + std::to_string(i < test.first ? i % 1'000 : 1'000 + i * 7919 % 2'000);
+    return Row{{}, 0, bytes, HashText(bytes) >> (test.one_partition ? 3 : 0)};
+  }, 32, 8, 2};
   class Stops final : public std::pmr::memory_resource {
    public:
     Counted counted;
@@ -212,24 +224,25 @@ std::optional<size_t> TakenBesideAStoppedPass(size_t rows, uint64_t limit, size_
   Stops memory;
   std::optional<size_t> most = 0;
   {
-    DistinctParts parts(&memory, Budget(limit), input.kind, false, input.contexts, input.partitions, input.block_rows, kPassRows);
+    DistinctParts parts(&memory, Budget(test.limit), input.kind, false, input.contexts, input.partitions, input.block_rows, kPassRows);
     memory.parts = &parts;
     std::thread first([&] {
-      for (size_t begin = 0; begin < 4'000; begin += input.batch) Add(parts, input.kind, 0, Batch(input, begin));
+      for (size_t begin = 0; begin < test.first; begin += input.batch) Add(parts, input.kind, 0, Batch(input, begin));
       memory.stopped.release();  // If no pass asked for memory, nobody waits for that.
     });
     memory.stopped.acquire();
     const bool stopped = !memory.parts;
-    memory.counted.fail_at = left == SIZE_MAX ? left : memory.counted.allocations + left;
+    memory.counted.fail_at = test.left == SIZE_MAX ? SIZE_MAX : memory.counted.allocations + test.left;
+    memory.counted.largest = test.largest;
     try {
-      for (size_t begin = 4'000; begin < input.rows; begin += input.batch) {
+      for (size_t begin = test.first; begin < input.rows; begin += input.batch) {
         Add(parts, input.kind, 1, Batch(input, begin));
         most = std::max<size_t>(*most, memory.counted.live);
       }
     } catch (const EngineError&) {
       most.reset();
     }
-    memory.counted.fail_at = SIZE_MAX;
+    memory.counted.fail_at = memory.counted.largest = SIZE_MAX;
     memory.goes_on.release();
     first.join();
     CHECK(stopped);
@@ -259,11 +272,13 @@ void TextsDoNotPileUp() {
     for (size_t c = 0; c < input.contexts; ++c) parts.Flush(c);
     Finish(input, parts);
   }
-  // Beside a pass that is stopped, the texts of all rows are 12 MiB here, and the different ones less than half a MiB.
-  CHECK(TakenBesideAStoppedPass(64'000, 16 << 20, SIZE_MAX).value() < 6 << 20);
+  // Beside a pass that is stopped, the texts of all rows are 12 MiB here, and the different ones a bit more than half a MiB.
+  CHECK(TakenBeside({.rows = 64'000, .first = 4'000}).value() < 6 << 20);
   size_t failures = 0;
-  while (!TakenBesideAStoppedPass(12'000, 2 << 20, failures + 1)) ++failures;
+  while (!TakenBeside({.rows = 12'000, .first = 4'000, .limit = 2 << 20, .left = failures + 1})) ++failures;
   CHECK(failures > 30);
+  // Long texts stay in the common blocks, which have 1 MiB each. A copy for 32 rows would take more.
+  CHECK(TakenBeside({.rows = 1'200, .first = 600, .length = 40'000, .one_partition = true, .largest = 9 << 17}));
 }
 
 // The same for a long input with few different numbers. Far more rows come than may wait, so this needs one pass after the other.
