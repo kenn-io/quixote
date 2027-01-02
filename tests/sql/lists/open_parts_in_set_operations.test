@@ -1,0 +1,42 @@
+# [] and the NULL in a list, a struct or a map have no type of their own. In a set operation they take that of the other queries.
+query nosort
+SELECT [] AS l, {'a': NULL, 'b': 1} AS r, MAP {'k': NULL} AS m UNION ALL SELECT ['x'], {'b': 2, 'a': DATE '2024-01-01'}, MAP {'k': true}
+----
+l list<item: utf8>  r struct<a: date32, b: int64>  m map<utf8, boolean>
+[]                  {a: NULL, b: 1}                {"k" = NULL}
+["x"]               {a: 2024-01-01, b: 2}          {"k" = true}
+
+# Also if the type comes late, or first, and from inside of other queries.
+query nosort
+WITH q AS (SELECT [[], NULL] AS l) SELECT * FROM q UNION ALL SELECT l FROM (SELECT [] AS l UNION ALL SELECT NULL) p UNION ALL SELECT [[1.5::DOUBLE]]
+----
+l list<item: list<item: float64>>
+[[], NULL]
+[]
+NULL
+[[1.5]]
+
+query rowsort
+SELECT {'a': 'x'} AS r UNION SELECT {'a': n} FROM (SELECT CASE WHEN range > 9 THEN NULL END AS n FROM range(3)) t
+----
+r struct<a: utf8>
+{a: "x"}
+{a: NULL}
+
+query
+SELECT (SELECT count(*) FROM (SELECT [NULL] INTERSECT SELECT [NULL::DATE]) t) AS i, (SELECT count(*) FROM (SELECT {'a': NULL} EXCEPT SELECT {'a': 'x'}) t) AS e
+----
+i int64  e int64
+1        1
+
+# A condition that fails still fails.
+statement error Invalid
+SELECT [CASE WHEN range % (range - range) = 0 THEN NULL END] AS l FROM range(2) UNION ALL SELECT [DATE '2024-01-01']
+----
+division by zero
+
+# Two types that do not fit are still an error.
+statement error Type
+SELECT {'a': NULL, 'b': 1} AS r UNION ALL SELECT {'a': 'x', 'b': DATE '2024-01-01'}
+----
+incompatible SQL types
