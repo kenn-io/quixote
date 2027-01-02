@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "cancel_token.h"
+#include "stack_guard.h"
 
 #include <algorithm>
 #include <atomic>
@@ -76,8 +77,8 @@ struct CancelState {
     }
     return false;
   }
-  std::shared_ptr<const CancelState> outer;
-  std::shared_ptr<const CancelState> extra_outer;
+  TreePtr<const CancelState> outer;
+  TreePtr<const CancelState> extra_outer;
   std::atomic<uint8_t> status{kLive};
   mutable std::mutex mutex;  // guards status transitions, what follows, and the runners
   std::condition_variable returned;
@@ -89,12 +90,27 @@ CancelSource::CancelSource(const CancelToken& outer) : CancelSource(outer, Cance
 
 CancelSource::CancelSource(const CancelToken& outer, const CancelToken& extra) {
   token_.state_ = std::make_shared<CancelState>();
-  if (outer.state_) {
-    token_.state_->outer = outer.state_;
-    if (extra.state_ && !outer.state_->HasAncestor(extra.state_.get()))
-      token_.state_->extra_outer = extra.state_;
+  const auto status_of = [](const CancelToken& t) noexcept {
+    return t.state_ ? t.state_->status.load(std::memory_order_acquire) : CancelState::kEnded;
+  };
+  const uint8_t s_outer = status_of(outer);
+  const uint8_t s_extra = status_of(extra);
+  if (s_outer == CancelState::kCancelled || s_extra == CancelState::kCancelled) {
+    token_.state_->status.store(CancelState::kCancelled, std::memory_order_relaxed);
+    return;
+  }
+  const std::shared_ptr<const CancelState> empty;
+  const auto& a = s_outer == CancelState::kEnded ? empty : outer.state_;
+  const auto& b = s_extra == CancelState::kEnded ? empty : extra.state_;
+  if (a) {
+    if (b && b->HasAncestor(a.get())) {
+      token_.state_->outer = b;
+    } else {
+      token_.state_->outer = a;
+      if (b && !a->HasAncestor(b.get())) token_.state_->extra_outer = b;
+    }
   } else {
-    token_.state_->outer = extra.state_;
+    token_.state_->outer = b;
   }
 }
 

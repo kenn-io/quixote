@@ -1147,8 +1147,31 @@ struct RuntimeState : MemoryObserver {
   // The rule for whoever pumps and then releases the lock: if a query is due and nobody has claimed it, a task
   // for it is on its way, or one that runs now looks for it before it ends.
   bool EachDueIsToldLocked() const noexcept {
-    return !CleanupDueLocked() || handed_over ||
+    return !CleanupDueLocked() || handed_over || waiting_handover ||
            (cleanup_due.load(std::memory_order_relaxed) && (cpu_inflight || io_inflight));
+  }
+
+  void HandOverWaitingLocked(std::unique_lock<std::mutex>& lock) noexcept {
+    if (handed_over || waiting_handover || !CleanupDueLocked()) return;
+    waiting_handover = true;
+    ++waiting_handovers;
+    lock.unlock();
+    bool submitted = false;
+    try {
+      submitted = waiting->Submit([this] {
+        std::unique_lock l(mutex);
+        waiting_handover = false;
+        Pump(l, nullptr);
+        l.lock();
+        if (--waiting_handovers == 0) changed.notify_all();
+      });
+    } catch (...) {}
+    lock.lock();
+    if (!submitted) {
+      waiting_handover = false;
+      if (--waiting_handovers == 0) changed.notify_all();
+      if (CleanupDueLocked()) HandOverLocked();
+    }
   }
 
   // Claims the next query whose cancel hook or cleanup is due.
@@ -1162,6 +1185,7 @@ struct RuntimeState : MemoryObserver {
       if (found != queries.end()) next = *found;
     }
     if (next) {
+      if (next->IsCancelPending()) CancelLocked(*next);
       call_hook = next->hook_needed_ && !next->hook_called_;
       if (call_hook) {
         next->hook_called_ = true;
@@ -1295,7 +1319,10 @@ struct RuntimeState : MemoryObserver {
     }
     bool call_hook = false;
     (void)PumpLocked(lock, false, call_hook);
-    if (CleanupDueLocked()) HandOverLocked();
+    if (CleanupDueLocked()) {
+      HandOverLocked();
+      if (!handed_over) HandOverWaitingLocked(lock);
+    }
   }
 
   // For a thread of the host that stops a query. No lock of the engine is held there.
@@ -1795,34 +1822,11 @@ void QueryState::Cancel() noexcept {
 void QueryState::CancelAsync() noexcept {
   if (IsForkedChild()) return;
   auto* const rt = runtime_.get();
-  bool need_waiting = false;
-  {
-    std::unique_lock lock(rt->mutex);
-    if (!registered_) return;
-    rt->CancelLocked(*this);
-    rt->PumpTasksLocked(lock);
-    if (rt->CleanupDueLocked() && !rt->handed_over && !rt->waiting_handover) {
-      rt->waiting_handover = true;
-      ++rt->waiting_handovers;
-      need_waiting = true;
-    }
-  }
-  if (!need_waiting) return;
-  bool submitted = false;
-  try {
-    submitted = rt->waiting->Submit([rt] {
-      std::unique_lock lock(rt->mutex);
-      rt->waiting_handover = false;
-      rt->Pump(lock, nullptr);
-      lock.lock();
-      if (--rt->waiting_handovers == 0) rt->changed.notify_all();
-    });
-  } catch (...) {}
-  if (!submitted) {
-    std::lock_guard lock(rt->mutex);
-    rt->waiting_handover = false;
-    if (--rt->waiting_handovers == 0) rt->changed.notify_all();
-  }
+  std::unique_lock lock(rt->mutex);
+  if (!registered_) return;
+  rt->CancelLocked(*this);
+  rt->PumpTasksLocked(lock);
+  rt->HandOverWaitingLocked(lock);
 }
 
 bool QueryState::MayWait() const noexcept { return runtime_->MayWait(); }

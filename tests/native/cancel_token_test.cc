@@ -14,6 +14,7 @@
 
 #include "check.h"
 #include "run_test.h"
+#include "small_stack.h"
 #include "failing_new.h"
 #include "quixote/bind_context.h"
 #include "cancel_token.h"
@@ -215,6 +216,42 @@ void AncestorExtraParentIsDeduplicated() {
   CHECK(calls.load() == 1);
 }
 
+// Replacing a saved token across many sequential executions skips ended parents and
+// releases deep live chains iteratively without overflowing a small thread stack.
+void LongChainedTokensDoNotOverflowStack() {
+  OnSmallStack([] {
+    constexpr int kDepth = 50000;
+    CancelToken saved;
+    for (int i = 0; i < kDepth; ++i) {
+      detail::CancelSource step(saved);
+      saved = step.token();
+      step.End();
+    }
+    CHECK(!saved.cancelled());
+    saved = {};
+
+    // Also verify a live root combined with many sequential ended tokens.
+    quixote::CancelSource root;
+    saved = root.token();
+    for (int i = 0; i < kDepth; ++i) {
+      detail::CancelSource step(root.token(), saved);
+      saved = step.token();
+      step.End();
+    }
+    CHECK(!saved.cancelled());
+    saved = {};
+
+    // Deep chain of un-ended tokens released iteratively by TreePtr on a small stack.
+    CancelToken live;
+    for (int i = 0; i < kDepth; ++i) {
+      detail::CancelSource step(live);
+      live = step.token();
+    }
+    CHECK(!live.cancelled());
+    live = {};
+  });
+}
+
 void TokensWithoutASourceStayQuiet() {
   const CancelToken never;
   int calls = 0;
@@ -334,6 +371,7 @@ int main() {
     RUN(EndedChildWithCancelledOuterFiresRetainedCallback());
     RUN(ConcurrentEndAndOuterCancelNeverLoseCallbacks());
     RUN(AncestorExtraParentIsDeduplicated());
+    RUN(LongChainedTokensDoNotOverflowStack());
     RUN(TokensWithoutASourceStayQuiet());
     RUN(TakenBackCallbacksDoNotRun());
     RUN(TakingBackWaitsForARunningCallback());

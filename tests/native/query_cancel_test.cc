@@ -276,61 +276,55 @@ void CancelQueuedInAdmission() {
     io_entered.wait();
     cpu_entered.wait();
 
-    struct DestroySpy {
-      std::mutex* dtor_mu;
-      std::condition_variable* dtor_cv;
-      bool* allow_dtor;
-      std::atomic<bool>* dtor_entered;
-      std::thread::id* dtor_tid;
-      ~DestroySpy() {
-        *dtor_tid = std::this_thread::get_id();
-        dtor_entered->store(true, std::memory_order_release);
-        std::unique_lock lock(*dtor_mu);
-        dtor_cv->wait(lock, [&] { return *allow_dtor; });
-      }
-    };
-    std::mutex dtor_mu;
-    std::condition_variable dtor_cv;
-    bool allow_dtor = false;
-    std::atomic<bool> dtor_entered{false};
-    std::thread::id dtor_tid{};
+    // Queue spy_query FIRST so cleanup claims it first; its destructor waits for q_busy to finish.
+    // Cancelling both while CPU and I/O pools are full must hand off q_busy to another waiting thread
+    // from GoAwayLocked() rather than deadlocking behind spy_query's blocking destructor.
+    for (int iter = 0; iter < 5; ++iter) {
+      std::latch busy_done(1);
+      std::atomic<bool> dtor_entered{false};
+      std::thread::id dtor_tid{};
+      struct WaitingDestroySpy {
+        std::latch* busy_done;
+        std::atomic<bool>* dtor_entered;
+        std::thread::id* dtor_tid;
+        ~WaitingDestroySpy() {
+          *dtor_tid = std::this_thread::get_id();
+          dtor_entered->store(true, std::memory_order_release);
+          busy_done->wait();
+        }
+      };
 
-    CancelSource cancel_busy;
-    std::optional<ErrorCode> busy_code;
-    std::thread t_busy([&] {
-      Query q_busy = tight_session.Sql("SELECT 2");
-      busy_code = ExpectError([&] { (void)q_busy.Collect({.memory_limit = kLimit, .cancel = cancel_busy.token()}); });
-    });
-    const auto tight_ledger = detail::RuntimeAccess::Ledger(detail::RuntimeAccess::Bind(tight_session));
-    while (tight_ledger->waiting.load(std::memory_order_acquire) == 0) std::this_thread::yield();
+      CancelSource cancel_spy;
+      auto spy_query = detail::RuntimeAccess::Start(
+          detail::RuntimeAccess::Bind(tight_session),
+          [spy = std::make_shared<WaitingDestroySpy>(&busy_done, &dtor_entered, &dtor_tid)](
+              detail::QueryState&, std::size_t) {
+            (void)spy;
+            return detail::InvokeResult::Finished;
+          },
+          kLimit, {}, 1, {}, false, {}, SIZE_MAX, nullptr, 0, false, {}, true, cancel_spy.token());
+      const auto tight_ledger = detail::RuntimeAccess::Ledger(detail::RuntimeAccess::Bind(tight_session));
+      while (tight_ledger->waiting.load(std::memory_order_acquire) == 0) std::this_thread::yield();
 
-    // Also queue a query whose cleanup destructor blocks until after Cancel() returns, proving
-    // cancellation stays nonblocking and runs cleanup off the cancelling thread while CPU and I/O are full.
-    CancelSource cancel_spy;
-    auto spy_query = detail::RuntimeAccess::Start(
-        detail::RuntimeAccess::Bind(tight_session),
-        [spy = std::make_shared<DestroySpy>(&dtor_mu, &dtor_cv, &allow_dtor, &dtor_entered, &dtor_tid)](
-            detail::QueryState&, std::size_t) {
-          (void)spy;
-          return detail::InvokeResult::Finished;
-        },
-        kLimit, {}, 1, {}, false, {}, SIZE_MAX, nullptr, 0, false, {}, true, cancel_spy.token());
-    while (tight_ledger->waiting.load(std::memory_order_acquire) < 2) std::this_thread::yield();
+      CancelSource cancel_busy;
+      std::optional<ErrorCode> busy_code;
+      std::thread t_busy([&] {
+        Query q_busy = tight_session.Sql("SELECT 2");
+        busy_code = ExpectError([&] { (void)q_busy.Collect({.memory_limit = kLimit, .cancel = cancel_busy.token()}); });
+        busy_done.count_down();
+      });
+      while (tight_ledger->waiting.load(std::memory_order_acquire) < 2) std::this_thread::yield();
 
-    // Both Cancel() calls return without blocking on the occupied pools or on DestroySpy's destructor.
-    const auto cancel_tid = std::this_thread::get_id();
-    cancel_busy.Cancel();
-    cancel_spy.Cancel();
-    {
-      std::lock_guard lock(dtor_mu);
-      allow_dtor = true;
+      // Both Cancel() calls return without blocking on the occupied pools or on WaitingDestroySpy's destructor.
+      const auto cancel_tid = std::this_thread::get_id();
+      cancel_spy.Cancel();
+      cancel_busy.Cancel();
+      t_busy.join();
+      CHECK(busy_code == ErrorCode::Cancelled);
+      CHECK(ExpectError([&] { spy_query->Wait(); }) == ErrorCode::Cancelled);
+      CHECK(dtor_entered.load(std::memory_order_acquire));
+      CHECK(dtor_tid != cancel_tid);
     }
-    dtor_cv.notify_all();
-    t_busy.join();
-    CHECK(busy_code == ErrorCode::Cancelled);
-    CHECK(ExpectError([&] { spy_query->Wait(); }) == ErrorCode::Cancelled);
-    CHECK(dtor_entered.load(std::memory_order_acquire));
-    CHECK(dtor_tid != cancel_tid);
 
     {
       std::lock_guard lock(gate_mu);
@@ -693,6 +687,62 @@ void DelayedCancelCallbackStopsBetweenStepsAndPreservesErrorsAndPublish() {
       CHECK(hook_calls.load() == 1);
     }
     CHECK(steps.load() == 1);
+
+    release_blocker.count_down();
+    canceller.join();
+  }
+
+  // Cancel AFTER FinishOutput() has transitioned the query to Stopping while another accepted task
+  // is still pending and callback delivery is blocked: NextCleanupLocked() must record cancellation
+  // before Finalizing while preserving earlier errors and published writes.
+  enum class PostFinishMode { Plain, EarlierError, Published };
+  for (const PostFinishMode mode : {PostFinishMode::Plain, PostFinishMode::EarlierError, PostFinishMode::Published}) {
+    CancelSource cancel;
+    std::latch io_started{1}, finish_done{1}, release_io{1};
+    std::latch in_blocker{1}, release_blocker{1};
+    std::atomic<int> hook_calls{0};
+
+    auto query = detail::RuntimeAccess::Start(
+        binding,
+        [&](detail::QueryState& state, std::size_t ctx) -> detail::InvokeResult {
+          state.StartIO(ctx, [&] {
+            io_started.count_down();
+            release_io.wait();
+          });
+          io_started.wait();
+          if (mode == PostFinishMode::EarlierError) {
+            state.Fail(std::make_exception_ptr(EngineError(ErrorCode::IO, "disk read failed")));
+          } else if (mode == PostFinishMode::Published) {
+            state.MarkPublished();
+          }
+          state.FinishOutput();
+          finish_done.count_down();
+          return detail::InvokeResult::Finished;
+        },
+        std::nullopt,
+        [&] { ++hook_calls; },
+        /*contexts=*/1, std::nullopt, false, {}, SIZE_MAX, nullptr, 0, false, {}, true, cancel.token());
+
+    finish_done.wait();
+    const auto blocker = cancel.token().OnCancel([&] {
+      in_blocker.count_down();
+      release_blocker.wait();
+    });
+    std::thread canceller([&] { cancel.Cancel(); });
+    in_blocker.wait();
+    CHECK(cancel.token().cancelled());
+
+    release_io.count_down();
+    if (mode == PostFinishMode::Published) {
+      query->Wait();
+      CHECK(hook_calls.load() == 0);
+    } else if (mode == PostFinishMode::EarlierError) {
+      CHECK(ExpectError([&] { query->Wait(); }) == ErrorCode::IO);
+      CHECK(hook_calls.load() == 1);
+    } else {
+      CHECK(ExpectError([&] { query->Wait(); }) == ErrorCode::Cancelled);
+      CHECK(hook_calls.load() == 1);
+    }
 
     release_blocker.count_down();
     canceller.join();
