@@ -357,7 +357,7 @@ void FewOfManyKeys(const std::string& folder) {
   EnableParquetSql(session);
   session.Execute("CREATE TABLE memory AS SELECT (range % 100)::INTEGER AS k, 's' || range % 100 AS sym, range // 100 AS ts, range % 7 AS bid FROM range(5000)");
   session.Execute("CREATE TABLE trades AS SELECT k::INTEGER AS k, sym, at::BIGINT AS at FROM (VALUES (3, 's3', 47), (90, 's90', 49), (NULL, NULL, 48), (3, NULL, 49), (NULL, 's90', 49)) AS v(k, sym, at)");
-  const auto view = [&](const std::string& name, const std::string& order, uint64_t rows = 250) {
+  const auto view = [&](const std::string& name, const std::string& order, uint32_t rows = 250) {
     const auto path = folder + "/" + name + ".parquet";
     WriteParquet(session.Sql("SELECT * FROM memory ORDER BY " + order), path, {.row_group_rows = rows, .page_rows = rows});
     session.Execute("CREATE VIEW " + name + " AS SELECT * FROM read_parquet('" + path + "')");
