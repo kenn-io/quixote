@@ -4,6 +4,7 @@
 #include "nested.h"
 #include "nested_copy.h"
 #include "pair_filter.h"
+#include "build_range.h"
 #include "join_range.h"
 #include "join_lookup.h"
 #include "range_publisher.h"
@@ -266,7 +267,8 @@ uint64_t MixKey(uint64_t hash, uint64_t value) {
 inline std::string_view KeyText(const Column& col, uint64_t row) {
   if (col.children) [[unlikely]] return TextOfEntry(col, row);
   const auto at = col.offset + row, start = static_cast<uint64_t>(StringOffset(col, at));
-  return {reinterpret_cast<const char*>(col.values.data()) + start, static_cast<uint64_t>(StringOffset(col, at + 1)) - start};
+  return {reinterpret_cast<const char*>(col.values.data()) + start,
+          static_cast<size_t>(static_cast<uint64_t>(StringOffset(col, at + 1)) - start)};
 }
 
 // `key(k)` is the column of the key k, and `type(k)` its type.
@@ -606,6 +608,15 @@ bool ConsecutiveKeys(const Batch& batch, size_t key, int64_t low, QueryState& qu
 uint64_t KnownRows(const Input& input) {
   if (input.table) return input.table->num_rows();
   return (input.scan ? input.scan->EstimatedRows() : input.estimated_rows).value_or(0);
+}
+
+// What the tables of an index may take for more free places than they need. Then the many rows without a partner find out sooner. Nothing if
+// `probe_rows`, zero if nobody knows, are less than twice as many as the keys: to fill a larger table would take longer than it saves. The
+// join has not announced this, so what others will need is not free.
+uint64_t RoomForTables(BudgetState& state, uint64_t probe_rows, uint64_t keys) {
+  if (probe_rows && probe_rows / 2 < keys) return 0;
+  const auto free = std::min(state.Room(), state.Available());
+  return (free - std::min<uint64_t>(free, state.will_need.load(std::memory_order_relaxed))) / 16;
 }
 
 class IntegerIndex {
@@ -1129,6 +1140,7 @@ class IntegerIndex {
       parts_.emplace_back(first_.resource(),
                           KeyRange{static_cast<int64_t>(lo), static_cast<int64_t>(hi)});
     }
+    table_bytes_ = probe_rows ? RoomForTables(*query.budget()->state(), *probe_rows, first_.size()) / count : 0;
     return count;
   }
 
@@ -1275,6 +1287,7 @@ class IntegerIndex {
         chain.last = row;
       }
     }
+    part.table.loosen(table_bytes_);
   }
 
   // Whether Probe sets `partners` as well.
@@ -1530,6 +1543,7 @@ class IntegerIndex {
   std::pmr::vector<ExtractTask> extract_tasks_;
   std::pmr::vector<PairedRange> paired_ranges_;
   std::pmr::vector<Partition> parts_;
+  uint64_t table_bytes_ = 0;  // What the table of each part may take, see RoomForTables.
   RawArray<uint32_t> slots_;
   std::atomic<size_t> populated_{0};
   std::atomic<bool> ordered_duplicates_{false};
@@ -1751,9 +1765,9 @@ class BuildStore {
 
   // Whether an exact bitmap of the build keys can settle the join in the probe
   // scan, with no index and nothing of the build side in the output.
-  bool MaySettleInScan(const JoinFilters* filters) const {
-    if (!filters || filters->probe_gate || !plan_.left.input->scan || plan_.filter ||
-        !integer_.enabled || plan_.right_keys.size() != 1) return false;
+  bool MaySettleInScan(const JoinFilters* filters) const { return filters && !filters->probe_gate && ScanMaySettle(); }
+  bool ScanMaySettle() const {
+    if (!plan_.left.input->scan || plan_.filter || !integer_.enabled || plan_.right_keys.size() != 1) return false;
     if (plan_.type == JoinType::LeftSemi) return true;
     return plan_.type == JoinType::Inner && (plan_.schema.fields.empty() || (!plan_.output_columns.empty() &&
         plan_.output_columns.back() < plan_.left.plan->schema.fields.size()));
@@ -2062,7 +2076,7 @@ class BuildStore {
         if (query.IsTerminal()) return;
         const auto row = rows_[pos];
         const auto& batch = batches_[row.batch];
-        const auto n = std::min<size_t>({kLookup, t.key_end - pos, batch.num_rows() - row.offset});
+        const auto n = static_cast<size_t>(std::min<uint64_t>({kLookup, t.key_end - pos, batch.num_rows() - row.offset}));
         LoadKey(Columns(batch)[key], type, row.offset, n, keys.data());
         added += pf.filter->InsertRangeAtomic(std::span(keys).first(n));
         pos += n;
@@ -2138,6 +2152,7 @@ class BuildStore {
   void FinishBuild(const std::shared_ptr<QueryBudget>& budget = {}, uint64_t coded_mask = 0,
                    std::optional<uint64_t> probe_rows = std::nullopt, size_t contexts = 1) {
     integer_.FinishBuild(next_);
+    if (budget && !integer_.enabled) index_.loosen(RoomForTables(*budget->state(), probe_rows.value_or(0), index_.num_inserted()));
     if (!keyless_ && !integer_.enabled && !next_.empty() && !has_duplicates_) next_.Release();
     if (!budget || !coded_mask || !rows_.size() || rows_.size() > kMaxBuildDictRows || KeysOnly() || batches_.empty())
       return;
@@ -2211,7 +2226,8 @@ class BuildStore {
   }
   // The number of tasks that put the tables of all parts into one. None if one thread has to insert the rows.
   size_t PrepareMerge() {
-    if (partitioned_) TryPartitioned([&] { partitioned_->BeginMerge(index_, chains_); });
+    if (partitioned_)
+      TryPartitioned([&] { partitioned_->BeginMerge(index_, chains_, RoomForTables(*budget_state_, KnownRows(*plan_.left.input), rows_.size())); });
     DropFailedPartitions();
     return partitioned_ ? partitioned_->parts() : 0;
   }
@@ -4669,11 +4685,15 @@ class GraceJoin {
     uint64_t distinct = 0;
     if (filter) {
       const auto& col = columns[filter_key_];
-      const bool wide = schema.fields[filter_key_].type == Type::Int64;
+      const auto key_type = schema.fields[filter_key_].type;
+      const auto key = [&](uint32_t i) -> int64_t {
+        if (key_type == Type::Int64) return Read<int64_t>(col, i);
+        return IntegerKey(key_type) ? Read<int32_t>(col, i) : static_cast<int64_t>(KeyValue(key_type, col, i));
+      };
       std::array<int64_t, 256> values;
       size_t count = 0;
       for (uint32_t i = 0; i < n; ++i) {
-        if (Valid(col, i)) values[count++] = wide ? Read<int64_t>(col, i) : Read<int32_t>(col, i);
+        if (Valid(col, i)) values[count++] = key(i);
         if (count == values.size() || (count && i + 1 == n)) {
           distinct += filter->InsertRangeAtomic(std::span(values).first(count));
           count = 0;
@@ -5301,20 +5321,24 @@ class JoinState {
     RebuildOutputSizing();
     if (!resource_->ledger()->spill && !LeftOnly(plan.type) && plan.right_keys.size() == 1 &&
         IntegerKey(plan.right.plan->schema.fields[plan.right_keys.front()].type) &&
-        (RightOnly(plan.type) || plan.schema.fields.empty() || plan.output_columns.empty() ||
-         plan.output_columns.back() >= plan.left.plan->schema.fields.size()))
+        (plan.schema.fields.empty() || !store_->ScanMaySettle()))
       sequence_.emplace();
   }
 
   // A build side that spills tells the source nothing.
   void SetBounds(const JoinBounds& bounds) { bounds_ = bounds; }
   void SetOnlyRow(std::shared_ptr<OnlyRow> row) { only_row_ = std::move(row); }
+  void SetBuildRange(std::shared_ptr<BuildRange> range) { build_range_ = std::move(range); }
 
   InvokeResult Invoke(QueryState& query, std::size_t index, OutputState& left, OutputState& right,
                       OutputState& output, std::atomic<bool>& built, JoinFilters* filters) {
     if (!built) {
       // Probe batches may queue behind a covering filter. Only a finished
       // index may consume them.
+      auto open = [&] {
+        built = true;
+        if (filters && filters->probe_gate) *filters->probe_gate = true;
+      };
       auto complete_publish = [&] {
         if (!query.IsTerminal()) {
           if (bounds_.source && !store_->TellSource(bounds_, query)) return;
@@ -5328,8 +5352,9 @@ class JoinState {
             if (auto terms = RangeTerms::Find(plan_)) range_.emplace(plan_, std::move(*terms), resource_, budget_, locals_.size());
           output.Hold(resource_, store_->OwnedBytes(*budget_));
           if (only_row_ && store_->row_count() == 1) only_row_->Set(plan_.right.plan->schema, store_->FirstRow());
-          built = true;
-          if (filters && filters->probe_gate) *filters->probe_gate = true;
+          // This reads each row, and the caller may have the lock. So it is a phase of its own, and the left side waits for that.
+          if (build_range_ && build_range_->Wants(store_->row_count())) build_phase_.store(BuildPhase::Range, std::memory_order_release);
+          else open();
         }
       };
       auto publish = [&] {
@@ -5597,6 +5622,13 @@ class JoinState {
           }
           wake = true;
         }
+      } else if (phase_state == BuildPhase::Range) {
+        if (range_taken_.exchange(true, std::memory_order_relaxed)) return InvokeResult::Waiting;
+        ProfileScope phase(output.op, "HashJoin.Build", ProfilePhase::Build);
+        build_range_->Set(store_->batches(), query, budget_);
+        if (query.IsTerminal()) return InvokeResult::Cancelled;
+        open();
+        wake = true;
       } else {
         const auto total = filter_insert_tasks_.load(std::memory_order_acquire);
         const auto task = next_filter_insert_.fetch_add(1, std::memory_order_relaxed);
@@ -6872,7 +6904,7 @@ class JoinState {
   bool left_in_memory_ = false;
   bool tests_runs_ = false;  // whether the filter allows ExpandRuns in place of Expand
   enum class BuildPhase : uint8_t {
-    Ingest, Extract, MembershipZero, MembershipInsert, Build, Merge, FilterZero, FilterInsert
+    Ingest, Extract, MembershipZero, MembershipInsert, Build, Merge, FilterZero, FilterInsert, Range
   };
   std::atomic<bool> received_build_batch_{false};
   std::atomic<BuildPhase> build_phase_{BuildPhase::Ingest};
@@ -6889,6 +6921,8 @@ class JoinState {
   bool filter_only_ = false;
   JoinBounds bounds_;
   std::shared_ptr<OnlyRow> only_row_;  // Who waits for the right side wants to know it.
+  std::shared_ptr<BuildRange> build_range_;  // The same.
+  std::atomic<bool> range_taken_{false};  // by the context that computes it
   // Each range changes these under the lock. They are next to it, so that few
   // cache lines move to the next context.
   alignas(64) std::mutex mutex_;
@@ -7031,7 +7065,7 @@ std::shared_ptr<const JoinPlan> BindJoin(JoinChild left, JoinChild right,
 Invocation MakeJoinPipeline(std::shared_ptr<const JoinPlan> plan, std::shared_ptr<OutputState> left,
     std::shared_ptr<OutputState> right, std::shared_ptr<OutputState> output,
     std::shared_ptr<std::atomic<bool>> built, std::size_t contexts, std::shared_ptr<JoinFilters> filters,
-    JoinBounds bounds, std::shared_ptr<OnlyRow> only_row) {
+    JoinBounds bounds, std::shared_ptr<OnlyRow> only_row, std::shared_ptr<BuildRange> build_range) {
   struct Lazy {
     std::once_flag init;
     std::shared_ptr<JoinState> state;
@@ -7053,12 +7087,14 @@ Invocation MakeJoinPipeline(std::shared_ptr<const JoinPlan> plan, std::shared_pt
             r, query.budget(), *plan, contexts, *output, steps);
         lazy->spill->SetBounds(bounds);
         lazy->spill->SetOnlyRow(only_row);
+        lazy->spill->SetBuildRange(build_range);
         return;
       }
       lazy->state = std::allocate_shared<JoinState>(ResourceAllocator<JoinState>(r),
           r, query.budget(), *plan, contexts, *output);
       lazy->state->SetBounds(bounds);
       lazy->state->SetOnlyRow(only_row);
+      lazy->state->SetBuildRange(build_range);
     });
     if (lazy->spill) return lazy->spill->Invoke(query, index, *left, *right, *output, *built, filters.get());
     return lazy->state->Invoke(query, index, *left, *right, *output, *built, filters.get());

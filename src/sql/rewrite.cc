@@ -515,7 +515,8 @@ Table WriteVersion(const Table& table, const TableChanges& changes, const NewVer
   });
   if (!change.AtEnd()) {
     if (!change.IsNewRow()) throw EngineError(ErrorCode::Internal, "a change has no row in the table");
-    for (auto b = change.batch(), begin = size_t{change.row()}; b < added.size(); ++b, begin = 0)
+    uint64_t begin = change.row();
+    for (size_t b = change.batch(); b < added.size(); ++b, begin = 0)
       if (begin < added[b].num_rows())
         parts.push_back(std::vector{Piece{.batch = b, .begin = begin, .rows = added[b].num_rows() - begin, .added = true}});
   }

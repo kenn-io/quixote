@@ -24,11 +24,12 @@ def columns():
     }
 
 
+@pytest.mark.parametrize("mebibytes", [3, 16])
 @pytest.mark.parametrize("first, second", [("plain", "plain"), ("dictionary", "plain"), ("views", "views"), ("dictionary", "dictionary")])
-def test_first_rows_behind_a_filter(columns, first, second):
+def test_first_rows_behind_a_filter(columns, first, second, mebibytes):
     places = list(range(ROWS))
     table = pa.table({"i": places, "v": [place * 7919 % 1000 for place in places], "d": columns[first], "e": columns[second]})
-    with qe.Runtime(cpu_threads=4) as runtime, qe.Session(runtime, query_memory_limit=16 << 20) as session:
+    with qe.Runtime(cpu_threads=4) as runtime, qe.Session(runtime, query_memory_limit=mebibytes << 20) as session:
         session.register("t", session.from_arrow(table))
         got = pa.table(session.sql("SELECT i, d, e FROM t WHERE i % 2 = 1 ORDER BY v, i LIMIT 40").collect())
     wanted = sorted((place * 7919 % 1000, place) for place in places if place % 2)[:40]

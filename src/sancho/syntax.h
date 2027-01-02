@@ -52,6 +52,9 @@ struct Files {
 // Finds the files that a program uses, and those that they use. `given` has their texts under their names. `check` is called before each text is read, and
 // throws if nobody waits for this any more.
 Files Gather(std::string_view program, const std::map<std::string, std::string>& given, const std::function<void()>& check = {});
+// The names of the files that this text itself uses, for a caller that has to read them first. It says nothing of a mistake in the text, and can then
+// leave out some: who runs the program hears of it.
+std::vector<std::string> UsedFiles(std::string_view text);
 
 // What a file declares has a name of its own among all files. Nobody sees what is added to it: messages leave it out, by Shown(). Two names that are
 // shown the same can be of two files, so what a name means is always asked of the text that has it, see Seen.

@@ -142,7 +142,9 @@ struct Driver {
   size_t fields = 0;         // Then a batch has two rows with a record of so many fields.
   uint64_t limit = 1 << 20;
   int64_t batches = kBatches;
+  int64_t batch_rows = kBatchRows;  // without long texts or fields
   uint64_t page = 0;         // Then each column of a batch is a small part of so many bytes.
+  bool one_page = false;     // The keys of all batches are in the same page.
   std::mt19937 random{};
   std::function<void(QueryBudget&)> before_step = [](QueryBudget&) {};
   size_t contexts = 1;
@@ -159,7 +161,7 @@ struct Driver {
     const auto third = fields ? Type::Struct(record_fields) : long_texts || caller_texts ? Type::Utf8 : Type::Int64;
     const auto caller = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 64 << 20);
     const Schema schema{{{"k", Type::Int64, false, {}}, {"i", Type::Int64, false, {}}, {"v", third, false, {}}}, {}};
-    const int64_t rows = long_texts || fields ? 2 : kBatchRows, all = batches * rows;
+    const int64_t rows = long_texts || fields ? 2 : batch_rows, all = batches * rows;
     const auto key = [&](int64_t i) { return (long_texts ? i / 2 : i) * 7919 % (long_texts ? 5 : keys); };  // Two long rows of a batch are equal.
     const auto runtime = MakeTestRuntime({1, 1, 16 << 20, disk});
     Session session(runtime, limit);
@@ -178,14 +180,21 @@ struct Driver {
       channel->cutoff = std::make_shared<TopKCutoff>(0, Type::Int64, plan->order.front(), true);
     }
     auto invoke = MakeSortPipeline(std::make_shared<Input>(schema, channel), plan, output, false, contexts);
+    Buffer keys_page;
     const auto batch = [&](const std::shared_ptr<QueryBudget>& budget, int64_t first) {
       std::vector<Column> columns;
+      if (one_page && !keys_page.size()) {
+        auto values = MutableBuffer::Allocate(budget, all * sizeof(int64_t));
+        for (int64_t i = 0; i < all; ++i) reinterpret_cast<int64_t*>(values.data())[i] = key(i);
+        keys_page = std::move(values).Freeze();
+      }
       const auto numbers = [&](const auto& number) {
         auto values = MutableBuffer::Allocate(budget, std::max(page, rows * sizeof(int64_t)));
         for (int64_t row = 0; row < rows; ++row) reinterpret_cast<int64_t*>(values.data())[row] = number(first + row);
         columns.push_back({std::move(values).Freeze().Slice(0, rows * sizeof(int64_t)), {}});
       };
-      numbers(key);
+      if (one_page) columns.push_back({keys_page.Slice(first * sizeof(int64_t), rows * sizeof(int64_t)), {}});
+      else numbers(key);
       numbers([](int64_t i) { return i; });
       const std::string text(long_texts, 'x');
       if (caller_texts) {
@@ -207,7 +216,7 @@ struct Driver {
       const auto& budget = query.budget();
       before_step(*budget);
       if (!channel->batch && !channel->finished && Room(*budget) > uint64_t(32 << 10) + 4 * long_texts) {
-        if (given == batches) channel->finished = true;
+        if (given == batches) channel->finished = true, keys_page = {};
         else {
           const auto first = order[given++] * rows;
           channel->PushBatch(batch(budget, first), first);
@@ -343,8 +352,31 @@ void ShortRunsFindABound(const std::filesystem::path& disk) {
       }
 }
 
+// A heap looks at 2,048 rows in one step, and can write what it has before it has seen the rest of a batch. Then it copies the best of that
+// rest. Those still come after equal rows of the batch that are on disk.
+void AHeapWritesInTheMiddleOfABatch(const std::filesystem::path& disk) {
+  const Free free(4 << 10);
+  sort_step_rows.spill_heap = sort_step_rows.heap = 16384;
+  for (const int64_t keys : {2, 7}) {
+    Driver sort{.disk = disk, .ordered = false, .batches = 8, .batch_rows = 12000, .keys = keys, .wanted = 1000};
+    CHECK(sort.Run());
+  }
+}
+
+// The 100 best rows are in many batches, and each of these is a small part of large pages. All pages together do not fit, but the rows do. So
+// the heap has to go by what the pages take, and not by the rows of the batches. Some columns can stay in a page when others begin one.
+void AHeapLetsGoOfLargePages(const std::filesystem::path& disk) {
+  const Free free(4 << 10);
+  sort_step_rows.spill_heap = sort_step_rows.heap = 16384;
+  sort_step_rows.piece = 32 << 10;
+  for (const bool one_page : {false, true}) {
+    Driver sort{.disk = disk, .ordered = false, .limit = 6 << 20, .batches = 200, .batch_rows = 20, .page = 160 << 10, .one_page = one_page, .keys = 11987, .wanted = 100};
+    CHECK(!sort.Run());
+  }
+}
+
 // Others have half of the memory. To write the few rows of a small limit would give next to nothing back, so they stay. But a
-// few rows can keep large pages in memory. Then the sort has to let go of these.
+// few rows can keep large pages in memory. Then the sort has to let go of these. A heap copies its rows out of them, and needs no disk.
 void FewRowsStayInMemory(const std::filesystem::path& disk) {
   constexpr uint64_t kLimit = 12 << 20, kFree = 6 << 20;
   for (const size_t heap : {0, 16384})  // With batches, or with a heap.
@@ -360,7 +392,7 @@ void FewRowsStayInMemory(const std::filesystem::path& disk) {
           *least = std::min(*least, Driver::Room(budget));
         };
         const auto written = sort.Run();
-        CHECK(!page ? !written : page < 200 << 10 || written);
+        CHECK(!page || heap ? !written : page < 200 << 10 || written);
         // What the sort keeps, a batch that waits for it, one that it takes, and the block that it writes.
         CHECK(*least >= kFree * 7 / 8 - 6 * page - (64 << 10));
       }
@@ -514,6 +546,8 @@ int main(int argc, char** argv) {
   RUN(ASortHeedsTheOthers(disk.path));
   RUN(OthersTakeMemoryAtAnyMoment(disk.path));
   RUN(ShortRunsFindABound(disk.path));
+  RUN(AHeapWritesInTheMiddleOfABatch(disk.path));
+  RUN(AHeapLetsGoOfLargePages(disk.path));
   RUN(FewRowsStayInMemory(disk.path));
   RUN(AllThatTheRowsKeepCounts(disk.path));
   RUN(NoRowsAndNoMemory(disk.path));

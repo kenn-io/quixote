@@ -3,6 +3,7 @@
 // right rows or the memory error, comes to an end, and keeps nothing.
 //
 //   sort_refusals_test           some of the combinations, and of each some of the requests
+//   sort_refusals_test rare      the same for cases that need a certain moment
 //   sort_refusals_test all N OF  part N of so many of all combinations, with every request. All together takes 20 minutes.
 #include <algorithm>
 #include <filesystem>
@@ -289,30 +290,33 @@ void RefuseLargePieces(const Sort& sort, const std::filesystem::path& disk, bool
     }
   }
 }
-}  // namespace
-
-int main(int argc, char** argv) {
-  const Directory disk;
-  sort_step_rows = {.order = 500, .output = 200, .heap = 100, .heaps = 100, .sample = 200, .cut = 4, .free = 1 << 10, .piece = 1 << 10, .divided = 0};
-  const bool all = argc > 3;
-  const size_t part = all ? std::stoul(argv[2]) : 0, parts = all ? std::stoul(argv[3]) : 1;
+// Which of the cases run, and what came of them.
+struct Chosen {
+  const bool all;  // Of all combinations and requests, or only of a sample.
+  const size_t part, parts;
   size_t number = 0;
   Tally tally;
+};
+const Shape many{"many batches", std::vector<int64_t>(60, 400)};
+
+// Each shape, and sorts that several contexts do together.
+void Sorts(Chosen& chosen, const std::filesystem::path& disk) {
+  auto& [all, part, parts, number, tally] = chosen;
   for (const auto& shape : shapes) {
     for (const auto by : {By::Codes, By::Numbers, By::TextKeys}) {
       // With the second limit it looks for a bound, or takes a heap where it would go to disk. The third one leaves out too few rows.
       const uint64_t rows = by == By::Codes ? 2400 : 600;
       for (const auto row_limit : {std::optional<uint64_t>{}, std::optional<uint64_t>{110}, std::optional<uint64_t>{rows * 5 / 8}}) {
         for (unsigned other = 0; other < 8; ++other, ++number) {
-          if (all ? number % parts != part : number / 8 * 3 % 8 != other) continue;
+          if (all ? number % parts != part : number / 8 * 3 % 8 != other || number / 8 % 2) continue;  // Every second one, each in one way.
           const Sort sort{shape, by, row_limit, (other & 1) != 0, other & 2 ? size_t{3} : size_t{1}, (other & 4) == 0};
-          const auto fits = sort.Least(disk.path, true), works = sort.Least(disk.path, false);
+          const auto fits = sort.Least(disk, true), works = sort.Least(disk, false);
           const auto before = tally;
-          RefuseLargePieces(sort, disk.path, !all);
+          RefuseLargePieces(sort, disk, !all);
           const auto close = fits + fits / 20, on_disk = (fits + works) / 2;
-          if (all) RefuseEach(sort, close, disk.path, 0, tally), RefuseEach(sort, on_disk, disk.path, 0, tally);
-          else RefuseEach(sort, close, disk.path, 5, tally, {1, 12}), RefuseEach(sort, on_disk, disk.path, 5, tally, {3, SIZE_MAX});
-          CancelEach(sort, close, disk.path, !all), CancelEach(sort, on_disk, disk.path, !all);
+          if (all) RefuseEach(sort, close, disk, 0, tally), RefuseEach(sort, on_disk, disk, 0, tally);
+          else RefuseEach(sort, close, disk, 5, tally, {1, 12}), RefuseEach(sort, on_disk, disk, 5, tally, {3, SIZE_MAX});
+          CancelEach(sort, close, disk, !all), CancelEach(sort, on_disk, disk, !all);
           if (all) std::cout << sort.Show(fits) << ": " << tally.runs - before.runs << " runs, " << tally.failed - before.failed << " failed, " << tally.wrote - before.wrote << " wrote" << std::endl;
         }
       }
@@ -320,13 +324,12 @@ int main(int argc, char** argv) {
   }
   // Several contexts write the runs, and merge them in many small parts. A context that is refused leaves the run to the others. Of
   // the merge, the first part has to go on where it was, and the others begin again.
-  const Shape many{"many batches", std::vector<int64_t>(60, 400)};
   for (const bool ordered : {true, false}) {
     for (const uint64_t memory : {320 << 10, 380 << 10}) {
       if (all ? number++ % parts != part : ordered != (memory < 350 << 10)) continue;
       const Sort sort{many, By::Numbers, {}, false, 4, ordered};
       const auto divided = MergeParts::Divided().load(), shared = RunWriter::Shared().load();
-      RefuseEach(sort, memory, disk.path, all ? 0 : 12, tally), CancelEach(sort, memory, disk.path, !all);
+      RefuseEach(sort, memory, disk, all ? 0 : 6, tally), CancelEach(sort, memory, disk, !all);
       CHECK(MergeParts::Divided() - divided > 20 && RunWriter::Shared() - shared > 20);
     }
   }
@@ -339,15 +342,20 @@ int main(int argc, char** argv) {
     if (all && number++ % parts != part) continue;
     const Sort sort{shape, by, {}, collect, 4, ordered};
     const auto before = SortsSplit().load();
-    CHECK(!sort.Run(kib << 10, disk.path).failed && SortsSplit() == before + 1);
+    CHECK(!sort.Run(kib << 10, disk).failed && SortsSplit() == before + 1);
     // One refusal hardly ever ends in the memory error. It did in every second place when the sort left so many runs that only one
     // context could merge them, because that one cannot begin again.
     Tally once;
-    RefuseEach(sort, kib << 10, disk.path, all ? 0 : 12, once, {1}), CancelEach(sort, kib << 10, disk.path, !all);
+    RefuseEach(sort, kib << 10, disk, all ? 0 : 8, once, {1}), CancelEach(sort, kib << 10, disk, !all);
     CHECK(once.failed * 4 < once.runs);
     tally.runs += once.runs, tally.failed += once.failed, tally.wrote += once.wrote;
-    RefuseEach(sort, kib << 10, disk.path, all ? 0 : 5, tally, all ? std::vector<size_t>{3, 12, SIZE_MAX} : std::vector<size_t>{12});
+    RefuseEach(sort, kib << 10, disk, all ? 0 : 3, tally, all ? std::vector<size_t>{3, 12, SIZE_MAX} : std::vector<size_t>{12});
   }
+}
+
+// What needs a certain moment: batches that are divided together, the last merge, and what several contexts share.
+void RareCases(Chosen& chosen, const std::filesystem::path& disk) {
+  auto& [all, part, parts, number, tally] = chosen;
   // Of several batches that are divided together, one gets no memory for it. Then none of their rows may stay, and with little memory
   // they end up in different runs. Their many equal rows have to keep the order of the input all the same.
   const struct { int64_t batches, rows; uint64_t kib, large; } ties[]{{196, 60, 860, 7000}, {100, 120, 820, 7700}};
@@ -356,14 +364,32 @@ int main(int argc, char** argv) {
     const Shape shape{"many short batches", std::vector<int64_t>(batches, rows), Texts::Short, 8};
     const Sort sort{shape, By::Codes, {}, false, 4, true};
     const auto before = SortsSplit().load();
-    const auto usual = sort.Run(kib << 10, disk.path);
+    const auto usual = sort.Run(kib << 10, disk);
     CHECK(!usual.failed && SortsSplit() == before + 1 && usual.finished > usual.last);
     for (auto first = usual.last + 1; first <= usual.finished; first += all ? 1 : 5) try {
-      (void)sort.Run(kib << 10, disk.path, {.first = first, .times = 1, .large = large});
+      (void)sort.Run(kib << 10, disk, {.first = first, .times = 1, .large = large});
     } catch (...) {
       std::cerr << sort.Show(kib << 10, {first, 1}) << ", and then none for " << large << " bytes" << std::endl;
       throw;
     }
+  }
+  // One context does the last merge, because there are more runs than several can merge with this memory, or because there is no other.
+  // Once rows have gone out it cannot begin again. But it can ask once more, for a batch of rows or for the next block of a run. Only if
+  // the memory never comes back, the query ends in the error.
+  const Shape short_batches{"short batches", std::vector<int64_t>(200, 60)};
+  const struct { By by; size_t contexts; uint64_t kib; } merges[]{{By::Codes, 4, 400}, {By::Numbers, 1, 200}, {By::TextKeys, 1, 300}};
+  for (const auto& [by, contexts, kib] : merges) {
+    if (all && number++ % parts != part) continue;
+    const Sort sort{short_batches, by, {}, false, contexts, false};
+    const auto divided_before = MergeParts::Divided().load();
+    const auto usual = sort.Run(kib << 10, disk);
+    CHECK(!usual.failed && usual.written && MergeParts::Divided() == divided_before);
+    Tally once;
+    RefuseEach(sort, kib << 10, disk, all ? 0 : 20, once, {1}), CancelEach(sort, kib << 10, disk, !all);
+    CHECK(once.failed * 5 < once.runs);  // It was more than a third.
+    const auto late = usual.asked * 9 / 10;  // While rows go out.
+    CHECK(!sort.Run(kib << 10, disk, {late, 3}).failed && sort.Run(kib << 10, disk, {late, SIZE_MAX}).failed);
+    tally.runs += once.runs, tally.failed += once.failed, tally.wrote += once.wrote;
   }
   // Batches without rows make no difference, also if the sort takes several at once. It must not note them.
   std::vector<int64_t> with_rows(134, 300), sparse;
@@ -374,21 +400,21 @@ int main(int argc, char** argv) {
     uint64_t with_empty = 0, without = 0;
     for (const bool ordered : {true, false}) {
       for (uint64_t kib = 460; kib <= 740; kib += 40) {
-        const auto some = Sort{empty, By::Numbers, {}, false, 4, ordered}.Run(kib << 10, disk.path), none = Sort{dense, By::Numbers, {}, false, 4, ordered}.Run(kib << 10, disk.path);
+        const auto some = Sort{empty, By::Numbers, {}, false, 4, ordered}.Run(kib << 10, disk), none = Sort{dense, By::Numbers, {}, false, 4, ordered}.Run(kib << 10, disk);
         CHECK(!some.failed && !none.failed);
         with_empty += some.written, without += none.written;
       }
     }
     CHECK(SortsSplit() > splits_before + 10 && with_empty < without + without / 20);
     const Sort refused{empty, By::Numbers, {}, false, 4, false};
-    RefuseEach(refused, 600 << 10, disk.path, all ? 0 : 5, tally, {1}), CancelEach(refused, 600 << 10, disk.path, !all);
+    RefuseEach(refused, 600 << 10, disk, all ? 0 : 5, tally, {1}), CancelEach(refused, 600 << 10, disk, !all);
   }
   // Rows with equal keys stay in the order of the input, which comes in another order here, also where a border between two parts
   // lies among them.
   const Shape few{"few keys", std::vector<int64_t>(20, 2000)};
   for (const uint64_t memory : {1000 << 10, 1400 << 10}) {
     const auto divided = MergeParts::Divided().load(), shared = RunWriter::Shared().load();
-    const auto got = Sort{few, By::Codes, 16000, false, 4, false}.Run(memory, disk.path);
+    const auto got = Sort{few, By::Codes, 16000, false, 4, false}.Run(memory, disk);
     CHECK(!got.failed && MergeParts::Divided() > divided && RunWriter::Shared() > shared);
   }
   // If there is no memory for what several contexts share when they write a run, one of them writes it. What the library adds to
@@ -396,20 +422,32 @@ int main(int argc, char** argv) {
   size_t written_alone = 0;
   for (uint64_t bytes = sizeof(RunWriter) + 16; bytes <= sizeof(RunWriter) + 64; bytes += 8) {
     const auto shared = RunWriter::Shared().load();
-    const auto got = Sort{many, By::Numbers, {}, false, 4, true}.Run(380 << 10, disk.path, {1, SIZE_MAX, bytes, bytes});
+    const auto got = Sort{many, By::Numbers, {}, false, 4, true}.Run(380 << 10, disk, {1, SIZE_MAX, bytes, bytes});
     written_alone += got.asked && !got.failed && got.written && RunWriter::Shared() == shared;
   }
   CHECK(written_alone);
   // The disk gets the space of merged runs back before the next merge, also from those that several contexts have written.
   const Shape longer{"longer batches", std::vector<int64_t>(60, 1600)};
-  const auto twice = Sort{longer, By::Numbers, {}, false, 4, true}.Run(260 << 10, disk.path);
+  const auto twice = Sort{longer, By::Numbers, {}, false, 4, true}.Run(260 << 10, disk);
   CHECK(!twice.failed && twice.written > 1500 << 10 && twice.peak < twice.written / 6 * 5);
   // Also if there is no memory to merge them in parts, so that one context merges runs that are merged already with others that are not.
   const Shape most{"most batches", std::vector<int64_t>(180, 4000)};
   const auto divided = MergeParts::Divided().load();
-  const auto alone = Sort{most, By::Numbers, {}, false, 4, true}.Run(1700 << 10, disk.path, {.plan = true});
+  const auto alone = Sort{most, By::Numbers, {}, false, 4, true}.Run(1700 << 10, disk, {.plan = true});
   CHECK(!alone.failed && MergeParts::Divided() == divided && alone.written > 15'000 << 10 && alone.peak < alone.written / 5 * 4);
+}
+}  // namespace
+
+int main(int argc, char** argv) {
+  const Directory disk;
+  sort_step_rows = {.order = 500, .output = 200, .heap = 100, .heaps = 100, .sample = 200, .cut = 4, .free = 1 << 10, .piece = 1 << 10, .divided = 0};
+  const bool all = argc > 3, rare = argc == 2;
+  CHECK(!rare || argv[1] == std::string("rare"));
+  Chosen chosen{all, all ? std::stoul(argv[2]) : 0, all ? std::stoul(argv[3]) : 1};
+  if (!rare) Sorts(chosen, disk.path);
+  if (all || rare) RareCases(chosen, disk.path);
+  const auto& tally = chosen.tally;
   std::cout << MergeParts::Divided() << " merges divided, " << RunWriter::Shared() << " runs written by several contexts" << std::endl;
   std::cout << tally.runs << " runs, " << tally.failed << " with the memory error, " << tally.wrote << " to disk only because of a refusal" << std::endl;
-  CHECK(all || (tally.failed && tally.wrote && tally.failed + tally.wrote < tally.runs));
+  CHECK(all || (tally.failed && (rare || tally.wrote) && tally.failed + tally.wrote < tally.runs));
 }
