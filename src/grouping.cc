@@ -1227,7 +1227,10 @@ void GroupState::MergeCountBlock(const GroupState& other, size_t begin, size_t w
 }
 
 size_t GroupState::MergeDistinctRange(const GroupState& other, size_t begin, size_t count, DenseCarries& carries) {
-  if (other.null_group_ && !begin && count) carries.emplace_back(kNullOffset, other.null_count_);
+  if (!begin && count && other.null_group_) {
+    null_group_ = true;
+    null_count_ += other.null_count_;
+  }
   const auto before = WordsBefore(other);
   const auto end = std::min(begin + count, before + other.distinct_bits_.size());
   begin = std::max(begin, before);
@@ -1253,14 +1256,7 @@ size_t GroupState::MergeDistinctRange(const GroupState& other, size_t begin, siz
 
 void GroupState::FinishDistinctRange(size_t added, const DenseCarries& carries) {
   distinct_count_ += added;
-  for (const auto& [offset, amount] : carries) {
-    if (offset == kNullOffset) {
-      null_group_ = true;
-      null_count_ += amount;
-    } else {
-      count_carries_[offset] += amount;
-    }
-  }
+  for (const auto& [offset, amount] : carries) count_carries_[offset] += amount;
 }
 
 void GroupState::PutAside(GroupState& empty) {
@@ -1315,7 +1311,7 @@ void GroupState::MaterializeDistinct() {
 size_t GroupState::DistinctRows(size_t begin, size_t words) const {
   size_t rows = 0;
   for (auto word : std::span(distinct_bits_).subspan(begin, words)) rows += std::popcount(word);
-  return rows + (null_group_ && !begin && words);
+  return rows + (!begin && words && null_group_);
 }
 
 Batch GroupState::EmitDistinct(const std::shared_ptr<QueryBudget>& budget, size_t begin, size_t count,

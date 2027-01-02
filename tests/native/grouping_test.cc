@@ -1266,7 +1266,7 @@ void DenseCountsKeepNullBesideThem() {
       std::vector<std::unique_ptr<GroupState>> all;
       for (int i = 0; i < 4; ++i) all.push_back(std::make_unique<GroupState>(&resource, plan, &resource));
       auto& wide = *all[0];
-      CHECK(add(wide, 6007, 40, 100) && add(wide, 3001, 40, 0) && add(wide, 50, 1, 1) && add(wide, 3001, 40, 4, true));
+      CHECK(add(wide, 6007, 40, 100) && add(wide, 3001, 40, 0) && add(wide, 50, 1, 1) && add(wide, 3001, 40, 5, true));
       // Only NULLs need no arrays, and do not keep them from coming later.
       CHECK(!add(*all[1], 50, 1, 1) && !add(*all[1], 60, 1, 1, true) && all[1]->size() == 1);
       CHECK(add(*all[1], 3001, 7, 50) && all[1]->DistinctWords());
@@ -1282,11 +1282,16 @@ void DenseCountsKeepNullBesideThem() {
     {
       const auto all = states();
       auto& target = *all[0];
-      for (auto* other : {all[1].get(), all[3].get()}) {
-        CHECK(target.CoversDistinct(*other));
-        target.MergeDistinctWords(*other, 0, 100);
-        target.MergeDistinctWords(*other, 100, target.DistinctWords() - 100);
-      }
+      const auto merge = [](GroupState& to, const GroupState& from) {
+        CHECK(to.CoversDistinct(from));
+        to.MergeDistinctWords(from, 0, 100);
+        to.MergeDistinctWords(from, 100, to.DistinctWords() - 100);
+      };
+      // The first one of these has each key of the other, but no NULL before.
+      CHECK(all[3]->size() == 3001);
+      merge(*all[3], *all[1]);
+      CHECK(all[3]->size() == 3002 && all[3]->DistinctRows(0, all[3]->DistinctWords()) == 3002);
+      merge(target, *all[3]);
       CHECK(target.FitsDense(*all[2]));
       target.AddToDense(*all[2]);
       const auto words = target.DistinctWords();

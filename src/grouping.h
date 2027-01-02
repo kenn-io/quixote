@@ -342,12 +342,13 @@ class GroupState {
   // goes on until it has enough keys. But it ends after so many words, so that others can help and a cancelled query stops
   // soon.
   static constexpr size_t kDenseStepWords = 64 * kDenseBlockWords;
-  // `begin` and `count` are words of these arrays. The arrays of the other can lack them. NULL goes with the first word.
+  // `begin` and `count` are words of these arrays. The arrays of the other can lack them.
   void MergeDistinctWords(const GroupState&, size_t begin, size_t count);
   // Counter overflow found while merging a range: key offset and amount.
   using DenseCarries = std::pmr::vector<std::pair<size_t, uint64_t>>;
   // Merge `count` bitmap words of `other` from `begin`. A worker can expand
-  // a whole target block, so parallel claims must own disjoint blocks.
+  // a whole target block, so parallel claims must own disjoint blocks. Whoever
+  // has the first word also merges the group of NULL, and nobody else reads it.
   // Returns how many keys became present and appends the overflow. Pass
   // both to FinishDistinctRange while no other thread uses this state.
   size_t MergeDistinctRange(const GroupState& other, size_t begin, size_t count, DenseCarries& carries);
@@ -550,8 +551,6 @@ class GroupState {
   // NULL has no place in the arrays, so its group lies beside them. Neither is in use without arrays.
   bool null_group_ = false;
   uint64_t null_count_ = 0;
-  // The offset under which DenseCarries have the count of NULL.
-  static constexpr size_t kNullOffset = SIZE_MAX;
   // Whether the hash table has the group of NULL and no other.
   bool HasOnlyNull() const { return hashes_.size() == 1 && packed_rows_.empty() && !valid_.empty() && !valid_.front(); }
   // Of the batch that these arrays were last refused for: its rows, the groups that there must be more of before it is
