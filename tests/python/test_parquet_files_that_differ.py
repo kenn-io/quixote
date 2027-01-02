@@ -411,7 +411,7 @@ def test_options(session, tmp_path):
     for option in ("union_by_name => true", "union_by_name = true, binary_as_string => false", "UNION_BY_NAME := false"):
         assert rows(session.sql(f"SELECT x FROM read_parquet('{tmp_path}/*.parquet', {option})")).column("x").to_pylist() == [1, 2]
     assert rows(session.scan_parquet(paths[0], union_by_name=True)).column("x").to_pylist() == [1]
-    for option, text in (("union_by_name => 1", "union_by_name is TRUE or FALSE"), ("union_by_name => true, union_by_name => true", "'union_by_name' twice"), ("by_name => true", "only: binary_as_string, filename, union_by_name")):
+    for option, text in (("union_by_name => 1", "union_by_name is TRUE or FALSE"), ("union_by_name => true, union_by_name => true", "'union_by_name' twice"), ("by_name => true", "only: binary_as_string, filename, hive_partitioning, union_by_name")):
         with pytest.raises(ValueError, match=text):
             session.sql(f"SELECT x FROM read_parquet('{paths[0]}', {option})")
 

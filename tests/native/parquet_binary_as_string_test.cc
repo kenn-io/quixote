@@ -85,7 +85,7 @@ void WhatTheOptionChanges() {
   CHECK(TypesOf(session.Sql("SELECT s, b, l, r, n " + from(", binary_as_string => false"))) == plain);
 
   for (const auto& [options, error] : std::map<std::string, std::string>{
-           {", binary_as_text => true", "read_parquet has no option 'binary_as_text', only: binary_as_string, filename, union_by_name"},
+           {", binary_as_text => true", "read_parquet has no option 'binary_as_text', only: binary_as_string, filename, hive_partitioning, union_by_name"},
            {", binary_as_string => true, binary_as_string => true", "read_parquet gets 'binary_as_string' twice"},
            {", binary_as_string => 1", "binary_as_string is TRUE or FALSE"},
            {", binary_as_string => NULL", "binary_as_string is TRUE or FALSE"},

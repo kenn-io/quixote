@@ -221,8 +221,8 @@ T|range,generate_series|start:i,stop:i,step:i?|
 T|range,generate_series|start:d,stop:d,step:v|
 T|range,generate_series|start:d,stop:d,step:t|
 T|unnest|value:l|
-T|read_parquet|path:t,binary_as_string:B?,filename:a?,union_by_name:B?|
-T|read_parquet|paths:l,binary_as_string:B?,filename:a?,union_by_name:B?|
+T|read_parquet|path:t,binary_as_string:B?,filename:a?,hive_partitioning:B?,union_by_name:B?|
+T|read_parquet|paths:l,binary_as_string:B?,filename:a?,hive_partitioning:B?,union_by_name:B?|
 T|read_vortex|path:t|
 T|read_vortex|paths:l|
 )";

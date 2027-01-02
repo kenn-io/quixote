@@ -2408,10 +2408,15 @@ FileMetadata Assemble(Footer footer, GroupList decoded, const FooterSchema& sche
       result.encodings[c] = made_up[c]->encoding();
     }
   }
-  if (file && file->path) {
+  if (file && file->behind) {
     made_up.resize(result.schema.fields.size());
-    made_up.back() = std::make_shared<const ConstantColumn>(Value::Utf8(*file->path), ledger);
-    result.encodings.back() = made_up.back()->encoding();
+    auto c = made_up.size() - file->behind->size();
+    for (const auto& value : *file->behind) {
+      made_up[c] = std::make_shared<const ConstantColumn>(value, ledger);
+      result.schema.fields[c].nullable = value.is_null();
+      result.encodings[c] = made_up[c]->encoding();
+      ++c;
+    }
   }
   result.columns = std::make_shared<const FooterColumns>(std::move(footer.bytes), footer.length, schema.sources,
       std::move(decoded.rows), std::move(decoded.positions), std::move(made_up), ledger, decoded.has_bloom);
@@ -2490,7 +2495,7 @@ Footer FooterReader::Read(const File& file) {
 std::vector<FileMetadata> DecodeFooters(std::vector<Footer> footers, std::optional<std::vector<std::string>> columns,
                                         const std::shared_ptr<MemoryLedger>& ledger, const Share& share,
                                         const TableColumns* table, std::span<const TableFile> table_files, bool binary_as_string,
-                                        bool each_whole, const std::string& filename_column) {
+                                        bool each_whole, std::span<const Field> behind) {
   const bool require_all = !columns && !table;
   // Of the file that comes next.
   const auto file_of = [&](size_t f) { return f < table_files.size() ? &table_files[f] : nullptr; };
@@ -2572,15 +2577,15 @@ std::vector<FileMetadata> DecodeFooters(std::vector<Footer> footers, std::option
       const auto* unread = files.empty() || each_whole ? nullptr : files.front().unread.get();
       auto decoded = DecodeFooter(footer.bytes.get(), footer.bytes.get() + footer.length, columns, require_all, fresh->schema, share, table,
                                   ids_of(files.size()), unread, binary_as_string, names_of(files.size()));
-      if (!filename_column.empty()) AddMadeUp(fresh->schema, {filename_column, Type::Utf8, false});
+      for (const auto& field : behind) AddMadeUp(fresh->schema, field);
       return Assemble(std::move(footer), std::move(decoded), fresh->schema, fresh->schema.rows, ledger, table, file_of(files.size()));
     }));
     if (known.size() == kMostKnown) known.pop_back();
     known.insert(known.begin(), std::move(fresh));
     if (!columns && !table && !each_whole) {
       columns.emplace();
-      for (const auto& field : files.front().schema.fields) columns->push_back(field.name);
-      if (!filename_column.empty()) columns->pop_back();
+      const auto& fields = files.front().schema.fields;
+      for (const auto& field : std::span(fields).first(fields.size() - behind.size())) columns->push_back(field.name);
     }
   }
   return files;

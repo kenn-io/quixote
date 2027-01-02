@@ -116,6 +116,8 @@ Only `read_parquet` also takes:
 - `filename => true` after the path, for a last column `filename` with the path of the file that
   each row comes from. A filter on it skips the other files. `filename => 'source'` gives the
   column another name, which it needs if the files have a column `filename`.
+- `hive_partitioning => true` after the path, for
+  [a column from each folder such as `year=2024`](parquet.md#folders-such-as-year2024).
 - `union_by_name => true` after the path, for
   [files whose columns differ](parquet.md#files-whose-columns-differ). A column is `NULL`
   where a file does not have it, and gets a common type.
