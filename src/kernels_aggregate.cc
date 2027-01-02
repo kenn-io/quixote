@@ -81,7 +81,7 @@ uint64_t VisitNulls(const uint8_t* valid, uint64_t first, uint64_t count, Fn fn)
   if (!valid) return nulls;
   for (uint64_t at = 0; at < count; at += 64) {
     const auto rows = std::min<uint64_t>(64, count - at);
-    for (auto bits = ~BitsAt(valid, first + at, rows) & UINT64_MAX >> (64 - rows); bits; bits &= bits - 1, ++nulls)
+    for (auto bits = ~ValidityMask(valid, first + at, static_cast<unsigned>(rows)) & UINT64_MAX >> (64 - rows); bits; bits &= bits - 1, ++nulls)
       fn(at + std::countr_zero(bits));
   }
   return nulls;

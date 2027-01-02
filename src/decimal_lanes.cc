@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "decimal_lanes.h"
 #include "kernels_ext.h"
+#include "simd_filter.h"
 #if defined(__aarch64__)
 #include <arm_neon.h>
 #endif
@@ -35,7 +36,7 @@ void BothValid(const Vector& left, const Vector& right, size_t count, std::pmr::
     const auto n = std::min<size_t>(64, count - at);
     uint64_t word = UINT64_MAX;
     for (const auto* v : {&left, &right})
-      if (v->validity) word &= BitsAt(v->validity, v->offset + at, n);
+      if (v->validity) word &= ValidityMask(v->validity, v->offset + at, static_cast<unsigned>(n));
     std::memcpy(out.data() + at / 8, &word, (n + 7) / 8);
   }
 }

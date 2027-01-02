@@ -8,6 +8,7 @@
 #include "group_probe.h"
 #include "string_ops_view.h"
 #include "kernels_visit.h"
+#include "simd_filter.h"
 #include "vendor/arrow/bit_util.h"
 #include "quixote/error.h"
 #include <algorithm>
@@ -1576,7 +1577,7 @@ void GroupState::AddDecimals(size_t aggregate, const Vector& v, std::span<const 
           std::array<uint64_t, 512 / 64> valid;
           if constexpr (nullable)
             for (size_t i = 0; i < ids.size(); i += 64)
-              valid[i / 64] = BitsAt(v.validity, v.offset + i, std::min<size_t>(64, ids.size() - i));
+              valid[i / 64] = ValidityMask(v.validity, v.offset + i, static_cast<unsigned>(std::min<size_t>(64, ids.size() - i)));
           const auto* data = v.values + v.offset * sizeof(T);
           uint64_t range = 0;
           auto add = [&](size_t i, size_t stripe) {

@@ -2,6 +2,7 @@
 #include "decimal_reduce.h"
 #include "kernels_ext.h"
 #include "kernels_visit.h"
+#include "simd_filter.h"
 #include "vendor/arrow/bit_util.h"
 #include "quixote/error.h"
 #include <bit>
@@ -56,7 +57,7 @@ uint64_t DecimalProduct::Accumulate(const FilterRanges& ranges, const Column& a,
     if constexpr (count_matches) matched += std::popcount(mask);
     for (const auto* column : {&a, &b})
       if (mask && column->validity.size())
-        mask &= BitsAt(reinterpret_cast<const uint8_t*>(column->validity.data()), column->offset + begin + row, n);
+        mask &= ValidityMask(reinterpret_cast<const uint8_t*>(column->validity.data()), column->offset + begin + row, n);
     while (mask) {
       const auto lane = std::countr_zero(mask);
       const auto i = begin + row + lane;

@@ -101,7 +101,7 @@ RowBits ReadBits(const uint8_t* bitmap, uint64_t offset, const LaneRows& rows, b
       for (uint64_t i = 0; i < count; ++i) word |= uint64_t{bits::GetBit(bitmap, offset + rows[at + i])} << i;
       continue;
     }
-    word = BitsAt(bitmap, offset + rows[at], count);
+    word = ValidityMask(bitmap, offset + rows[at], static_cast<unsigned>(count));
   }
   return to;
 }

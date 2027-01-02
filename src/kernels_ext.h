@@ -33,17 +33,6 @@ struct Vector {
   uint64_t place() const { return static_cast<uint64_t>(scalar); }
 };
 Vector ColumnVector(const Type&, const Column&, uint64_t begin = 0);
-// The bits of a bitmap from `first` on, at most 64. No byte after the last of them is read.
-inline uint64_t BitsAt(const uint8_t* bitmap, uint64_t first, uint64_t count) {
-  // They can lie in nine bytes.
-  const auto shift = first % 8, bytes = (shift + count + 7) / 8;
-  uint64_t word = 0;
-  if (bytes >= 8) std::memcpy(&word, bitmap + first / 8, 8);
-  else std::memcpy(&word, bitmap + first / 8, bytes);
-  word >>= shift;
-  if (bytes == 9) word |= uint64_t{bitmap[first / 8 + 8]} << (64 - shift);
-  return count < 64 ? word & ((uint64_t{1} << count) - 1) : word;
-}
 inline float Float32Value(Int128 lane) { return std::bit_cast<float>(static_cast<int32_t>(lane)); }
 inline double FloatValue(Int128 lane, Type type) {
   return type == Type::Float32 ? Float32Value(lane) : std::bit_cast<double>(static_cast<int64_t>(lane));
