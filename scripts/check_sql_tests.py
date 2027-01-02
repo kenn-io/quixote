@@ -178,9 +178,9 @@ class SlowSancho(DuckDB):
     def __init__(self):
         super().__init__()
         sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tests"))
-        from sancho_slow import roles
+        from sancho_slow import names, roles
         from sancho_slow.answers import ProgramFails, answer
-        self.answer, self.compare_roles, self.errors = answer, roles.compare, (ProgramFails, self.errors)
+        self.answer, self.compare_roles, self.compare_names, self.errors = answer, roles.compare, names.compare, (ProgramFails, self.errors)
 
     def leaves_out(self, test):
         return "core" not in test if "program" in test else "answer" in test
@@ -195,6 +195,7 @@ class SlowSancho(DuckDB):
 
         if not any(line.startswith("use ") for line in test["sql"].splitlines()):  # That reads one text. The random programs that are cut into files have the same core as in one text.
             self.compare_roles(test["sql"], test["core"])
+            self.compare_names(test["sql"], test["core"])
         return self.answer(test["core"], Tables())
 
     def same_names(self, ours, theirs):
