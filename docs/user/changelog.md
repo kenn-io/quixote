@@ -159,6 +159,9 @@ Each row is from one pull request. "Before" is the code right before it, which h
   gets 13 to 26 % faster for that. With 4, one of two examples takes 5.7 and not 5.2 ms (#1675).
 - **`count(DISTINCT x)` by a key with one group for 64 rows** takes longer with 64 threads if all pairs are different: 182 and not 111 ms for 20 million
   rows (#1678).
+- **A program with three or four open streams or ADBC cursors** whose rows it has not all taken cannot run another query with the default settings: it
+  waits for ever, as in 0.9.0. Read an open result to its end or close it, or give the session a lower `query_memory_limit`, such as 256 MiB. We are
+  repairing this (#1040).
 - **A sort that also computes a text from a category,** as in `SELECT upper(d), i FROM t ORDER BY i` over a registered table, takes about 1.5 times as long
   as in 0.8.0: 45 and not 30 ms for a million rows with 8 threads. In 0.9.0 it was twice as long as in 0.8.0.
 - **These points from the [notes of 0.9.0](#disappoint-090) are still as they were:** `SELECT *` of a registered table with categories writes the texts out
