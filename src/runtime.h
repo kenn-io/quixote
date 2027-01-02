@@ -239,13 +239,6 @@ class QueryState {
   std::shared_ptr<SessionState> session_;
   uint64_t session_id_;
   uint64_t limit_, reservation_, most_ = 0;  // See BudgetState::most.
-  // With how much it may begin if its reservation is not free, or zero if it may not, and what its contexts run then.
-  uint64_t small_bytes_ = 0;
-  std::shared_ptr<SmallBeginning> small_start_;
-  std::shared_ptr<BudgetState> small_state_;  // While its contexts run that. Changes under the lock when none of them does.
-  bool begun_small_ = false;  // And has not got the whole. In RuntimeState::small_starts.
-  bool begins_again_ = false;  // Waits for the whole since then. In RuntimeState::queued.
-  uint64_t again_bytes_ = 0;   // And has so much.
   MetadataCharge metadata_;
   Invocation prepared_;
   std::function<void()> cancel_hook_;
@@ -311,6 +304,14 @@ class QueryState {
   // The thread that took rows last, and the one that waited for this query last. At first both are the one that has started it.
   std::atomic<uintptr_t> reader_{0};
   mutable std::atomic<uintptr_t> waiter_{0};
+  // The fields above share cache lines on purpose, so these come last.
+  // With how much it may begin if its reservation is not free, or zero if it may not, and what its contexts run then.
+  uint64_t small_bytes_ = 0;
+  std::shared_ptr<SmallBeginning> small_start_;
+  std::shared_ptr<BudgetState> small_state_;  // While its contexts run that. Changes under the lock when none of them does.
+  bool begun_small_ = false;  // And has not got the whole. In RuntimeState::small_starts.
+  bool begins_again_ = false;  // Waits for the whole since then. In RuntimeState::queued.
+  uint64_t again_bytes_ = 0;   // And has so much.
 };
 
 struct SessionBinding {
