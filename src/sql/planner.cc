@@ -6887,7 +6887,7 @@ std::vector<std::optional<Type>> PlanForTypesAs(
   }
 
   const auto found = FindTypes(statement, session, stmt, tables, known_params, resolver, stopped);
-  if (stopped && *stopped) return found.types;
+  if (stmt.param_count == 0 || (stopped && *stopped)) return found.types;
   const auto typed_null = [](const std::optional<Type>& type) {
     BoundParam param;
     param.type = type.value_or(Type::Int32);
@@ -6936,7 +6936,8 @@ std::vector<std::optional<Type>> PlanForTypesAs(
 
   // What is open can also be a part of a type, and that part says too little about what its place takes: beside {'a': 1, 'b': NULL},
   // coalesce($1) also takes a DOUBLE for a, or a struct without b. So where types disagree, the statement is planned with them.
-  if (found.unbound) return last.types;
+  if (found.unbound)  // Then nothing can check a guess for a lookup in a list either.
+    return found.open_elements ? FindTypes(statement, session, stmt, tables, known_params, resolver, stopped, true).types : last.types;
   const bool changed = last.types != found.types;
   if (!changed && !failed && !found.open_elements && std::ranges::all_of(last.others, [](const auto& types) { return types.empty(); })) return found.types;
   const auto plans = [&](const std::vector<std::optional<Type>>& types) {

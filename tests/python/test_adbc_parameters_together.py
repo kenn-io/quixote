@@ -59,6 +59,15 @@ def test_a_value_and_the_list_it_is_looked_up_in(cursor):
 def test_a_path_that_is_not_known_yet(cursor):
     """The statement cannot be planned without the file, but the other two parameters have their types."""
     assert cursor.adbc_prepare("SELECT coalesce($1, $2) AS a, upper($1) AS b FROM read_parquet($3)").types == [pa.string()] * 3
+    # Nobody can try whether a text is right here, and the minus does not take one.
+    assert cursor.adbc_prepare("SELECT list_position(NULL, $1), hex($1), -$1 FROM read_parquet($2)").types == [pa.int32(), pa.string()]
+
+
+def test_the_columns_of_a_statement_without_parameters(cursor):
+    """NULL in NULL has no type either, but there is no parameter that could get one."""
+    cursor.adbc_statement.set_sql_query("CREATE TABLE t AS SELECT list_position(NULL, NULL) AS x")
+    schema = cursor.adbc_statement.execute_schema()
+    assert pa.Schema._import_from_c(schema.address).names == ["Count"]
 
 
 def test_a_chain_of_parameters(cursor):
