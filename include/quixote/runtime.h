@@ -33,6 +33,7 @@ struct TableFunction;
 struct Schema;
 struct ExecutionOptions;
 struct CatalogEntry;
+struct FunctionInfo;
 struct SqlExecutionResult;
 namespace detail {
 class DatabaseCatalog;
@@ -268,6 +269,9 @@ class QUIXOTE_EXPORT Session {
   // statement that runs meanwhile can still call the function.
   bool UnregisterTableFunction(std::string_view name);
   std::vector<CatalogEntry> ListTables() const;
+  // EXPERIMENTAL: this can still change. Lists built-in SQL functions and host functions
+  // registered on this session, one entry per signature. Never invokes host callbacks.
+  std::vector<FunctionInfo> ListFunctions() const;
   Schema GetTableSchema(std::string_view name) const;
   Query Sql(std::string_view statement, const std::map<std::string, Query>& tables = {}) const;
   // EXPERIMENTAL: this and the language can still change. The last table of a program in Sancho, a language for time
