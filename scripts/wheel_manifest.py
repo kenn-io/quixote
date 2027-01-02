@@ -116,6 +116,7 @@ VORTEX_SKIPS = {
 
 MACOS_SKIPS = {
     ("test_paths", "test_pathlike_surrogateescaped_filename", "Linux filesystem byte-name support"),
+    ("test_parquet_folder_columns", "test_a_folder_that_is_no_text", "only Linux takes any bytes as a name"),
     ("test_parquet", "test_grouped_semi_join_reads_shared_columns_once[1]", "Linux read accounting"),
     ("test_parquet", "test_grouped_semi_join_reads_shared_columns_once[4]", "Linux read accounting"),
 }
