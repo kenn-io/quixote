@@ -1048,6 +1048,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       parts.kept_tables = output_->kept_tables;
       parts.end_row = RowsEnd();
       if (filtered_) parts.wanted_rows = FirstRows();
+      parts.stops_early = output_->may_stop & OutputState::kLimit;
       for (const JoinTextKeys* join = output_->text_keys.get(); join; join = join->above.get())
         for (const auto& key : join->keys) if (key.condition) parts.hints.push_back(key.condition);
       scan_ = input_->scan->Open(budget_, parts, contexts, runtime_filters_);
@@ -1159,12 +1160,14 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
   std::shared_ptr<const void> Keep() const override { return shared_from_this(); }
   // Nobody needs more rows of the scan. Interrupts what the application reads for it.
   void StopScan() noexcept { if (scan_) scan_->RequestCancel(); }
+  // After that the source may drop its wake. The lease stays where it is: several contexts can come here at once, and each tells the source
+  // to stop afterwards. One that found no lease would do so while the wait has not ended, and a wake dropped then fails the query.
   void CancelPoll() noexcept {
     if (!input_->poll_source) return;
     std::shared_ptr<PollLease> lease;
     {
       std::lock_guard lock(mutex_);
-      if (poll_) lease = std::exchange(poll_->lease, nullptr);
+      if (poll_) lease = poll_->lease;
     }
     RetirePollLease(lease);
   }
@@ -3772,7 +3775,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       StateLock lock(*this);
       if (poll_) lease = poll_->lease;
     }
-    if (!lease) return InvokeResult::Ready;
+    if (!lease || lease->IsDone()) return InvokeResult::Ready;  // Nobody needs more rows.
     BatchPoll polled = BatchEnd{};
     try {
       polled = input_->poll_source->PollNext(PollLease::MakeWake(lease));
@@ -3859,10 +3862,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       {
         StateLock lock(*this);
         poll_->active = false;
-        if (output_->stopped || eof_) {
-          poll_->lease.reset();
-          retire = true;
-        }
+        retire = output_->stopped || eof_;  // The lease stays, see CancelPoll().
       }
       if (retire) RetirePollLease(lease);
       return InvokeResult::Waiting;
