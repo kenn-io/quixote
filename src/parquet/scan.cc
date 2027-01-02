@@ -2829,13 +2829,13 @@ static uint64_t PartsOfSize(int64_t rows, int64_t most, uint64_t parts) {
 // of parts, and the others into parts of that size. Each further part repeats the share `again` of the work of its row group.
 class EvenParts {
  public:
-  // `usual` is the number of parts otherwise.
-  EvenParts(std::span<const int64_t> rows, size_t contexts, uint64_t usual, double again)
+  // `usual` is the number of parts otherwise, and `most` how many one with the most rows can have.
+  EvenParts(std::span<const int64_t> rows, size_t contexts, uint64_t usual, uint64_t most, double again)
       : rows_(rows), most_(std::ranges::max(rows)), ends_(contexts), usual_(usual), best_(usual), usual_end_(End(usual)), best_end_(usual_end_) {
     // Nobody can end before all have the same number of rows. As each further part adds work, more of them help no more from some number on.
     const double even = static_cast<double>(std::accumulate(rows.begin(), rows.end(), int64_t{0})) / static_cast<double>(contexts);
     auto least = kPays * Time(usual, usual_end_, again);
-    for (auto parts = usual + 1; parts <= 4 * usual + 12 && Time(parts, even, again) < least; ++parts) {
+    for (auto parts = usual + 1; parts <= std::min(most, 4 * usual + 12) && Time(parts, even, again) < least; ++parts) {
       const auto end = End(parts);
       // Each part costs processor time, so for next to nothing there are no more of them.
       if (const auto time = Time(parts, end, again); time < least) best_ = parts, best_end_ = end, least = 0.98 * time;
@@ -2946,19 +2946,22 @@ void State::PlanRanges(size_t contexts, std::span<const ScanKeyFilter> keys, con
     return 1 / static_cast<double>(std::max<uint64_t>(paging.pages, 1)) + static_cast<double>(paging.dictionaries) / static_cast<double>(std::max<uint64_t>(paging.stored, 1));
   };
   const auto usual = std::max<uint64_t>(1, contexts / survivors);
+  const auto shared_bytes = plan_.SharedPartBytes(budget_->state()->limit, contexts);
   std::optional<EvenParts> division;
   // Behind a limit, more readers would read rows that nobody needs. And an application that reads its files itself gets no further requests.
   // Files can have several writers, so some row groups from all of them decide together, and each one is asked again below.
-  if (contexts > 2 && !plan_.positions && !plan_.ReadsHostFiles() && end_row_ == UINT64_MAX && wanted_rows_ == UINT64_MAX) {
+  if (contexts > 2 && !plan_.positions && !plan_.ReadsHostFiles() && end_row_ == UINT64_MAX && wanted_rows_ == UINT64_MAX && !projection.stops_early) {
     double again = 0, rows = 0;
+    uint64_t most = 1;
     const auto looks = std::min<size_t>(survivors, 16);
     for (size_t look = 0; look < looks; ++look) {
       const auto& group = *survived[look * survivors / looks];
       const auto paging = plan_.PagingOf(group, selected_);
       if (!paging.pages) continue;
       again += repeats(paging) * static_cast<double>(group.rows), rows += static_cast<double>(group.rows);
+      most = std::max(most, plan_.PartsShared(group, selected_, shared_bytes, true));
     }
-    division.emplace(surviving, contexts, usual, again / std::max(rows, 1.));
+    division.emplace(surviving, contexts, usual, most, again / std::max(rows, 1.));
   }
   const auto even = division ? division->best() : usual;
   if (survivors > contexts / 2 && even == usual) return split_ahead(survives);
@@ -2989,7 +2992,6 @@ void State::PlanRanges(size_t contexts, std::span<const ScanKeyFilter> keys, con
     }
     return runs;
   };
-  const auto shared_bytes = plan_.SharedPartBytes(budget_->state()->limit, contexts);
   split_all(survives, [&](const RowGroup& group, bool located) {
     // To walk to the pages of a part takes a read for each header if the file is not in memory.
     if (parts_ahead_ && !group.indexed && !located) return part_bytes ? parts_of(group, located) : 1;
@@ -3081,10 +3083,13 @@ State::Part State::NextPart(bool larger) const {
   if (range && plan_.metadata.groups[range->group].ordinal + range->begin >= end_row_) range.reset();
   if (range && larger && range->split) {
     const auto rows = static_cast<uint64_t>(plan_.metadata.groups[range->group].rows);
-    const auto enough = parts_ahead_ ? rows : std::max(rows / (1 + (rows - 1) / plan_.range_rows), usual_parts_ ? rows / usual_parts_ : 0);
+    const auto by_rows = rows / (1 + (rows - 1) / plan_.range_rows), by_parts = usual_parts_ ? rows / usual_parts_ : 0;
+    const auto enough = parts_ahead_ ? rows : std::max(by_rows, by_parts);
     while (range->end < rows) {
       const auto more = RangeAt(part.next);
-      if (range->end - range->begin + (more->end - more->begin) / 2 >= enough) break;
+      // There must be no more readers than usual, so for these a part more is better than one less.
+      const auto half = by_parts > by_rows ? 0 : (more->end - more->begin) / 2;
+      if (range->end - range->begin + half >= enough) break;
       range->end = more->end;
       ++part.next;
     }

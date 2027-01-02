@@ -1044,6 +1044,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       parts.kept_tables = output_->kept_tables;
       parts.end_row = RowsEnd();
       if (filtered_) parts.wanted_rows = FirstRows();
+      parts.stops_early = output_->may_stop & OutputState::kLimit;
       scan_ = input_->scan->Open(budget_, parts, contexts, runtime_filters_);
       if ((output_->may_stop & OutputState::kCaller) && !plan_->aggregate && !plan_->single_row) scan_->CallerMayStop();
       // A limit directly above tells the scan how many rows it needs. Behind a join, nobody knows that.
