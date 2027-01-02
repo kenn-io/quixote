@@ -621,6 +621,17 @@ def test_insert_parameters_take_destination_types(conn):
         schema_handle = stmt.execute_schema()
         assert pa.Schema._import_from_c(schema_handle.address).names == ["Count"]
         assert stmt.execute_update() == 1
+def test_a_parameter_inside_of_a_value_takes_its_type_from_the_other_query_of_a_union():
+    with qadbc.connect() as connection, connection.cursor() as cur:
+        for sql, kind, value, rows in (
+                ("SELECT [?] AS l UNION ALL SELECT ['x']", pa.string(), "p", [(["p"],), (["x"],)]),
+                ("SELECT {'a': 1.5::DOUBLE} AS r UNION ALL SELECT r FROM (SELECT {'a': ?} AS r) q", pa.float64(), 2.0, [({"a": 1.5},), ({"a": 2.0},)]),
+                ("SELECT [?] AS l UNION ALL SELECT [NULL]", pa.int32(), 3, [([3],), ([None],)])):
+            assert cur.adbc_prepare(sql).types == [kind], sql
+            cur.execute(sql, (value,))
+            assert cur.fetchall() == rows, sql
+
+
 def test_parameter_inference_with_folded_constants_and_case_unions(conn):
     with conn.cursor() as cur:
         # Unresolved CASE/VALUES parameter branches keep their untyped status during

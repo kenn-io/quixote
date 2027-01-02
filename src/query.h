@@ -111,9 +111,9 @@ struct QueryAccess {
   static bool BelongsTo(const Session& session, const Query& query);
   static Query Make(const Session&, std::shared_ptr<Input>);
   // With `stored`, for a table that later queries read: see OutputState::stored.
-  static Collection StartCollect(const Query&, ExecutionOptions = {}, bool stored = false);
+  static Collection StartCollect(const Query&, const ExecutionOptions& = {}, bool stored = false);
   // `on_stop` runs once if the query fails or is cancelled, on any thread and before it has ended. It must not throw.
-  static ResultStream StartStream(const Query&, ExecutionOptions = {}, std::function<void()> on_stop = {});
+  static ResultStream StartStream(const Query&, const ExecutionOptions& = {}, std::function<void()> on_stop = {});
   // Ends a stream whose rows nobody wants any more. Throws the error of its query, if that has failed before.
   static void End(ResultStream&);
   static const Schema& OutputSchema(const Query&);
@@ -125,7 +125,7 @@ struct QueryAccess {
   static const struct QueryData& Data(const Query&);
   static const std::shared_ptr<const struct QueryData>& Share(const Query&);
   static Query Of(std::shared_ptr<const struct QueryData>);
-  static SinkExecution StartSink(const Query&, SinkFactory, std::size_t preparations, ExecutionOptions = {},
+  static SinkExecution StartSink(const Query&, SinkFactory, std::size_t preparations, const ExecutionOptions& = {},
                                  SinkOverlap overlap = {});
 };
 // The parts in order, as a balanced tree so that many of them do not nest deeply.

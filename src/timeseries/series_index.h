@@ -17,6 +17,9 @@ struct SeriesColumns {
 // Throws unless a SeriesIndex can work with columns of these types.
 void CheckSeriesTypes(const Schema& schema, const SeriesColumns& columns);
 
+// Whether two rows have the same keys. They must not be null.
+bool EqualKeys(const Schema& schema, std::span<const size_t> keys, std::span<const Column> columns, uint64_t row,
+               std::span<const size_t> other_keys, std::span<const Column> others, uint64_t other);
 // Sets changed[i] if row `begin + i` has other keys than the row before it. changed[0] is always set.
 void MarkSeriesChanges(const Schema& schema, std::span<const size_t> keys, std::span<const Column> columns,
                        uint64_t begin, std::span<uint8_t> changed);
