@@ -7,13 +7,16 @@ class HiddenRows;
 // About what the values of a leaf take for a whole row group once they are decoded.
 double LeafBytes(const NestedLeaf& leaf, const ColumnRange& column);
 
+// A piece of a nested column has at most about so many bytes and so many rows. But it has at least one row, whatever that takes, and if it has
+// few, it goes on behind the page. A test can set less.
+struct PieceLimits {
+  std::atomic<int64_t> bytes{1 << 20}, rows{32768}, few_rows{2048};
+};
+PieceLimits& NestedPieces();
+
 // Puts a nested column together, piece by piece. For a ColumnReader, a piece is what a page is for other columns.
 class NestedReader {
  public:
-  // A piece has about so many bytes at most, and so many rows. But it has at least one row, whatever that takes.
-  static constexpr double kMostBytes = 1 << 20;
-  static constexpr int64_t kMostRows = 32768;
-  static constexpr int64_t kFewRows = 2048;  // With fewer, it goes on behind the page.
   // Reads a field of a file as `type`, which can have other offsets, names and rules for nulls inside (TypeForBoth).
   NestedReader(std::shared_ptr<QueryBudget>, ZstdDecoder&, const Field&, const Type& type, int64_t rows,
                std::span<const NestedLeaf>, std::vector<ColumnRange>, int64_t footer,

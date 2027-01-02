@@ -112,6 +112,8 @@ class ColumnReader {
     return !prefix_ && page_left_;
   }
   void SetPageLevels(PageLevels& levels) { page_levels_ = &levels; }
+  // Behind the last value. Checks what Prepare checks before it goes on to the next page.
+  void CheckEnd() const { if (seen_data_ && !dropped_) CheckPageEnd(); }
   // Nobody needs the rest of the page. What is in it stays unchecked, as in a page that was passed.
   void DropPage() {
     rows_left_ -= std::exchange(page_left_, 0);

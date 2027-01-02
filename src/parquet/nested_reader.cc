@@ -233,6 +233,10 @@ struct NestedReader::Assembly {
     bool row_hidden = false;
     size_t events_read = 0;
     int64_t values_passed = 0;
+    bool started = false;
+    [[noreturn]] void Continues() const {
+      Invalid(started ? "a Parquet page continues a row that has ended" : "first Parquet leaf event continues a previous row");
+    }
 
     // How many rows of the column have begun, and how many of these are all there.
     int64_t begun() const { return steps.front().end(); }
@@ -253,8 +257,8 @@ struct NestedReader::Assembly {
     }
     void Drop(bool all) { for (auto& step : steps) step.Drop(all ? step.end() : step.from); }
     void Pass(int64_t rows, bool within) override {
-      if (closed && within) Invalid("a Parquet page continues a row that has ended");
-      taken = true;
+      if (closed && within) Continues();
+      taken = started = true;
       closed = whole_rows;
       previous = INT16_MAX;  // Nobody knows. So the next page is not checked for what goes on behind a list that is not there.
       next_row += static_cast<uint64_t>(rows);
@@ -287,8 +291,9 @@ struct NestedReader::Assembly {
     void Take() override {
       taken = true;
       if (definitions.empty()) return;
-      if (closed && repetitions.front()) Invalid("a Parquet page continues a row that has ended");
+      if (closed && repetitions.front()) Continues();
       closed = whole_rows;
+      started = true;
       for (auto& step : steps) {
         if (step.is_list()) AddRows<true>(step);
         else AddRows<false>(step);
@@ -431,10 +436,12 @@ struct NestedReader::Assembly {
   void ChooseEnd(const Leaf& leaf) {
     const auto& levels = *leaf.levels;
     const auto whole = leaf.ended() ? levels.begun() : levels.whole();
-    const auto most = std::min(whole, begin + kMostRows);
+    const auto& limits = NestedPieces();
+    const auto most = std::min(whole, begin + limits.rows.load(std::memory_order_relaxed));
     if (most <= begin || whole < at_least) return;
     const auto first = levels.ValueOf(begin);
-    const auto fits = [&](int64_t row) { return static_cast<double>(levels.ValueOf(row) - first) * value_bytes <= kMostBytes; };
+    const auto bytes = static_cast<double>(limits.bytes.load(std::memory_order_relaxed));
+    const auto fits = [&](int64_t row) { return static_cast<double>(levels.ValueOf(row) - first) * value_bytes <= bytes; };
     auto last = most;
     if (!fits(most)) {
       // The last row with which it fits, or the first one.
@@ -444,7 +451,7 @@ struct NestedReader::Assembly {
         (fits(middle) ? low : high) = middle;
       }
       last = std::max(low, begin + 1);
-    } else if (most == whole && !leaf.ended() && whole - begin < kFewRows) {
+    } else if (most == whole && !leaf.ended() && whole - begin < limits.few_rows.load(std::memory_order_relaxed)) {
       return;  // A few rows more do not cost much, and many small batches do.
     }
     end = std::max(last, std::max(at_least, begin + 1));
@@ -484,7 +491,8 @@ struct NestedReader::Assembly {
         if (leaf.position < levels.ValueOf(end)) return false;
       }
       if (end < rows) return true;
-      if (!leaf.ended() || levels.begun() != rows) Invalid("Parquet leaf count disagrees with row group");
+      if (!leaf.ended() || levels.begun() != rows) Invalid("Parquet nested child length disagrees");
+      reader.CheckEnd();
       computing = false;
       return input.FinishChunk();
     }
@@ -497,7 +505,7 @@ struct NestedReader::Assembly {
       leaf.position += left;
       reader.DropPage();
     }
-    if (leaf.ended()) Invalid("Parquet leaf count disagrees with row group");
+    if (leaf.ended()) Invalid("Parquet nested child length disagrees");
     at_least = std::max(at_least, levels.begun());
     levels.Drop(passes);
     levels.taken = false;
@@ -529,6 +537,11 @@ struct NestedReader::Assembly {
     for (auto& child : node.children) Forget(child);
   }
 };
+
+PieceLimits& NestedPieces() {
+  static PieceLimits limits;
+  return limits;
+}
 
 double LeafBytes(const NestedLeaf& leaf, const ColumnRange& column) {
   const auto positive = [](int64_t n) { return static_cast<double>(std::max<int64_t>(n, 0)); };
