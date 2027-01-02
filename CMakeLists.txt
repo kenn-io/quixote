@@ -107,7 +107,7 @@ set(quixote_compiled_for_size
   src/sancho/syntax.cc src/sancho/values.cc src/sancho/functions.cc src/sancho/days.cc src/sancho/known.cc
   src/sancho/check.cc src/sancho/plan.cc src/sancho/session.cc)
 add_library(quixote_core STATIC src/error.cc src/value.cc src/stack_guard.cc src/publish_file.cc src/memory.cc src/batch.cc src/list_column.cc src/nested.cc src/nested_key.cc src/nested_copy.cc src/decimal.cc src/host_defaults.cc src/runtime.cc
-  src/expression.cc src/profile.cc src/query.cc src/query_work.cc src/column_pruning.cc src/filter_pushdown.cc src/group_look.cc src/table_source.cc src/series.cc src/shared_subplan.cc src/known_totals.cc src/set_ops.cc src/pipeline.cc src/sort.cc src/merge_parts.cc src/run_writer.cc src/restored_order.cc src/spill.cc src/window.cc src/window_frame.cc src/partition_totals.cc src/quantile.cc src/collected.cc src/join.cc src/pair_filter.cc src/join_range.cc src/join_lookup.cc src/timeseries/series_index.cc src/timeseries/series_probe.cc src/timeseries/left_first.cc src/timeseries/piece_filter.cc src/timeseries/asof_join.cc src/timeseries/window_join.cc src/timeseries/gaps.cc src/runtime_filter.cc src/swiss_table.cc
+  src/expression.cc src/profile.cc src/query.cc src/query_work.cc src/column_pruning.cc src/filter_pushdown.cc src/group_look.cc src/table_source.cc src/series.cc src/shared_subplan.cc src/known_totals.cc src/set_ops.cc src/pipeline.cc src/sort.cc src/text_ranks.cc src/merge_parts.cc src/run_writer.cc src/restored_order.cc src/spill.cc src/window.cc src/window_frame.cc src/partition_totals.cc src/quantile.cc src/collected.cc src/join.cc src/pair_filter.cc src/join_range.cc src/join_lookup.cc src/timeseries/series_index.cc src/timeseries/series_probe.cc src/timeseries/left_first.cc src/timeseries/piece_filter.cc src/timeseries/asof_join.cc src/timeseries/window_join.cc src/timeseries/gaps.cc src/runtime_filter.cc src/swiss_table.cc
   src/time_format.cc src/needed_parts.cc
   src/kernels.cc src/kernels_project.cc src/kernels_aggregate.cc src/kernels_group.cc src/key_runs.cc src/small_keys.cc src/stored_rows.cc
   src/timeseries/asof_spill.cc src/kernels_ext.cc src/number_ops.cc src/expr_ops.cc src/expression_reuse.cc src/regex_engine.cc src/string_ops.cc src/utf8_check.cc src/grouping.cc src/distinct_group.cc src/distinct_parts.cc src/group_hash.cc src/group_choice.cc src/radix_group.cc
@@ -1492,6 +1492,11 @@ if(BUILD_TESTING)
   target_link_libraries(coded_text_test PRIVATE Quixote::core)
   add_test(NAME coded_text COMMAND coded_text_test)
   set_tests_properties(coded_text PROPERTIES LABELS core TIMEOUT 20)
+  add_executable(text_ranks_test tests/native/text_ranks_test.cc)
+  target_include_directories(text_ranks_test PRIVATE src tests/support)
+  target_link_libraries(text_ranks_test PRIVATE Quixote::core)
+  add_test(NAME text_ranks COMMAND text_ranks_test)
+  set_tests_properties(text_ranks PROPERTIES LABELS core TIMEOUT 20)
   add_executable(short_text_test tests/native/short_text_test.cc)
   target_include_directories(short_text_test PRIVATE src tests/support)
   target_link_libraries(short_text_test PRIVATE Quixote::core)

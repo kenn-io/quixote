@@ -234,6 +234,7 @@ group_model_test = [
 distinct_group_test = ["distinct_group"]
 distinct_parts_test = ["distinct_parts"]
 coded_text_test = ["coded_text"]
+text_ranks_test = ["text_ranks"]
 short_text_test = ["short_text"]
 early_partition_test = ["early_partition"]
 open_results_test = ["open_results"]
