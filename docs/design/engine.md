@@ -782,7 +782,8 @@ result.
   begins later than without a small start, and only work is lost that would not have been done yet.
 - All small parts together are at most R/16. And a request begins with one only if the largest older request still fits
   beside them once all others have ended. So small starts never keep a large request waiting. The rows of a small stream can stay for
-  ever. So one begins only if the stream that wants the most could still have all of its reservation beside it.
+  ever. So one begins only if, beside what all streams can keep, there is room for the older request or stream that wants the most.
+  That includes requests that still try with a small part.
 - Whoever asks how much memory is free hears of the whole. Otherwise a step would go to disk, or choose a plan for little memory.
 - A query must be able to run twice. So this is not for queries that call the application, read a source that can be read only once, or
   write their rows to a file or a stored table while they run, nor for those with a profile, which shows a single run. `UPDATE`, `DELETE`

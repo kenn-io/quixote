@@ -359,6 +359,9 @@ struct RuntimeAccess {
       std::string tag = {}, bool visible = true, std::shared_ptr<SmallBeginning> small_start = {});
   // With how much of the runtime's memory a query may begin if it does not find the whole.
   static uint64_t SmallPart(const SessionBinding& binding) noexcept;
+  // For tests: every query of this runtime that may begin with a small part does so, and with so many bytes, also if the whole is free.
+  // And none gets the whole without beginning again.
+  static void BeginSmallWith(Runtime& runtime, uint64_t bytes);
   // Runs `work` on the calling thread and on up to `helpers` CPU threads of the runtime,
   // which take turns with running queries. `work` takes its tasks from a shared counter and
   // returns when none is left. It must not throw on a helper. The caller waits only for

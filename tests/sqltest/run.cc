@@ -12,7 +12,7 @@
 #include "cells.h"
 #include "distinct_group.h"
 #include "list_apply.h"
-#include "memory.h"
+#include "runtime.h"
 #include "quixote/error.h"
 #include "quixote/runtime.h"
 #include "quixote/sql.h"
@@ -66,7 +66,6 @@ constexpr uint64_t kUsual = 128 << 20, kMuch = uint64_t{1} << 30;
 std::pair<std::shared_ptr<quixote::Runtime>, ChosenOrder*> MakeRuntime(const Settings& settings, const std::optional<Directory>& spill) {
   quixote::RuntimeOptions options{.cpu_threads = settings.threads, .memory_limit = uint64_t{1} << 30};
   if (spill) options.spill_directory = spill->path(), options.max_spill_bytes = uint64_t{1} << 30;
-  quixote::detail::begin_small_with = uint64_t{settings.small_start} << 10;
   if (!settings.stress) return {quixote::Runtime::Make(options), nullptr};
   options.memory_limit = 4 * kMuch;
   // What the engine does only for many rows or with much memory. A window gets its rows in batches of `output`, and each
@@ -216,6 +215,7 @@ Result RunTests(std::vector<Record> records, std::size_t end, const Settings& se
   std::optional<Directory> spill, folder;
   if (settings.stress || settings.memory) spill.emplace();
   const auto [runtime, order] = MakeRuntime(settings, spill);
+  quixote::detail::RuntimeAccess::BeginSmallWith(*runtime, uint64_t{settings.small_start} << 10);
   auto session = MakeSession(runtime, settings.stress ? kMuch : kUsual);
   for (std::size_t i = 0; i < records.size(); ++i) {
     auto& record = records[i];

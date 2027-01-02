@@ -45,6 +45,10 @@ class Holder {
   ~Holder() { End(); }
   bool HasBegun() const { return has_begun_; }
   void WaitUntilItBegins() const { while (!has_begun_) std::this_thread::yield(); }
+  bool BeginsWithin(std::chrono::seconds time) const {
+    for (const auto end = std::chrono::steady_clock::now() + time; !has_begun_ && std::chrono::steady_clock::now() < end;) std::this_thread::yield();
+    return has_begun_;
+  }
   void End() {
     if (std::exchange(ended_, true)) return;
     ends_ = true;
@@ -250,6 +254,85 @@ void SmallStreamsLeaveRoomForOlderOnes() {
   for (auto& one : small) while (one.Next()) {}
 }
 
+// The same for an older query that still waits. Each of the small results takes less than 1 MiB, and all of them more than 2.
+void SmallStreamsLeaveRoomForAnOlderQuery() {
+  World world;
+  auto large = world.Fill(8 * kMiB);
+  Holder older(world.session, kAll - 2 * kMiB);
+  std::vector<ResultStream> small;
+  for (int i = 0; i < 8; ++i) {
+    small.push_back(world.session.Sql(kSomeRows).Stream());
+    if (small.back().WaitFor(200ms)) continue;
+    // With all of its memory it may overtake the older one, as always. This is only about those that have begun with a small part.
+    small.pop_back();
+    break;
+  }
+  CHECK(small.size() > 1 && !older.HasBegun());
+  large.clear();
+  CHECK(older.BeginsWithin(10s));
+  older.End();
+  for (auto& one : small) while (one.Next()) {}
+}
+
+// Nobody has run a step of these streams yet, so they use nothing. They can still come to keep as much as they have reserved.
+void StreamsCountBeforeTheyRun() {
+  World world(1);
+  auto lender = world.session.Sql("SELECT range AS x FROM range(3000000)").Stream({.memory_limit = kAll - 2 * kMiB});
+  CHECK(lender.Next());
+  Holder running(world.session, kAll / 2);
+  running.WaitUntilItBegins();
+  std::atomic<bool> blocks{false}, goes_on{false};
+  const auto busy = RuntimeAccess::Start(world.session, [&](QueryState&, size_t) {
+    blocks = true;
+    while (!goes_on) std::this_thread::yield();
+    return InvokeResult::Finished;
+  }, 1024);
+  while (!blocks) std::this_thread::yield();
+  const auto reserved = world.Reserved();
+  std::vector<ResultStream> small;
+  for (int i = 0; i < 6; ++i) small.push_back(world.session.Sql(kSomeRows).Stream({.memory_limit = kAll / 2}));
+  const auto with = world.Reserved();
+  goes_on = true;
+  busy->Wait();
+  CHECK(with > reserved && with <= reserved + 2 * kMiB);
+  running.End();
+  while (lender.Next()) {}
+  for (auto& one : small) while (one.Next()) {}
+}
+
+// An older query still tries with a small part, and will find that it needs all of its memory. A younger stream must not be in its way then.
+struct NeedsMore final : SmallBeginning {
+  std::atomic<bool> runs{false}, goes_on{false};
+  Invocation Begin(Invocation whole, uint64_t) override {
+    return [this, whole = std::move(whole), again = false](QueryState& query, size_t context) mutable {
+      if (again) return whole(query, context);
+      runs = true;
+      if (!goes_on) return InvokeResult::Waiting;
+      query.BeginAgain();
+      again = true;
+      return InvokeResult::Ready;
+    };
+  }
+};
+void AQueryThatStillTriesCountsToo() {
+  World world;
+  auto large = world.Fill(8 * kMiB);
+  // These stay, so that the older one does not get its memory while it tries.
+  auto last = std::make_unique<Holder>(world.session, 2 * kMiB);
+  const auto small = std::make_shared<NeedsMore>();
+  const auto older = RuntimeAccess::Start(RuntimeAccess::Bind(world.session), [](QueryState&, size_t) { return InvokeResult::Finished; },
+                                          kAll - 256 * 1024, {}, 1, {}, false, {}, SIZE_MAX, nullptr, 0, false, {}, true, small);
+  while (!small->runs) std::this_thread::yield();
+  auto stream = world.session.Sql(kSomeRows).Stream();
+  if (!stream.WaitFor(200ms)) stream.Close();  // As above.
+  small->goes_on = true;
+  older->Wake();
+  large.clear();
+  last.reset();
+  CHECK(older->WaitFor(10s));
+  while (stream.Next()) {}
+}
+
 // A long query can do with little memory, but only a few threads run it then. It begins for real at the same moment as if it had waited.
 void ALongOneGetsAllOfItsMemory() {
   for (const bool stream : {false, true}) {
@@ -378,6 +461,9 @@ int main() {
     RUN(TheSmallPipelineDoesNotDecideForTheRealOne());
     RUN(ABatchThatIsGoneIsGone());
     RUN(SmallStreamsLeaveRoomForOlderOnes());
+    RUN(SmallStreamsLeaveRoomForAnOlderQuery());
+    RUN(StreamsCountBeforeTheyRun());
+    RUN(AQueryThatStillTriesCountsToo());
     RUN(ALongOneGetsAllOfItsMemory());
     RUN(SmallOnesAreNotInTheWayOfALargeOne());
     RUN(AnErrorComesAtOnce());

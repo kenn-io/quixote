@@ -123,10 +123,6 @@ constexpr uint64_t kMostSixteenths = 8;
 // stay on the same side.
 constexpr uint64_t OfDefaultLimit(uint64_t bytes_of_a_quarter) { return bytes_of_a_quarter / 16 * 15; }
 
-// If a test sets this, every query that may begin with a small part of its memory does so, and with so many bytes, also if the whole is
-// free. And none gets the rest without beginning again. See SmallStart.
-inline constinit std::atomic<uint64_t> begin_small_with{0};
-
 // How much spare memory this thread is reading, see BudgetState::AddSpare, if whoever takes that back has to wait for it. Until it
 // is zero again, the thread must not ask for memory, except with TryAllocate. It would wait for itself if nothing is left.
 inline thread_local constinit uint32_t spare_readings = 0;
