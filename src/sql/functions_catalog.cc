@@ -18,6 +18,7 @@
 #include "batch.h"
 #include "host_aggregate.h"
 #include "host_function.h"
+#include "made_once.h"
 #include "memory.h"
 #include "quixote/error.h"
 #include "scan.h"
@@ -94,6 +95,9 @@ S|epoch_ms,epoch_us,epoch_ns|value:v|I
 S|time_bucket|width:v,value:d,origin:d?|d
 S|time_bucket|width:v,value:d,offset:v|d
 S|time_bucket|width:v,value:d,timezone:t|d
+S|time_bucket|width:t,value:d,origin:d?|d
+S|time_bucket|width:t,value:d,offset:v|d
+S|time_bucket|width:t,value:d,timezone:t|d
 S|timezone|zone:t,value:d|d
 S|to_years,to_quarters,to_months|count:i|v
 S|to_weeks,to_days,to_hours,to_minutes,to_seconds,to_milliseconds,to_microseconds|count:n|v
@@ -148,8 +152,7 @@ S|list_contains,array_contains,list_has,array_has|list:l,value:a|B
 S|list_position,list_indexof,array_position,array_indexof|list:l,value:a|I
 S|list_concat,list_cat,array_concat,array_cat|first:l,*l|l
 S|list_zip,array_zip|first:l,*l|l
-S|list_zip,array_zip|first:l,truncate_longest:B|l
-S|list_zip,array_zip|first:l,second:l,truncate_longest:B|l
+S|list_zip,array_zip|first:l,*l,truncate_longest:B|l
 S|list_prepend,array_prepend|value:a,list:l|l
 S|array_push_front,list_append,array_append,array_push_back|list:l,value:a|l
 S|flatten,list_distinct,array_distinct,list_reverse,array_reverse|value:l|l
@@ -280,11 +283,11 @@ detail::Column MakeListColumn(const std::shared_ptr<detail::QueryBudget>& budget
   return out;
 }
 
-std::vector<FunctionParameter> PositionalParams(const std::vector<Type>& args) {
+std::vector<FunctionParameter> PositionalParams(const std::vector<std::string>& type_names) {
   std::vector<FunctionParameter> out;
-  out.reserve(args.size());
-  for (size_t i = 0; i < args.size(); ++i)
-    out.push_back({"arg" + std::to_string(i + 1), args[i].ToString(), false});
+  out.reserve(type_names.size());
+  for (size_t i = 0; i < type_names.size(); ++i)
+    out.push_back({"arg" + std::to_string(i + 1), type_names[i], false});
   return out;
 }
 
@@ -294,7 +297,7 @@ struct BuiltinEntry {
 };
 
 const std::vector<BuiltinEntry>& BuiltinCatalog() {
-  static const std::vector<BuiltinEntry> kBuiltins = [] {
+  return detail::MadeOnce([] {
     std::vector<BuiltinEntry> out;
     out.reserve(300);
     size_t pos = 0;
@@ -350,8 +353,7 @@ const std::vector<BuiltinEntry>& BuiltinCatalog() {
       }
     }
     return out;
-  }();
-  return kBuiltins;
+  });
 }
 
 // Lightweight reference into either BuiltinCatalog() or an immutable CatalogSnapshot host map.
@@ -389,7 +391,8 @@ std::vector<CatalogRow> CollectCatalogRows(const detail::CatalogSnapshot& snapsh
   for (uint32_t i = 0; i < builtins.size(); ++i) {
     const auto& b = builtins[i];
     if (!b.format.empty() &&
-        std::ranges::find(snapshot.enabled_formats, b.format) == snapshot.enabled_formats.end()) {
+        (!snapshot.enabled_formats ||
+         std::ranges::find(*snapshot.enabled_formats, b.format) == snapshot.enabled_formats->end())) {
       continue;
     }
     entries.push_back({{CatalogRow::Source::Builtin, i, nullptr},
@@ -432,8 +435,8 @@ FunctionInfo MaterializeInfo(const std::vector<BuiltinEntry>& builtins, const Ca
     const auto* fn = static_cast<const detail::HostFunction*>(row.host);
     info.name = fn->name;
     info.kind = FunctionKind::Scalar;
-    info.parameters = PositionalParams(fn->arguments);
-    info.return_type = fn->result.ToString();
+    info.parameters = PositionalParams(fn->parameter_types);
+    info.return_type = fn->return_type;
     info.description = fn->metadata.description;
     info.examples = fn->metadata.examples;
     return info;
@@ -442,8 +445,8 @@ FunctionInfo MaterializeInfo(const std::vector<BuiltinEntry>& builtins, const Ca
     const auto* agg = static_cast<const detail::HostAggregate*>(row.host);
     info.name = agg->name;
     info.kind = FunctionKind::Aggregate;
-    info.parameters = PositionalParams(agg->function.arguments);
-    info.return_type = agg->function.result.ToString();
+    info.parameters = PositionalParams(agg->parameter_types);
+    info.return_type = agg->return_type;
     info.description = agg->function.metadata.description;
     info.examples = agg->function.metadata.examples;
     return info;
@@ -452,7 +455,10 @@ FunctionInfo MaterializeInfo(const std::vector<BuiltinEntry>& builtins, const Ca
   info.name = tf->name;
   info.kind = FunctionKind::Table;
   info.parameters.reserve(tf->function.parameters.size());
-  for (const auto& p : tf->function.parameters) info.parameters.push_back({p.name, p.type.ToString(), p.optional});
+  for (size_t i = 0; i < tf->function.parameters.size(); ++i) {
+    const auto& p = tf->function.parameters[i];
+    info.parameters.push_back({p.name, tf->parameter_types[i], p.optional});
+  }
   info.description = tf->function.metadata.description;
   info.examples = tf->function.metadata.examples;
   return info;
@@ -518,27 +524,22 @@ void ForEachListText(const std::vector<BuiltinEntry>& builtins, const CatalogRow
     return;
   }
   if (row.source == CatalogRow::Source::Table) {
-    for (const auto& p : static_cast<const detail::HostTableFunction*>(row.host)->function.parameters) {
-      if (col == 3) {
-        emit(std::string_view(p.name));
-      } else {
-        const std::string t = p.type.ToString();
-        emit(std::string_view(t));
-      }
+    const auto* tf = static_cast<const detail::HostTableFunction*>(row.host);
+    for (size_t j = 0; j < tf->function.parameters.size(); ++j) {
+      emit(col == 3 ? std::string_view(tf->function.parameters[j].name) : std::string_view(tf->parameter_types[j]));
     }
     return;
   }
-  const auto& args = row.source == CatalogRow::Source::Scalar
-                         ? static_cast<const detail::HostFunction*>(row.host)->arguments
-                         : static_cast<const detail::HostAggregate*>(row.host)->function.arguments;
-  for (size_t j = 0; j < args.size(); ++j) {
+  const auto& ptypes = row.source == CatalogRow::Source::Scalar
+                           ? static_cast<const detail::HostFunction*>(row.host)->parameter_types
+                           : static_cast<const detail::HostAggregate*>(row.host)->parameter_types;
+  for (size_t j = 0; j < ptypes.size(); ++j) {
     if (col == 3) {
       char buf[32];
       const int len = std::snprintf(buf, sizeof(buf), "arg%zu", j + 1);
       emit(std::string_view(buf, static_cast<size_t>(len)));
     } else {
-      const std::string t = args[j].ToString();
-      emit(std::string_view(t));
+      emit(std::string_view(ptypes[j]));
     }
   }
 }
@@ -583,23 +584,15 @@ void VisitUtf8Cell(const std::vector<BuiltinEntry>& builtins, const CatalogRow& 
   if (row.source == CatalogRow::Source::Scalar) {
     const auto* fn = static_cast<const detail::HostFunction*>(row.host);
     if (col == 0) emit(std::string_view(fn->name));
-    else if (col == 7) {
-      const std::string t = fn->result.ToString();
-      emit(std::string_view(t));
-    } else {
-      emit_opt(fn->metadata.description);
-    }
+    else if (col == 7) emit(std::string_view(fn->return_type));
+    else emit_opt(fn->metadata.description);
     return;
   }
   if (row.source == CatalogRow::Source::Aggregate) {
     const auto* agg = static_cast<const detail::HostAggregate*>(row.host);
     if (col == 0) emit(std::string_view(agg->name));
-    else if (col == 7) {
-      const std::string t = agg->function.result.ToString();
-      emit(std::string_view(t));
-    } else {
-      emit_opt(agg->function.metadata.description);
-    }
+    else if (col == 7) emit(std::string_view(agg->return_type));
+    else emit_opt(agg->function.metadata.description);
     return;
   }
   const auto* tf = static_cast<const detail::HostTableFunction*>(row.host);

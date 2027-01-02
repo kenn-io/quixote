@@ -2,7 +2,7 @@
 type: Guide
 title: "SQL"
 description: "Run lazy SQL queries through the Python API."
-generated: { by: antigravity/gemini-4-neon-high, at: "2026-12-25T17:01:05Z" }
+generated: { by: claude-code/claude-opus-5-6, at: "2026-12-25T17:01:05Z" }
 ---
 
 # SQL

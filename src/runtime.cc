@@ -2186,14 +2186,26 @@ void CheckFunctionMetadata(const FunctionMetadata& metadata) {
   if (metadata.description) check(*metadata.description, "description");
   for (const auto& ex : metadata.examples) check(ex, "example");
 }
+
+std::string FormatCheckedType(const Type& type, const char* role) {
+  std::string text = type.ToString();
+  if (!detail::ValidUtf8(reinterpret_cast<const uint8_t*>(text.data()), text.size()))
+    throw EngineError(ErrorCode::Invalid, std::string("function ") + role + " type must be valid UTF-8");
+  return text;
+}
 }  // namespace
 
 void Session::RegisterFunction(std::string name, ScalarFunction function) {
   if (function.arguments.empty()) throw EngineError(ErrorCode::Invalid, "a host function needs at least one argument");
   if (!function.open) throw EngineError(ErrorCode::Invalid, "missing host function");
   CheckFunctionMetadata(function.metadata);
+  std::vector<std::string> parameter_types;
+  parameter_types.reserve(function.arguments.size());
+  for (const auto& arg : function.arguments) parameter_types.push_back(FormatCheckedType(arg, "parameter"));
+  std::string return_type = FormatCheckedType(function.result, "return");
   sql::CheckFunctionName(*this, name);
-  state_->catalog->RegisterFunction({std::move(function), std::move(name)});
+  state_->catalog->RegisterFunction(
+      {std::move(function), std::move(name), std::move(parameter_types), std::move(return_type)});
 }
 
 bool Session::UnregisterFunction(std::string_view name) { return state_->catalog->UnregisterFunction(name); }
@@ -2204,8 +2216,13 @@ void Session::RegisterAggregate(std::string name, AggregateFunction function) {
   if (!any.create || !any.update || !any.merge || !any.finish)
     throw EngineError(ErrorCode::Invalid, "an aggregate function needs create, update, merge and finish");
   CheckFunctionMetadata(any.metadata);
+  std::vector<std::string> parameter_types;
+  parameter_types.reserve(any.arguments.size());
+  for (const auto& arg : any.arguments) parameter_types.push_back(FormatCheckedType(arg, "parameter"));
+  std::string return_type = FormatCheckedType(any.result, "return");
   sql::CheckFunctionName(*this, name);
-  state_->catalog->RegisterAggregate({std::move(name), std::move(any)});
+  state_->catalog->RegisterAggregate(
+      {std::move(name), std::move(any), std::move(parameter_types), std::move(return_type)});
 }
 
 bool Session::UnregisterAggregate(std::string_view name) { return state_->catalog->UnregisterAggregate(name); }
@@ -2214,7 +2231,10 @@ void Session::RegisterTableFunction(std::string name, TableFunction function) {
   CheckFunctionMetadata(function.metadata);
   sql::CheckFunctionName(*this, name);
   sql::CheckTableFunction(name, function);
-  state_->catalog->RegisterTableFunction({std::move(name), std::move(function)});
+  std::vector<std::string> parameter_types;
+  parameter_types.reserve(function.parameters.size());
+  for (const auto& param : function.parameters) parameter_types.push_back(FormatCheckedType(param.type, "parameter"));
+  state_->catalog->RegisterTableFunction({std::move(name), std::move(function), std::move(parameter_types)});
 }
 
 bool Session::UnregisterTableFunction(std::string_view name) {

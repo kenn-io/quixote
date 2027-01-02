@@ -53,8 +53,9 @@ struct FunctionInfo {
   FunctionKind kind = FunctionKind::Scalar;
   FunctionOrigin origin = FunctionOrigin::Builtin;
   std::vector<FunctionParameter> parameters;
-  // Non-empty when trailing repeated arguments are accepted; uses the same
-  // concrete or generic type names as FunctionParameter::type.
+  // Non-empty when repeated arguments are accepted (trailing, or before a
+  // trailing flag such as list_zip's truncate_longest); uses the same concrete
+  // or generic type names as FunctionParameter::type.
   std::optional<std::string> varargs{};
   // Empty for table functions.
   std::optional<std::string> return_type{};

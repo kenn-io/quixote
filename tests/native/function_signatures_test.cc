@@ -330,14 +330,26 @@ void TestSignatureAccuracy() {
   const auto grouping_sigs = find_all("grouping", FunctionKind::Scalar);
   CHECK(grouping_sigs.size() == 1 && grouping_sigs[0]->parameters.empty() && grouping_sigs[0]->varargs == "any");
 
-  // list_zip: trailing boolean overload.
-  CHECK(session.Sql("SELECT list_zip([1, 2], true)").Collect().num_rows() == 1);
-  CHECK(session.Sql("SELECT list_zip([1, 2], [3], true)").Collect().num_rows() == 1);
-  CHECK(session.Sql("SELECT list_zip([1, 2], [3], [4, 5], true)").Collect().num_rows() == 1);
-  const auto zip_sigs = find_all("list_zip", FunctionKind::Scalar);
-  CHECK(std::ranges::any_of(zip_sigs, [](const FunctionInfo* f) {
-    return !f->parameters.empty() && f->parameters.back().type == "boolean";
-  }));
+  // list_zip / array_zip: 1, 2, or 3+ lists with an optional trailing boolean flag.
+  for (std::string_view fn : {"list_zip", "array_zip"}) {
+    CHECK(session.Sql("SELECT " + std::string(fn) + "([1, 2])").Collect().num_rows() == 1);
+    CHECK(session.Sql("SELECT " + std::string(fn) + "([1, 2], true)").Collect().num_rows() == 1);
+    CHECK(session.Sql("SELECT " + std::string(fn) + "([1, 2], [3], true)").Collect().num_rows() == 1);
+    CHECK(session.Sql("SELECT " + std::string(fn) + "([1, 2], [3], [4, 5], true)").Collect().num_rows() == 1);
+    const auto sigs = find_all(fn, FunctionKind::Scalar);
+    CHECK(std::ranges::any_of(sigs, [](const FunctionInfo* f) {
+      return f->parameters.size() == 1 && f->parameters[0].type == "list" && f->varargs == "list" &&
+             f->return_type == "list";
+    }));
+    CHECK(std::ranges::any_of(sigs, [](const FunctionInfo* f) {
+      return f->parameters.size() == 2 && f->parameters[0].type == "list" &&
+             f->parameters[1].type == "boolean" && f->varargs == "list" && f->return_type == "list";
+    }));
+    CHECK(session.Sql("SELECT 1 FROM quixote_functions() WHERE function_name = '" + std::string(fn) +
+                      "' AND function_type = 'scalar' AND parameter_types = ['list', 'boolean'] "
+                      "AND varargs = 'list' AND return_type = 'list'")
+              .Collect().num_rows() == 1);
+  }
 
   // sum(boolean) -> int64.
   expect_type("SELECT sum(true)", Type::Int64);
@@ -435,9 +447,15 @@ void TestSignatureAccuracy() {
     has_sig(fn, FunctionKind::Scalar, {"integer"}, "interval");
   }
 
-  // Require both flagged list_zip forms to be advertised as returning a list.
-  has_sig("list_zip", FunctionKind::Scalar, {"list", "boolean"}, "list");
-  has_sig("list_zip", FunctionKind::Scalar, {"list", "list", "boolean"}, "list");
+  // time_bucket accepts text interval widths as well as INTERVAL values (including origin, offset, and timezone).
+  expect_type("SELECT time_bucket('1 day', TIMESTAMP '2026-01-02 15:30:00')", Type::TimestampUs());
+  expect_type("SELECT time_bucket('1 day', TIMESTAMP '2026-01-02 15:30:00', TIMESTAMP '2026-01-01 00:00:00')",
+              Type::TimestampUs());
+  expect_type("SELECT time_bucket('1 day', TIMESTAMP '2026-01-02 15:30:00', INTERVAL '2 hours')", Type::TimestampUs());
+  expect_type("SELECT time_bucket('1 day', TIMESTAMPTZ '2026-01-02 15:30:00+00', 'UTC')", Type::TimestampUtc());
+  has_sig("time_bucket", FunctionKind::Scalar, {"text", "temporal", "temporal"}, "temporal");
+  has_sig("time_bucket", FunctionKind::Scalar, {"text", "temporal", "interval"}, "temporal");
+  has_sig("time_bucket", FunctionKind::Scalar, {"text", "temporal", "text"}, "temporal");
 
   // Temporal range / generate_series accept text interval strings as well as INTERVAL values.
   expect_type("SELECT range(DATE '2026-01-01', DATE '2026-01-04', '1 day')", Type::List(Type::TimestampUs()));
@@ -620,6 +638,29 @@ void TestMemoryAccountingAndUtf8Validation() {
     }
     CHECK(ex_limited);
     CHECK(tight_rt->stats().held_bytes == 0);
+
+    // Large pre-formatted registered type names must also respect QueryBudget when projected
+    // while leaving unprojected queries (e.g. function_name only) within the tight limit.
+    const auto wide_struct = Type::Struct({{std::string(200 * 1024, 'x'), Type::Int64, true, {}}});
+    ScalarFunction huge_type;
+    huge_type.arguments = {wide_struct};
+    huge_type.result = wide_struct;
+    huge_type.open = [](const CallRequest&) -> std::shared_ptr<FunctionEvaluator> { return {}; };
+    tight.RegisterFunction("huge_type_fn", huge_type);
+    const auto type_name_rows = Utf8Rows(tight.Sql(
+        "SELECT function_name FROM quixote_functions() WHERE function_name = 'huge_type_fn'").Collect());
+    CHECK(type_name_rows.size() == 1 && type_name_rows[0] == "huge_type_fn");
+    for (const char* col : {"parameter_types", "return_type"}) {
+      bool type_limited = false;
+      try {
+        (void)tight.Sql(std::string("SELECT ") + col +
+                        " FROM quixote_functions() WHERE function_name = 'huge_type_fn'").Collect();
+      } catch (const EngineError& e) {
+        type_limited = e.code() == ErrorCode::ResourceLimit;
+      }
+      CHECK(type_limited);
+      CHECK(tight_rt->stats().held_bytes == 0);
+    }
   }
   {
     auto rt = MakeTestRuntime({1, 1, 64 * 1024 * 1024});
@@ -674,6 +715,41 @@ void TestMemoryAccountingAndUtf8Validation() {
   tfn.bind = [](const BindContext&, const TableFunctionCall&) -> Query { throw std::runtime_error("unreachable"); };
   tfn.metadata.examples = {bad_utf8};
   CHECK(expect_invalid([&] { session.RegisterTableFunction("bad_tf_ex", tfn); }));
+
+  // Malformed UTF-8 in displayed parameter or return types (struct field names or timezones)
+  // must also be rejected at registration time, while valid Unicode type names are preserved.
+  const auto bad_struct = Type::Struct({{bad_utf8, Type::Int64, true, {}}});
+  const auto bad_tz = Type::Timestamp(TimeUnit::Micro, bad_utf8);
+  sfn.metadata = {};
+  sfn.arguments = {bad_struct};
+  sfn.result = Type::Int64;
+  CHECK(expect_invalid([&] { session.RegisterFunction("bad_scalar_param_struct", sfn); }));
+  sfn.arguments = {Type::Int64};
+  sfn.result = bad_struct;
+  CHECK(expect_invalid([&] { session.RegisterFunction("bad_scalar_ret_struct", sfn); }));
+  sfn.arguments = {bad_tz};
+  sfn.result = Type::Int64;
+  CHECK(expect_invalid([&] { session.RegisterFunction("bad_scalar_param_tz", sfn); }));
+
+  afn.metadata = {};
+  afn.arguments = {bad_struct};
+  afn.result = Type::Int64;
+  CHECK(expect_invalid([&] { session.RegisterAggregate("bad_agg_param_struct", afn); }));
+  afn.arguments = {Type::Int64};
+  afn.result = bad_tz;
+  CHECK(expect_invalid([&] { session.RegisterAggregate("bad_agg_ret_tz", afn); }));
+
+  tfn.metadata = {};
+  tfn.parameters = {{"ts", bad_tz, false}};
+  CHECK(expect_invalid([&] { session.RegisterTableFunction("bad_tf_param_tz", tfn); }));
+
+  const auto unicode_struct = Type::Struct({{"caf\xC3\xA9", Type::Int64, true, {}}});
+  sfn.arguments = {unicode_struct};
+  sfn.result = unicode_struct;
+  session.RegisterFunction("unicode_type_fn", sfn);
+  const auto uni_rows = Utf8Rows(session.Sql(
+      "SELECT return_type FROM quixote_functions() WHERE function_name = 'unicode_type_fn'").Collect());
+  CHECK(uni_rows.size() == 1 && uni_rows[0] == unicode_struct.ToString());
 }
 
 void TestRegisteredFunctionsAndMetadata() {

@@ -14,6 +14,8 @@ namespace quixote::detail {
 struct HostAggregate {
   std::string name;
   AnyAggregate function;
+  std::vector<std::string> parameter_types;
+  std::string return_type;
 };
 
 // A plan step that groups rows, for a GROUP BY that calls at least one host aggregate. It is a step of its

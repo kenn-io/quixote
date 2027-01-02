@@ -231,6 +231,7 @@ using HostCatalogs = std::map<std::string, std::shared_ptr<Catalog>>;
 using HostFunctions = std::map<std::string, std::shared_ptr<const HostFunction>>;
 using HostTableFunctions = std::map<std::string, std::shared_ptr<const HostTableFunction>>;
 using HostAggregates = std::map<std::string, std::shared_ptr<const HostAggregate>>;
+using EnabledFormats = std::vector<std::string>;
 
 // What the host has answered to one statement: a table of one of its catalogs, by case-folded catalog, schema and table,
 // or a call of a table function, by "", "", its case-folded name and its arguments. In CatalogRead below, the catalog is
@@ -271,7 +272,7 @@ struct CatalogSnapshot {
   std::shared_ptr<const HostFunctions> functions;
   std::shared_ptr<const HostTableFunctions> table_functions;
   std::shared_ptr<const HostAggregates> aggregates;
-  std::vector<std::string> enabled_formats;
+  std::shared_ptr<const EnabledFormats> enabled_formats;
   bool only_listed = false;  // Asks no catalog of the host, also none that a statement around this one reads.
   std::shared_ptr<Catalog> FindHost(std::string_view catalog) const;
   std::optional<StoredCatalogObject> FindTemp(std::string_view name) const;
@@ -370,6 +371,7 @@ class SessionCatalog {
   std::shared_ptr<const HostFunctions> functions_;
   std::shared_ptr<const HostTableFunctions> table_functions_;
   std::shared_ptr<const HostAggregates> aggregates_;
+  std::shared_ptr<const EnabledFormats> enabled_formats_;
   mutable std::mutex hooks_mutex_;
   std::map<std::string, FileFormatSqlHooks, std::less<>> format_hooks_;
   // What is taken out goes into `dropped`, to be released after the lock.
