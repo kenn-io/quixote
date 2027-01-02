@@ -24,9 +24,12 @@ struct WindowsThread {
   DWORD id;
   ULONG switches;       // How often it has got a processor.
   ULONG state, reason;  // What it does, and if it waits, for what. The numbers of KTHREAD_STATE and KWAIT_REASON.
+  static constexpr ULONG kEnded = 4, kWaits = 5, kWaitsForGate = 8;
+  // A worker of the pool that Windows itself keeps in each process, with nothing to do. On some machines one of them wakes every second.
+  // Nothing here waits for a queue like that.
+  bool IdlesInPool() const noexcept { return state == kWaits && reason == 15; }
   // Whether it runs, waits for a processor, or for the system: for the disk or for a page of memory.
   bool Wants() const noexcept {
-    constexpr ULONG kEnded = 4, kWaits = 5, kWaitsForGate = 8;
     if (state == kEnded) return false;  // Nobody has joined it yet.
     return (state != kWaits && state != kWaitsForGate) || reason <= 2 || (reason >= 7 && reason <= 9);
   }

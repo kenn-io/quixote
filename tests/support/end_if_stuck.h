@@ -79,7 +79,7 @@ inline std::optional<std::vector<ThreadState>> OtherThreads() {
   const auto all = WindowsThreads();
   if (!all) return {};
   for (const auto& thread : *all)
-    if (thread.id != quixote::detail::NativeThreadID()) threads.push_back({thread.id, thread.switches, thread.Wants()});
+    if (thread.id != quixote::detail::NativeThreadID() && !thread.IdlesInPool()) threads.push_back({thread.id, thread.switches, thread.Wants()});
   return threads;
 #else
   return {};
