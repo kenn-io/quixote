@@ -85,6 +85,7 @@ struct StreamData {
     if (eof) return;
     query->Cancel();
     try { query->Wait(); } catch (...) {}
+    source.reset();
     FinishProfile();
   }
   // Whether the caller gets something now. With the lock of the output.
@@ -138,8 +139,7 @@ struct StreamData {
     };
   }
   std::shared_ptr<Runtime> runtime;
-  // For SmallStart. The query itself does not hold this, since it belongs to the runtime, and a worker must not be the last to let go of that.
-  std::shared_ptr<const QueryData> source;
+  std::shared_ptr<const QueryData> source;  // For SmallStart, until the query is over.
   std::shared_ptr<QueryState> query;
   std::shared_ptr<OutputState> output;
   Schema schema;
@@ -556,21 +556,13 @@ std::unique_ptr<StreamData> StartExecution(const std::shared_ptr<const QueryData
   }
   if (options.profile) execution->StartProfile(data.binding, contexts, counts.seconds);
   auto output = execution->output;
-  auto pipeline = PrepareQuery(data, output, collect, contexts,
-                               RuntimeAccess::MemoryLimit(data.binding, options.memory_limit));
+  const auto limit = RuntimeAccess::MemoryLimit(data.binding, options.memory_limit);
+  auto pipeline = PrepareQuery(data, output, collect, contexts, limit);
   // A profile shows one run, so a query with one waits for all of its memory. And rows for a stored table have a second output.
   std::shared_ptr<SmallStart> small;
-  std::function<Invocation(Invocation)> small_start;
-  if (!stored && !options.profile && !CallsApplication(data)) {
-    const auto limit = RuntimeAccess::MemoryLimit(data.binding, options.memory_limit);
-    small = std::make_shared<SmallStart>(output, collect, contexts, RuntimeAccess::SmallPart(data.binding),
-        [source = std::weak_ptr(source), limit](std::shared_ptr<OutputState> to, size_t few) {
-          const auto live = source.lock();
-          if (!live) throw EngineError(ErrorCode::Cancelled, "query cancelled");  // Nobody wants the result any more.
-          return PrepareQuery(*live, std::move(to), true, few, limit);
-        });
+  if (!stored && !options.profile && !CallsApplication(data, true)) {
+    small = std::make_shared<SmallStart>(source, output, collect, contexts, limit);
     execution->source = source;
-    small_start = [small](Invocation whole) { return small->Wrap(std::move(whole)); };
   }
   auto cancel = [output, small, sources = std::move(pipeline.cancel_sources), on_stop = std::move(on_stop)] {
     output->Fail();
@@ -580,7 +572,7 @@ std::unique_ptr<StreamData> StartExecution(const std::shared_ptr<const QueryData
   };
   execution->query = RuntimeAccess::Start(data.binding, std::move(pipeline.invoke),
       options.memory_limit, std::move(cancel), contexts, pipeline.reservation, pipeline.serial_start, execution->profiler,
-      counts.usual, &execution->output->complete, collect ? MostMemory(data, options) : 0, !collect, std::move(small_start));
+      counts.usual, &execution->output->complete, collect ? MostMemory(data, options) : 0, !collect, small);
   execution->cancel->query = execution->query;
   return execution;
 }
@@ -1290,6 +1282,7 @@ std::optional<Batch> ResultStream::Next() {
     } else {
       data_->query->Wait();
       data_->eof = true;
+      data_->source.reset();
       data_->FinishProfile();
     }
   } catch (...) {
@@ -1478,6 +1471,7 @@ Table Collection::Finish() {
   // consumes this handle; destruction need not cancel and drain it again.
   data_->eof = true;
   data_->query->Wait();
+  data_->source.reset();
   if (!result) throw EngineError(ErrorCode::Internal, "query finished without a collected result");
   data_->FinishProfile();
   if (data_->completion) AttachProfile(*result, data_->completion->Get());

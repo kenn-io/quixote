@@ -693,7 +693,7 @@ struct RuntimeState : MemoryObserver {
           if (!query->waits_) query->waits_since_ = look.Time();  // If it has to begin again, it has waited from here on.
           ++small_starts;
           small_bytes += query->small_bytes_;
-          wrapped = query->small_start_(query->prepared_);
+          wrapped = query->small_start_->Begin(query->prepared_, query->small_bytes_);
         }
         const auto& invoke = small ? wrapped : query->prepared_;
         const bool serial = small || query->serial_start_;  // The first context makes the small pipeline.
@@ -1290,7 +1290,7 @@ struct RuntimeState : MemoryObserver {
       cleanup->regexes_.Clear();
       cleanup->context_resource_.reset();
       cleanup->prepared_ = {};
-      cleanup->small_start_ = {};
+      cleanup->small_start_.reset();
       cleanup->small_state_.reset();
       cleanup->cancel_hook_ = {};
       if (cleanup->profiler) {
@@ -1973,7 +1973,7 @@ std::shared_ptr<QueryState> RuntimeAccess::Start(const SessionBinding& binding, 
     std::optional<uint64_t> memory_limit, std::function<void()> cancel_hook, std::size_t contexts,
     std::optional<uint64_t> reservation, bool serial_start, std::shared_ptr<QueryProfiler> profiler,
     std::size_t usual_contexts, const std::atomic<bool>* complete, uint64_t most, bool has_reader,
-    std::function<Invocation(Invocation)> small_start) {
+    std::shared_ptr<SmallBeginning> small_start) {
   const auto limit = MemoryLimit(binding, memory_limit);
   auto grant = reservation.value_or(limit);
   if (!invoke || limit == 0 || contexts == 0 || grant == 0 || grant > limit)

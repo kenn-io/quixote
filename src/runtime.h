@@ -79,6 +79,14 @@ struct ExecutionContext {
 // Each QueryState::Wake() calls this as the last thing, if a test sets it.
 inline constinit void (*after_wake)() noexcept = nullptr;
 
+// What the contexts of a query can run first if it does not find all of its memory free. See SmallStart.
+class SmallBeginning {
+ public:
+  virtual ~SmallBeginning() = default;
+  // What they run instead of `whole`, which comes after it if `bytes` are not enough.
+  virtual Invocation Begin(Invocation whole, uint64_t bytes) = 0;
+};
+
 class QueryState {
  public:
   QueryState(std::shared_ptr<RuntimeState> runtime, std::shared_ptr<SessionState> session,
@@ -226,9 +234,9 @@ class QueryState {
   std::shared_ptr<SessionState> session_;
   uint64_t session_id_;
   uint64_t limit_, reservation_, most_ = 0;  // See BudgetState::most.
-  // With how much it may begin if its reservation is not free, and what its contexts run then. Zero if it may not.
+  // With how much it may begin if its reservation is not free, or zero if it may not, and what its contexts run then.
   uint64_t small_bytes_ = 0;
-  std::function<Invocation(Invocation)> small_start_;
+  std::shared_ptr<SmallBeginning> small_start_;
   std::shared_ptr<BudgetState> small_state_;  // While its contexts run that. Changes under the lock when none of them does.
   bool begun_small_ = false;  // And has not got the whole. In RuntimeState::small_starts.
   bool begins_again_ = false;  // Waits for the whole since then. In RuntimeState::queued.
@@ -335,7 +343,7 @@ struct RuntimeAccess {
       std::size_t contexts = 1, std::optional<uint64_t> reservation = {}, bool serial_start = false,
       std::shared_ptr<QueryProfiler> profiler = {}, std::size_t usual_contexts = SIZE_MAX,
       const std::atomic<bool>* complete = nullptr, uint64_t most = 0, bool has_reader = false,
-      std::function<Invocation(Invocation)> small_start = {});
+      std::shared_ptr<SmallBeginning> small_start = {});
   // With how much of the runtime's memory a query may begin if it does not find the whole.
   static uint64_t SmallPart(const SessionBinding& binding) noexcept;
   // Runs `work` on the calling thread and on up to `helpers` CPU threads of the runtime,

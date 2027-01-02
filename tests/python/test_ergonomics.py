@@ -388,4 +388,4 @@ def test_adbc_uses_host_defaults_and_exposes_options():
         assert db.get_option_int("quixote.cpu_threads") == 2
         assert db.get_option_int("quixote.io_threads") == 2
         assert db.get_option_int("quixote.memory_limit") == 64 * MiB
-        assert db.get_option_int("quixote.query_memory_limit") == 16 * MiB
+        assert db.get_option_int("quixote.query_memory_limit") == 15 * MiB

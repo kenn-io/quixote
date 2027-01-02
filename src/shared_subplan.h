@@ -109,8 +109,8 @@ PreparedPipeline PrepareRound(const QueryPlan&, const WorkingTable&, std::shared
 // 0 if a LIMIT can stop any part of it early, because then it should not read more than it does now.
 size_t HostReads(const QueryData& query, size_t most);
 // Whether any part of `query` runs code of the application: a source, a function, or a file that it reads. Such code can wait for
-// another query.
-bool CallsApplication(const QueryData& query);
+// another query. The functions of an aggregate cannot, so they only count if somebody asks for them.
+bool CallsApplication(const QueryData& query, bool or_its_aggregates = false);
 // Whether any part of `query` reads `input`, also in the steps of recursions.
 bool ReadsInput(const QueryData& query, const Input& input);
 // The parts of a recursion's step to keep from round to round (IteratePlan::kept).
