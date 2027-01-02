@@ -2094,10 +2094,12 @@ void Session::Close() {
 uint64_t Session::query_memory_limit() const noexcept { return state_->limit; }
 
 void Session::SetRuntimeDiagnostics(bool allow) {
-  (void)detail::ActiveStatement::Plan(*this, [&](const detail::ActiveStatement&) {
-    state_->runtime_diagnostics.store(allow, std::memory_order_release);
-    return true;
-  });
+  if (runtime_->state_->IsForkedChild()) {
+    throw EngineError(ErrorCode::Invalid, "runtime cannot be used after fork");
+  }
+  const auto lock = runtime_->state_->statements.Lock();
+  detail::RuntimeAccess::CheckOpen(*this);
+  state_->runtime_diagnostics.store(allow, std::memory_order_release);
 }
 
 bool Session::runtime_diagnostics() const noexcept {

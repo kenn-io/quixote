@@ -11,6 +11,7 @@
 #include "quixote/sql.h"
 #include "quixote/table_function.h"
 #include "run_test.h"
+#include "test_platform.h"
 #include "utf8.h"
 
 using namespace quixote;
@@ -125,43 +126,53 @@ void TestFreshSnapshotsAndRevocation() {
   Session session(rt, 16ULL << 20);
   session.SetRuntimeDiagnostics(true);
 
-  // Prepare both a Query and a VIEW once; each execution must capture a fresh snapshot.
+  // Prepare both a Query and VIEWs once; each execution must capture a fresh snapshot.
   const auto prepared_mem = session.Sql("SELECT held_bytes, peak_held_bytes FROM quixote_memory()");
   const auto prepared_settings = session.Sql(
       "SELECT count(*) FROM quixote_settings() WHERE scope = 'runtime'");
   session.Execute("CREATE VIEW v_mem AS SELECT held_bytes, peak_held_bytes FROM quixote_memory()");
   session.Execute("CREATE VIEW v_spill AS SELECT max_spill_bytes FROM quixote_spill()");
+  const auto prepared_v_mem = session.Sql("SELECT held_bytes, peak_held_bytes FROM v_mem");
+  const auto prepared_v_spill = session.Sql("SELECT max_spill_bytes FROM v_spill");
 
-  const auto before_stats = rt->stats();
-  const auto t0 = prepared_mem.Collect();
-  CHECK(SingleInt64(t0, 0) == static_cast<int64_t>(before_stats.held_bytes));
-  CHECK(SingleInt64(prepared_settings.Collect()) == 6);
-
-  // Hold a sizable result table and check that the already-prepared Query and VIEW see the increase.
   {
-    const auto big = session.Sql("SELECT i, CAST(i AS VARCHAR) AS s FROM range(0, 50000) AS r(i)").Collect();
+    const auto initial_stats = rt->stats();
+    const auto t0 = prepared_mem.Collect();
+    CHECK(SingleInt64(t0, 0) == static_cast<int64_t>(initial_stats.held_bytes));
+    CHECK(SingleInt64(prepared_settings.Collect()) == 6);
+    CHECK(SingleInt64(prepared_v_spill.Collect()) == 0);
+  }
+
+  // Capture a clean baseline immediately before holding a small result table, and verify that
+  // the already-prepared Query and VIEW see the live increase and subsequent drop.
+  const auto before_stats = rt->stats();
+  {
+    const auto held = session.Sql("SELECT i, CAST(i AS VARCHAR) AS s FROM range(0, 2000) AS r(i)").Collect();
     const auto during_stats = rt->stats();
     CHECK(during_stats.held_bytes > before_stats.held_bytes);
 
     const auto t1 = prepared_mem.Collect();
-    const auto v1 = session.Sql("SELECT held_bytes, peak_held_bytes FROM v_mem").Collect();
+    const auto v1 = prepared_v_mem.Collect();
     CHECK(SingleInt64(t1, 0) >= static_cast<int64_t>(during_stats.held_bytes));
     CHECK(SingleInt64(v1, 0) >= static_cast<int64_t>(during_stats.held_bytes));
     CHECK(SingleInt64(t1, 1) >= static_cast<int64_t>(during_stats.peak_held_bytes));
   }
 
-  // After releasing `big`, held_bytes drops while peak_held_bytes remains elevated.
+  // After releasing `held`, held_bytes drops back while peak_held_bytes remains elevated.
   const auto after_stats = rt->stats();
   const auto t2 = prepared_mem.Collect();
   CHECK(SingleInt64(t2, 0) < SingleInt64(t2, 1));
   CHECK(SingleInt64(t2, 0) == static_cast<int64_t>(after_stats.held_bytes));
   CHECK(SingleInt64(t2, 1) >= static_cast<int64_t>(after_stats.peak_held_bytes));
 
-  // Revoking runtime diagnostics immediately blocks already-prepared queries and views.
+  // Revoking runtime diagnostics immediately blocks already-prepared queries and views
+  // (for both quixote_memory and quixote_spill) as well as newly planned ones.
   session.SetRuntimeDiagnostics(false);
   CHECK(SingleInt64(prepared_settings.Collect()) == 0);
   for (const auto& check_fn : {
            std::function<void()>([&] { (void)prepared_mem.Collect(); }),
+           std::function<void()>([&] { (void)prepared_v_mem.Collect(); }),
+           std::function<void()>([&] { (void)prepared_v_spill.Collect(); }),
            std::function<void()>([&] { (void)session.Sql("SELECT * FROM v_mem").Collect(); }),
            std::function<void()>([&] { (void)session.Sql("SELECT * FROM v_spill").Collect(); }),
        }) {
@@ -177,8 +188,7 @@ void TestFreshSnapshotsAndRevocation() {
 }
 
 void TestSpillSettingsHideDirectoryPath() {
-  const auto dir = std::filesystem::temp_directory_path() / "quixote_diag_secret_spill_folder";
-  std::filesystem::create_directories(dir);
+  const auto dir = MakeTestDirectory("quixote-diag-secret-spill");
   struct Cleanup {
     std::filesystem::path p;
     ~Cleanup() {
@@ -199,10 +209,13 @@ void TestSpillSettingsHideDirectoryPath() {
   session.SetRuntimeDiagnostics(true);
 
   const auto rows = FormatRows(session.Sql("SELECT name, value, scope, unit FROM quixote_settings() ORDER BY name").Collect());
+  const std::string dir_name = dir.filename().string();
+  const std::string dir_path = dir.string();
   bool saw_spill_enabled = false;
   bool saw_max_spill = false;
   for (const auto& line : rows) {
-    CHECK(line.find("quixote_diag_secret_spill_folder") == std::string::npos);
+    CHECK(line.find(dir_name) == std::string::npos);
+    CHECK(line.find(dir_path) == std::string::npos);
     if (line == "spill_enabled|true|runtime|boolean") saw_spill_enabled = true;
     if (line == "max_spill_bytes|" + std::to_string(128ULL << 20) + "|runtime|bytes") saw_max_spill = true;
   }
@@ -257,7 +270,7 @@ void TestAccountingReservedNamesAndClosedSession() {
     CHECK(rejected);
   }
 
-  // Closed session rejects SetRuntimeDiagnostics.
+  // Closed session rejects SetRuntimeDiagnostics without altering the stored setting.
   session.Close();
   bool closed_rejected = false;
   try {
@@ -266,6 +279,7 @@ void TestAccountingReservedNamesAndClosedSession() {
     closed_rejected = e.code() == ErrorCode::Invalid;
   }
   CHECK(closed_rejected);
+  CHECK(session.runtime_diagnostics());
 }
 
 }  // namespace
