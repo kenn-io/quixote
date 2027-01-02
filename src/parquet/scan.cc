@@ -2030,9 +2030,10 @@ class Plan final : public ScanPlan {
     detail::ProjectByteLengths(plan, projection);
   }
   void ProjectCodedText(const BoundPlan& plan, ScanProjection& projection) const override {
+    // A sort keeps the dictionaries. That has to pay, and how many texts a CASE leaves is not known. So only columns as they are.
     if (projection.sorts_all)
-      for (size_t c = 0; c < std::min<size_t>(projection.gathers_text.size(), 64); ++c)
-        if (projection.gathers_text[c]) projection.accepts_coded_text |= uint64_t{1} << c;
+      for (size_t c = 0; c < std::min<size_t>({projection.gathers_text.size(), plan.values.size(), 64}); ++c)
+        if (projection.gathers_text[c] && plan.values[c]->op == Op::Column) projection.accepts_coded_text |= uint64_t{1} << c;
     detail::ProjectCodedText(plan, projection, true);
   }
   bool CanUseCutoff(size_t) const override { return !positions && !coverage && !reuse; }

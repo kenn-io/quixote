@@ -135,6 +135,8 @@ void NumbersWhereTheyTakeLess(const Directory& directory) {
   session.RegisterQuery("gap", ScanParquet(session, gap_path));
   const auto ranked = SortsWithRanks().load();
   CHECK(dictionaries("SELECT few, i FROM gap ORDER BY few, i") == 1 && SortsWithRanks() == ranked + 1);
+  // Most rows of a CASE can be NULL, and the scan does not know how many. So its texts are no numbers.
+  CHECK(dictionaries("SELECT CASE WHEN i % 500 = 1 THEN few END AS few, i FROM long ORDER BY i") == 0);
   // Nothing keeps these.
   CHECK(dictionaries("SELECT few, count(*) AS n FROM t GROUP BY few") == 0);
 }
