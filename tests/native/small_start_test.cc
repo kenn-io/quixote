@@ -113,11 +113,13 @@ void WhoNeedsMoreBeginsAgain() {
     auto large = world.Fill(8 * kMiB);
     const auto reserved = world.Reserved();
     const auto query = world.session.Sql(kGroups);
+    const auto before = SmallStart::begun_again.load();
     auto groups = QueryAccess::StartCollect(query);
     auto stream = query.Stream();
+    while (SmallStart::begun_again < before + 2) std::this_thread::yield();
     CHECK(Waits(groups) && !stream.WaitFor(20ms));
-    // While they wait, they have given back all but what their contexts take, and others find the small part free.
-    while (world.Reserved() >= reserved + 128 * 1024) std::this_thread::yield();
+    // While they wait, they keep nothing, and others find the small part free.
+    CHECK(world.Reserved() == reserved);
     CHECK(World::Sums(world.session.Sql(kLookup).Collect()).SameRows(world.expected[0]));
     CHECK(Waits(groups) && !stream.WaitFor(0ms));
     CHECK(std::ranges::count(world.runtime->Executions(), ExecutionState::Queued, &ExecutionInfo::state) == 2);
@@ -148,7 +150,9 @@ void TheOldestGetsTheMemory() {
   World world;
   auto large = world.Fill(8 * kMiB);
   Holder first(world.session, kLimit);
+  const auto before = SmallStart::begun_again.load();
   auto groups = QueryAccess::StartCollect(world.session.Sql(kGroups));
+  while (SmallStart::begun_again == before) std::this_thread::yield();
   Holder last(world.session, kLimit);
   CHECK(Waits(groups));
   large.pop_back();  // The last one is smaller than the others, so this is too little for anybody.
