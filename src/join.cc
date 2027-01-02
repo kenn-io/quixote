@@ -574,7 +574,19 @@ void LoadKey(const Column& col, const Type& type, uint32_t start, uint32_t n, in
     case 4: return load(int32_t{}, 4);
     default: break;
   }
-  if (type.id() == TypeId::Decimal128) return load(int64_t{}, 16);  // The lower half is the whole number.
+  if (type.id() == TypeId::Decimal128) {
+    // The lower half is the whole number, unless one from Arrow has more digits than its type. What is below a NULL does not count.
+    const auto* values = col.values.data() + (col.offset + start) * sizeof(Int128);
+    int64_t beyond = 0;
+    for (uint32_t i = 0; i < n; ++i) {
+      dest[i] = swiss_util::SafeLoadAs<int64_t>(values + i * sizeof(Int128));
+      beyond |= swiss_util::SafeLoadAs<int64_t>(values + i * sizeof(Int128) + sizeof(int64_t)) ^ (dest[i] >> 63);
+    }
+    if (beyond) [[unlikely]]
+      for (uint32_t i = 0; i < n; ++i)
+        if (Valid(col, start + i)) Lane64(swiss_util::SafeLoadAs<Int128>(values + i * sizeof(Int128)), type);
+    return;
+  }
   const auto lanes = *KeyLanes::Of(type);
   if (lanes.width == 4) return load(uint32_t{}, 4);
   if (lanes.width == 2) return lanes.has_sign ? load(int16_t{}, 2) : load(uint16_t{}, 2);
