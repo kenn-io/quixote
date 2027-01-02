@@ -1817,7 +1817,8 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
             ordered_waiting_ = true;
             return output_->BlockProducer();
           }
-          has_own_rows = resumes;
+          // While others wait for a place among those that group, nobody else can take the next rows for this one.
+          has_own_rows = resumes || (WithFewTables() && groups_[index].takes_part);
           return texts_ && std::exchange(texts_->output_blocked, false) ? InvokeResult::OutputBlocked : InvokeResult::Waiting;
         }
         if (keeps_rows) {
