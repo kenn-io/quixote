@@ -2369,7 +2369,10 @@ BoundVal BindLengths(PlannerState& st, const std::string& op, BoundVal l, BoundV
     if (scales && other.is_duration()) v = CoerceTo(st, std::move(v), Type::Float64, pos);
     else if (op == "+" && other.id() == TypeId::Timestamp) v = CoerceTo(st, std::move(v), Type::Duration(other.unit()), pos);
     else if (quoted && other.is_duration()) v = LengthOfText(*v.literal_ast, other);
-    else if (quoted && other.has_unit()) v = CoerceTo(st, std::move(v), TypeOfTime(*v.literal_ast, other), pos);
+    else if (quoted && other.has_unit()) {
+      const auto type = TypeOfTime(*v.literal_ast, other);
+      v = CoerceTo(st, std::move(v), type, pos);
+    }
     else v = CoerceTo(st, std::move(v), other, pos);
   };
   if (open(l)) give(l, r.type);
@@ -2378,7 +2381,8 @@ BoundVal BindLengths(PlannerState& st, const std::string& op, BoundVal l, BoundV
   const auto stamp = [](const Type& type) { return type.id() == TypeId::Timestamp; };
   if (op == "-" && stamp(l.type) && stamp(r.type) && l.type.timezone().empty() != r.type.timezone().empty()) {
     auto& plain = l.type.timezone().empty() ? l : r;
-    plain = CoerceTo(st, std::move(plain), Type::Timestamp(plain.type.unit(), (&plain == &l ? r : l).type.timezone()), pos);
+    const auto target = Type::Timestamp(plain.type.unit(), (&plain == &l ? r : l).type.timezone());
+    plain = CoerceTo(st, std::move(plain), target, pos);
   }
   const auto apply = [&](const Expr& a, const Expr& b) {
     return op == "+" ? a.Add(b) : op == "-" ? a.Subtract(b) : op == "*" ? a.Multiply(b) : op == "/" ? a.Divide(b) : op == "//" ? a.IntDivide(b) : a.Modulo(b);
@@ -4221,7 +4225,8 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
           if (op == "-" && l.type.is_date() && r.type.is_date())
             return {l.expr.DateDiffDays(r.expr), Type::Int64, false, nullptr};
           const bool date_left = l.type.is_date();
-          if (op == "+" && (date_left ? r : l).type.is_time()) return AtTime(date_left ? std::move(l) : std::move(r), date_left ? std::move(r) : std::move(l), ast.pos);
+          if (op == "+" && (date_left ? r : l).type.is_time())
+            return date_left ? AtTime(std::move(l), std::move(r), ast.pos) : AtTime(std::move(r), std::move(l), ast.pos);
           auto& date = date_left ? l : r;
           auto& days = date_left ? r : l;
           if (days.type.integer_bits() && (date_left || op == "+")) {

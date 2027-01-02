@@ -286,15 +286,26 @@ class Packer {
     Free(pieces);
     Column out;
     out.validity = Validity(found.sources, rows, count);
-    std::pmr::vector<Column> fields(&resource_);
-    for (size_t i = 0; i < type.fields().size(); ++i) {
+    auto pack_field = [&](size_t i, Pieces piece_rows) -> std::optional<Column> {
       const auto& field = type.fields()[i];
       Sources parts(&resource_);
       for (const auto& [values, column] : found.sources)
         parts.push_back(column ? Source(field.type, column->children->columns[i], values.offset) : Source(values.packed_fields[i]));
-      auto packed = Pack(field.type, parts, i + 1 == type.fields().size() ? std::move(rows) : Pieces(rows, &resource_), count);
+      auto packed = Pack(field.type, parts, std::move(piece_rows), count);
       if (!packed) return {};
-      fields.push_back(StoredField(field, std::move(*packed)));
+      return StoredField(field, std::move(*packed));
+    };
+    std::pmr::vector<Column> fields(&resource_);
+    const size_t field_count = type.fields().size();
+    for (size_t i = 0; i + 1 < field_count; ++i) {
+      auto packed = pack_field(i, Pieces(rows, &resource_));
+      if (!packed) return {};
+      fields.push_back(std::move(*packed));
+    }
+    if (field_count > 0) {
+      auto packed = pack_field(field_count - 1, std::move(rows));
+      if (!packed) return {};
+      fields.push_back(std::move(*packed));
     }
     out.children = NestedColumns::Make(budget_, type, count, [&](size_t i) { return std::move(fields[i]); });
     return out;

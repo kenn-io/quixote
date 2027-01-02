@@ -720,10 +720,11 @@ class TableChecker {
       auto later = Later(*value);
       // Without a clock a day puts the groups in order if the program says so. Most dates are no time of their row.
       if (key.time && !later && !source_.clock && value->type.kind == Kind::Date && !value->type.optional) later = AsTime{};
+      const bool has_later = later.has_value();
       if (later) moments.emplace_back(place, *std::move(later));
       if (!key.time) continue;
-      if (!later && NoPlace(value->type)) Refuse(key.place, kNoPlace, "write for example `time " + key.name + " = date(…, \"America/New_York\")`");
-      if (!later) Refuse(key.place, "'" + key.name + "' is not made from the time of '" + source_.name + "'", "a time is that of the rows, or for example `floor(" + (source_.time ? source_.columns[*source_.time].name : "ts") + ", 5 min)`");
+      if (!has_later && NoPlace(value->type)) Refuse(key.place, kNoPlace, "write for example `time " + key.name + " = date(…, \"America/New_York\")`");
+      if (!has_later) Refuse(key.place, "'" + key.name + "' is not made from the time of '" + source_.name + "'", "a time is that of the rows, or for example `floor(" + (source_.time ? source_.columns[*source_.time].name : "ts") + ", 5 min)`");
       if (chosen) Refuse(key.place, "a table has one time");
       chosen = moments.size() - 1;
     }
@@ -1159,9 +1160,9 @@ class TableChecker {
     LookupCut(out, node);
     if (out.example.starts_with("last(")) out.example = out.example.substr(5, out.example.size() - 6);  // Not one row, but all of them.
     // Its condition reads the rows, so they have to have their step before it.
-    const auto step = node.condition ? out_.steps.size() : LookUp(std::move(out));
+    if (!node.condition) return written_[&node] = LookUp(std::move(out));
+    const auto step = out_.steps.size();
     written_[&node] = step;
-    if (!node.condition) return step;
     out_.steps.emplace_back(std::move(out));
     if (node.place.use == table_.use && (rows_.contains(node.alias) || many_.contains(node.alias) || equations_.contains(node.alias) || node.alias == sight_.NameOf(source_))) Refuse(node.place, "'" + node.alias + "' already means something here", "choose another name for the row");
     const auto outer = std::exchange(alias_, Alias{{node.alias, node.place.use}, step, &node});

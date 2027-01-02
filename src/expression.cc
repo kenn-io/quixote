@@ -1813,8 +1813,9 @@ Binding BindNode(const ExprNode& node, const BoundPlan& input, bool reduction, c
     struct Arm { Binding condition, yes; };
     std::vector<Arm> arms;
     const ExprNode* rest = &node;
-    for (; rest->op == Op::IfElse; rest = rest->otherwise.get()) {
-      auto condition = arms.empty() ? std::move(left) : Bind(*rest->left, input, false, extract);
+    for (std::optional<Binding> first = std::move(left); rest->op == Op::IfElse; rest = rest->otherwise.get()) {
+      auto condition = first ? std::move(*first) : Bind(*rest->left, input, false, extract);
+      first.reset();
       if (condition.field.type != Type::Boolean)
         throw EngineError(ErrorCode::Type, "if_else condition must be boolean");
       arms.push_back({std::move(condition), Bind(*rest->right, input, false, extract)});

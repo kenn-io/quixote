@@ -1793,8 +1793,9 @@ void RadixGroupState::FinishWorkerFlush(size_t worker) {
       queued_bytes_.fetch_add(rem.queued_bytes, std::memory_order_relaxed);
       auto& part = partitions_[p];
       std::lock_guard lock(part.mu);
+      const auto count = rem.count;
       part.queue.push_back(std::move(rem));
-      part.queued_rows.fetch_add(rem.count, std::memory_order_relaxed);
+      part.queued_rows.fetch_add(count, std::memory_order_relaxed);
     } else {
       st.rows.Release();
       std::pmr::string(table_resource_).swap(st.text);

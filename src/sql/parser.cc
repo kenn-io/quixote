@@ -1805,21 +1805,21 @@ class Parser {
     auto left = (this->*parse_term)();
     // A chain nests to the left. Tools write filters with thousands of terms, so a long one
     // is balanced instead.
-    std::vector<ExprAst> more;
     for (size_t links = 0; MatchKw(op); ++links) {
       const Position p = Peek().pos;
       auto right = (this->*parse_term)();
-      if (links == kMaxNestedTerms) more.push_back(std::move(left));
-      if (links >= kMaxNestedTerms) {
+      if (links == kMaxNestedTerms) {
+        std::vector<ExprAst> more;
+        more.push_back(std::move(left));
         more.push_back(std::move(right));
-        continue;
+        while (MatchKw(op)) more.push_back((this->*parse_term)());
+        return CombineTerms(op, std::move(more));
       }
       auto e = Node(ExprKind::Binary, p, op);
       Finish(e, std::move(left), std::move(right));
       left = std::move(e);
     }
-    if (!more.empty()) left = CombineTerms(op, std::move(more));
-    return left;  // The only return, so nothing is moved.
+    return left;
   }
 
   ExprAst ParseNot() {
