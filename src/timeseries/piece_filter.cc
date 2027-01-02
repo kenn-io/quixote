@@ -63,7 +63,9 @@ int64_t Add(int64_t a, int64_t b) {
   return __builtin_add_overflow(a, b, &sum) ? (b < 0 ? INT64_MIN : INT64_MAX) : sum;
 }
 
-// Calls visit(begin, count, first, last, valid) for some left rows at a time, with the ends of their ranges.
+// Calls visit(begin, count, first, last, valid) for some left rows at a time, with the ends of their ranges. A range can lie between two times that
+// a column can have, such as from 1.5 to 1.2 seconds before a whole one. No row lies in it, but the newest one before it still counts. So it stands for
+// its first time alone then.
 template <class Visit>
 void ForEachRange(const Schema& schema, const PieceFilter::Ends& ends, std::span<const Column> columns, uint64_t rows, Visit visit) {
   const auto to_first = static_cast<int64_t>(ends.add_to_first), to_last = static_cast<int64_t>(ends.add_to_last);
@@ -77,6 +79,7 @@ void ForEachRange(const Schema& schema, const PieceFilter::Ends& ends, std::span
     ReadTimes(schema.fields[ends.last].type, columns[ends.last], begin, std::span(last).first(count));
     for (size_t i = 0; i < count; ++i) {
       first[i] = Add(first[i], to_first), last[i] = Add(last[i], to_last);
+      if (ends.beyond == PieceFilter::Ends::Beyond::Newest) last[i] = std::max(first[i], last[i]);
       valid[i] &= uint8_t(first[i] <= last[i]);
     }
     visit(begin, count, first.data(), last.data(), valid.data());
@@ -205,6 +208,13 @@ class OneOfEach {
   std::pmr::vector<uint32_t> slots_;  // Each one the number of an entry of kept_, from one on.
   std::pmr::vector<Kept> kept_;
 };
+
+// Where the values of a column begin. Those of a struct or a list lie below it.
+const void* FirstBytes(const Column& column) {
+  const auto* at = &column;
+  while (!at->values.size() && at->children && !at->children->columns.empty()) at = &at->children->columns.front();
+  return at->values.size() ? at->values.data() : nullptr;
+}
 }  // namespace
 
 std::optional<size_t> PieceFilter::Choose(const std::shared_ptr<BudgetResource>& resource, const Schema& schema, std::span<const size_t> keys, size_t time,
@@ -254,11 +264,14 @@ std::optional<size_t> PieceFilter::Choose(const std::shared_ptr<BudgetResource>&
     return each.Add({series[i], piece, times[i], row}, newest, same);
   });
   if (!fits) return {};
-  const auto middle = some;
-  for (const auto& kept : each.kept()) chosen[some++] = kept.row;
-  std::ranges::sort(chosen.subspan(middle, some - middle));
-  std::inplace_merge(chosen.begin(), chosen.begin() + static_cast<std::ptrdiff_t>(middle), chosen.begin() + static_cast<std::ptrdiff_t>(some));
-  return some;
+  // Puts these rows between the others, from the end on. So nothing has to move twice.
+  std::pmr::vector<uint32_t> late(resource.get());
+  late.reserve(each.kept().size());
+  for (const auto& kept : each.kept()) late.push_back(kept.row);
+  std::ranges::sort(late);
+  auto at = some + late.size();
+  for (auto from = some, left = late.size(); left; --at) chosen[at - 1] = from && chosen[from - 1] > late[left - 1] ? chosen[--from] : late[--left];
+  return some + late.size();
 }
 
 // The join takes the columns of a table in memory as they are, and a copy of them comes on top. Each row that goes saves its place in the index
@@ -278,7 +291,7 @@ bool PieceFilter::MayCopy(const QueryBudget& budget, const Schema& schema, const
     if (type.has_byte_offsets() || type.is_nested()) for (const auto row : chosen) some += ColumnRangeBytes(type, column, row, 1);
     else some = all / rows * chosen.size();
     // A column can be there twice, and its bytes only once. Then its second copy comes on top, too.
-    const bool again = column.values.size() && std::ranges::any_of(columns.first(c), [&](const Column& other) { return other.values.data() == column.values.data() && other.offsets.data() == column.offsets.data(); });
+    const bool again = FirstBytes(column) && std::ranges::any_of(columns.first(c), [&](const Column& other) { return FirstBytes(other) == FirstBytes(column); });
     if (column.ChargedTo(budget) && !again) saved += all - std::min(all, some);
     else borrowed += all, copied += some;
   }

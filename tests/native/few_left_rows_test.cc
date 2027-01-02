@@ -150,6 +150,16 @@ void TradesFarApart(Session& session) {
       check("the row that is valid at the start, " + name, trades.WindowJoin(quotes, by, by, "at", "ts", sums, held(Seconds(-30))));
       check("a mean over time, " + name, trades.WindowJoin(quotes, by, by, "at", "ts", {Col("bid").TimeMean().Alias("mean")}, {Seconds(-30), Seconds(0)}));
     }
+    // With whole seconds no row can lie between 1.5 and 1.2 seconds before the trade. The one before that still counts, whether its piece of time has
+    // others after it or not.
+    for (const int64_t at : {0, 1, 2, 3, 7, 20, 63, 64}) {
+      const auto whole = [&](const std::string& time, const std::string& from) { return session.Sql("SELECT *, (" + time + " + INTERVAL " + std::to_string(at) + " SECOND)::TIMESTAMP_S AS s FROM " + from); };
+      const auto left = whole("at", "apart").Select({Col("k"), Col("s").Alias("at")}), right = session.Sql("SELECT k, ts::TIMESTAMP_S AS ts, bid FROM " + source);
+      const FrameBound start{-1500, "millisecond"}, end{-1200, "millisecond"};
+      check("a window between two seconds", left.WindowJoin(right, number, number, "at", "ts", sums, {.start = start, .end = end, .valid_at_start = true}));
+      check("a mean between two seconds", left.WindowJoin(right, number, number, "at", "ts", {Col("bid").TimeMean().Alias("mean")}, {start, end}));
+    }
+    check("the row that is valid at a start after the end", ends.WindowJoin(quotes, number, number, "", "ts", sums, {.start = Col("b"), .end = Col("a"), .valid_at_start = true}));
     check("the row that is valid at a start that is a column", ends.WindowJoin(quotes, number, number, "", "ts", sums, {.start = Col("a"), .end = Col("b"), .valid_at_start = true}));
     check("a quote at the same time", trades.AsofJoin(quotes, number, number, "at", "ts", {.within = Seconds(0)}));
     check("a window whose ends are columns", ends.WindowJoin(quotes, number, number, "", "ts", sums, {Col("a"), Col("b")}));
@@ -353,6 +363,11 @@ void ACopyOfLongTextsNeedsRoom(const std::string& folder) {
       const auto got = Run(left.WindowJoin(right, {}, {}, "at", "at", {Col("a").FirstValue().Alias("a"), Col("b").LastValue().Alias("b")}, {-20, 0}));
       if (got.rows.size() != 20 || (got.taken < 15'000) != fewer) throw std::runtime_error(source + ", " + std::to_string(mib) + " MiB: the join got " + std::to_string(got.taken) + " rows");
     }
+    // The same for a struct. It has no buffer of its own, as the texts lie below it.
+    if (!std::filesystem::exists(path + ".structs")) WriteParquet(session.Sql("SELECT at, {'a': a} AS s FROM texts"), path + ".structs", {.row_group_rows = 2000, .page_rows = 2000});
+    const auto structs = session.Sql("SELECT at, s AS a, s AS b FROM read_parquet('" + path + ".structs')");
+    const auto got = Run(left.AsofJoin(structs, {}, {}, "at", "at", {.within = FrameBound{20}}));
+    if (got.rows.size() != 20 || (got.taken < 15'000) != fewer) throw std::runtime_error("structs, " + std::to_string(mib) + " MiB: the join got " + std::to_string(got.taken) + " rows");
   }
 }
 
