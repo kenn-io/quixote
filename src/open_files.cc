@@ -20,14 +20,13 @@ struct AllFiles {
   std::atomic<size_t> open{0};
 };
 AllFiles& All() { return OfThisProcess<AllFiles>(); }
+}  // namespace
 
-// A quarter of what the process may open. The application has files too, and so have the queries that write to disk.
-size_t MostOpen() {
+size_t SharedDescriptor::MostOpen() {
   rlimit limit;
   if (::getrlimit(RLIMIT_NOFILE, &limit) != 0 || limit.rlim_cur == RLIM_INFINITY) return SIZE_MAX;
   return std::max<size_t>(static_cast<size_t>(limit.rlim_cur) / 4, 8);
 }
-}  // namespace
 
 SharedDescriptor::SharedDescriptor(int fd, std::function<int()> open) : open_(std::move(open)), word_(Word(fd, 0)), epoch_(CurrentForkEpoch()) {
   auto& all = All();

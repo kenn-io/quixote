@@ -1159,9 +1159,12 @@ class FileQueue {
     for (const auto& file : files)
       if (!file.file) paths_.push_back(&file.path);
   }
+  ~FileQueue() { Ahead().fetch_sub(opened_ - taken_, std::memory_order_relaxed); }
+  FileQueue(const FileQueue&) = delete;
   // The next file. `footer_bytes` is a guess for its footer.
   std::unique_ptr<LocalFile> Next(size_t footer_bytes) {
     if (opened_ == taken_) Open(true);
+    Ahead().fetch_sub(1, std::memory_order_relaxed);
     auto file = std::move(open_[taken_++ % open_.size()]);
     if (LocalFile::kCanPrepare && !prepare_ && file->size() >= 12) {  // Shorter ones are refused unread.
       std::array<std::byte, 8> last;
@@ -1183,7 +1186,19 @@ class FileQueue {
       throw FileError(error.error(), path);  // By the name that the caller knows.
     }
     ++opened_;
+    Ahead().fetch_add(1, std::memory_order_relaxed);
     return *place;
+  }
+  // How many files the queues of this process have open. Together they take no more than a fourth of what the files of all tables may, or many queries
+  // that are planned at the same time would leave nothing for those that read.
+  struct FilesAhead { std::atomic<size_t> count{0}; };
+  static std::atomic<size_t>& Ahead() { return OfThisProcess<FilesAhead>().count; }
+  static bool MayOpenAhead() {
+#if defined(_WIN32)
+    return true;
+#else
+    return Ahead().load(std::memory_order_relaxed) < SharedDescriptor::MostOpen() / 4;
+#endif
   }
   static void Prepare(const LocalFile& file, size_t footer_bytes) noexcept {
     // The kernel reads ahead by itself in longer footers, and asking for more of them gained nothing.
@@ -1195,7 +1210,7 @@ class FileQueue {
   }
   void Fill(size_t footer_bytes) noexcept {
     try {
-      while (opened_ - taken_ < open_.size() && opened_ < paths_.size()) Prepare(Open(false), footer_bytes);
+      while (opened_ - taken_ < open_.size() && opened_ < paths_.size() && MayOpenAhead()) Prepare(Open(false), footer_bytes);
     } catch (...) {
       // Next opens this file again when it is its turn, and fails then if it must. The queue holds no
       // other file at that time. So neither the error nor a low limit on open files is another one than

@@ -33,6 +33,8 @@ class SharedDescriptor {
     const int fd_;
   };
 
+  // How many of these may be open: a quarter of what the process may open. The application has files too, and so have the queries that write to disk.
+  static size_t MostOpen();
   // Call this before another file is opened. It closes some if the process has too many.
   static void MakeRoom();
   // Calls `open`, which gives a descriptor, or -1 and sets errno. If the process has too many files open, it closes those of these that nobody reads
