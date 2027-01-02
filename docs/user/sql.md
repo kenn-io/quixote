@@ -206,6 +206,25 @@ To give the columns of a table other names, write them after an alias:
 Use `SELECT * FROM quixote_functions()` to inspect the signatures of all built-in SQL
 functions and any host functions registered on the session.
 
+## Inspect settings, memory and spill
+
+Read-only diagnostic table functions take a fresh snapshot on each execution (not
+during planning), so prepared queries and views observe current counters.
+Runtime-wide counters and settings are off by default; so far only C++ can
+enable them with `Session::SetRuntimeDiagnostics(true)`.
+
+- `quixote_settings()` returns `(name, value, scope, unit)` for the session's
+  effective settings (`query_memory_limit`, `runtime_diagnostics`). When the host
+  enables runtime diagnostics with `Session::SetRuntimeDiagnostics(true)`, it also
+  lists runtime settings (`cpu_threads`, `io_threads`, `memory_limit`,
+  `kept_memory_limit`, `spill_enabled`, `max_spill_bytes`), omitting the spill
+  folder path.
+- `quixote_memory()` returns one row with the twelve `BIGINT` counters of
+  `MemoryStats` (requires `Session::SetRuntimeDiagnostics(true)`).
+- `quixote_spill()` returns one row with `spilled_bytes`, `peak_spilled_bytes`,
+  `total_spilled_bytes`, and `max_spill_bytes` (requires
+  `Session::SetRuntimeDiagnostics(true)`).
+
 ## Scripts, views and tables
 
 `session.execute(script)` runs one or more statements separated by semicolons
@@ -1096,7 +1115,8 @@ The SQL frontend rewrites a query before it runs. These are its main optimizatio
 order of the list says nothing about the order in which they happen:
 
 - **Cost-based join ordering and build-side selection.** Estimates input sizes
-  from Parquet row-group metadata, and from a few rows of large tables in memory.
+  from Parquet row-group metadata, and from a few rows of large tables in memory
+  and of files with at least ten million rows.
   Then runs DPccp join enumeration to pick the join tree and hash-join build sides.
 - **Whole-plan column pruning.** Drops unused columns top-down across scans,
   joins, aggregates, and subqueries. What nobody reads is not computed, so it

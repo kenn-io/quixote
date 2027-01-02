@@ -33,6 +33,7 @@ class DistinctParts {
  public:
   enum class Kind : uint8_t { Number, Pair, Text };
   static constexpr size_t kMostPartitions = size_t{1} << kPartitionHashBits;
+  static constexpr size_t kMostTextBytes = 1 << 20;  // In a block of texts, unless a single one is longer.
   static constexpr size_t RowBytes(Kind kind) { return kind == Kind::Number ? 8 : 16; }
   // For each row that is kept: itself and two slots.
   static constexpr size_t BytesPerRow(Kind kind) { return RowBytes(kind) + 2 * sizeof(int64_t); }
@@ -77,10 +78,12 @@ class DistinctParts {
   // Hands on the blocks that are not full.
   void Flush(size_t context);
 
-  // If this is set, a lookup takes its memory from there. A partition that gets none keeps its rows as they are.
+  // If this is set, a lookup takes its memory from there, and so do the texts that a partition copies. A partition that gets none keeps
+  // its rows as they are.
   void AskForRoom(GrowthRoom* room) { room_ = room; }
-  // What a context takes at most with so many more rows, beside its lookup. Not for texts.
-  uint64_t GrowthBytes(size_t context, size_t rows) const;
+  // What a context takes at most with so many more rows, beside its lookup. If they are texts, these have so many bytes, and none is much
+  // longer than those before.
+  uint64_t GrowthBytes(size_t context, size_t rows, uint64_t text_bytes = 0) const;
   // The rows of all blocks. While a context adds some, this can miss a few.
   uint64_t RowCount() const;
   // Calls `visit(Rows)` for all of them, in which a row can come more than once. No context adds any then.
@@ -174,6 +177,7 @@ class DistinctParts {
     RowLookup<Pair> pairs;
     RowLookup<Text> texts;
     TextBlock* text = nullptr;
+    size_t longest = 0;  // The longest text that no longer fitted into a block. So much of a block can stay empty.
     size_t started = 0;  // So many cursors have a block.
     explicit Context(std::pmr::memory_resource* r)
         : cursors(r), first_texts(r), pass(r), free(r), seen(r), numbers(r), pairs(r), texts(r) {}
@@ -197,11 +201,13 @@ class DistinctParts {
   const char* CopyText(Context& c, std::string_view text);
   static const char* Write(TextBlock& block, std::string_view text);
   TextBlock* NewTextBlock(size_t bytes);
+  static size_t TextBlockBytes(uint64_t number);
   void Free(TextBlock* block);
   void Leave(TextBlock* block);
   void LeaveTexts(Block& block);
   size_t Share(size_t part) const;
   bool IsDue(size_t part, size_t waiting);
+  bool TextsPileUp(size_t part, size_t waiting) const;
   size_t DifferentRows(size_t part) const;
   size_t ExpectedRows(size_t part, size_t waiting) const;
   void MakePass(Context& c, size_t part);
@@ -231,7 +237,7 @@ class DistinctParts {
   // one that is due begins a round for all.
   std::atomic<uint32_t> round_{0};
   std::atomic<size_t> text_length_{0};  // On average, of those that were new in the last pass.
-  alignas(64) std::atomic<uint64_t> waiting_bytes_{0}, text_bytes_{0};
+  alignas(64) std::atomic<uint64_t> waiting_bytes_{0}, text_bytes_{0}, kept_text_bytes_{0};  // Of all texts, and of those that partitions have copied.
   size_t spill_part_ = 0;
   Progress spill_;
 };

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "cancel_token.h"
+#include "stack_guard.h"
 
 #include <algorithm>
 #include <atomic>
@@ -21,35 +22,113 @@ struct CancelEntry {
   std::thread::id runner;  // while it runs
 };
 struct CancelState {
+  static constexpr uint8_t kLive = 0;
+  static constexpr uint8_t kEnding = 1;
+  static constexpr uint8_t kEnded = 2;
+  static constexpr uint8_t kCancelled = 3;
+
+  uint8_t WaitEnding() const noexcept {
+    std::lock_guard lock(mutex);
+    return status.load(std::memory_order_acquire);
+  }
+  bool ConfirmNode() const noexcept {
+    uint8_t s = status.load(std::memory_order_seq_cst);
+    if (s == kEnding) s = WaitEnding();
+    return s != kEnded;
+  }
+  // Confirm every node from `this` up to (excluding) `stop` in reverse order (child of `stop`
+  // back to `this`) after `stop` was confirmed cancelled. Uses fixed stack storage so it stays
+  // non-allocating and non-recursive even on deep chains.
+  bool ConfirmFrom(const CancelState* stop) const noexcept {
+    const CancelState* target = stop;
+    while (target != this) {
+      const CancelState* chunk[64];
+      std::size_t n = 0;
+      for (const CancelState* p = this; p != target; p = p->outer.get()) {
+        chunk[n & 63] = p;
+        ++n;
+      }
+      const std::size_t count = std::min<std::size_t>(n, 64);
+      const std::size_t start = n - count;
+      for (std::size_t i = count; i-- > 0;) {
+        if (!chunk[(start + i) & 63]->ConfirmNode()) return false;
+      }
+      target = chunk[start & 63];
+    }
+    return true;
+  }
+  // Walks `outer` in a loop and checks `extra_outer` with a direct call. Having two distinct
+  // parents at every level of a deep chain would be slow, which real query nesting does not build.
   bool IsCancelled() const noexcept {
-    for (auto* state = this; state; state = state->ended ? nullptr : state->outer.get())
-      if (state->cancelled) return true;
+    for (const CancelState* state = this; state; state = state->outer.get()) {
+      uint8_t s = state->status.load(std::memory_order_seq_cst);
+      if (s == kEnding) s = state->WaitEnding();
+      if (s == kCancelled) return ConfirmFrom(state);
+      if (s == kEnded) return false;
+      if (state->extra_outer && state->extra_outer->IsCancelled())
+        return state->ConfirmNode() && ConfirmFrom(state);
+    }
     return false;
   }
-  std::shared_ptr<const CancelState> outer;
-  std::atomic<bool> cancelled{false}, ended{false};
-  std::mutex mutex;  // guards what follows and the runners
+  TreePtr<const CancelState> outer;
+  TreePtr<const CancelState> extra_outer;
+  std::atomic<uint8_t> status{kLive};
+  mutable std::mutex mutex;  // guards status transitions, what follows, and the runners
   std::condition_variable returned;
   std::vector<std::shared_ptr<CancelEntry>> waiting;
   std::shared_ptr<CancelState> next_to_tell;  // for the one that cancelled it, see CancelledTokens
 };
 
-CancelSource::CancelSource(const CancelToken& outer) {
+CancelSource::CancelSource(const CancelToken& outer) : CancelSource(outer, CancelToken{}) {}
+
+CancelSource::CancelSource(const CancelToken& outer, const CancelToken& extra) {
   token_.state_ = std::make_shared<CancelState>();
-  token_.state_->outer = outer.state_;
+  const auto status_of = [](const CancelToken& t) noexcept {
+    return t.state_ ? t.state_->status.load(std::memory_order_acquire) : CancelState::kEnded;
+  };
+  const uint8_t s_outer = status_of(outer);
+  const uint8_t s_extra = status_of(extra);
+  if (s_outer == CancelState::kCancelled || s_extra == CancelState::kCancelled) {
+    token_.state_->status.store(CancelState::kCancelled, std::memory_order_relaxed);
+    return;
+  }
+  const std::shared_ptr<const CancelState> empty;
+  const auto& a = s_outer == CancelState::kEnded ? empty : outer.state_;
+  const auto& b = s_extra == CancelState::kEnded ? empty : extra.state_;
+  if (a) {
+    token_.state_->outer = a;
+    if (b && b.get() != a.get()) token_.state_->extra_outer = b;
+  } else {
+    token_.state_->outer = b;
+  }
 }
 
 void CancelSource::Cancel(CancelledTokens& to_tell) noexcept {
   auto& state = token_.state_;
   std::lock_guard lock(state->mutex);
-  if (state->cancelled || state->ended) return;
-  state->cancelled = true;
+  if (state->status.load(std::memory_order_relaxed) != CancelState::kLive) return;
+  state->status.store(CancelState::kCancelled, std::memory_order_seq_cst);
   state->next_to_tell = std::exchange(to_tell.first_, state);
 }
 
+void CancelSource::End(CancelledTokens& to_tell) noexcept {
+  auto& state = token_.state_;
+  std::lock_guard lock(state->mutex);
+  if (state->status.load(std::memory_order_relaxed) != CancelState::kLive) return;
+  state->status.store(CancelState::kEnding, std::memory_order_seq_cst);
+  if ((state->outer && state->outer->IsCancelled()) ||
+      (state->extra_outer && state->extra_outer->IsCancelled())) {
+    state->status.store(CancelState::kCancelled, std::memory_order_seq_cst);
+    state->next_to_tell = std::exchange(to_tell.first_, state);
+  } else {
+    state->status.store(CancelState::kEnded, std::memory_order_seq_cst);
+  }
+}
+
 void CancelSource::End() noexcept {
-  std::lock_guard lock(token_.state_->mutex);
-  token_.state_->ended = true;
+  CancelledTokens to_tell;
+  End(to_tell);
+  to_tell.Tell();
 }
 
 void CancelledTokens::Tell() noexcept {
@@ -90,12 +169,14 @@ CancelCallback CancelToken::OnCancel(std::function<void()> callback) const {
   auto entry = std::make_shared<detail::CancelEntry>(std::move(callback));
   {
     std::lock_guard lock(state_->mutex);
-    if (!state_->cancelled) {
+    const uint8_t status = state_->status.load(std::memory_order_relaxed);
+    if (status == detail::CancelState::kLive) {
       state_->waiting.push_back(entry);
       held.state_ = state_;
       held.entry_ = std::move(entry);
       return held;
     }
+    if (status == detail::CancelState::kEnded) return held;
   }
   detail::RunCallback(entry->callback);
   return held;
@@ -121,5 +202,27 @@ CancelCallback& CancelCallback::operator=(CancelCallback&& other) noexcept {
   state_ = std::move(other.state_);
   entry_ = std::move(other.entry_);
   return *this;
+}
+
+CancelSource::CancelSource() : state_(std::make_shared<detail::CancelState>()) {}
+
+CancelToken CancelSource::token() const noexcept {
+  CancelToken token;
+  token.state_ = state_;
+  return token;
+}
+
+bool CancelSource::cancelled() const noexcept { return state_ && state_->IsCancelled(); }
+
+void CancelSource::Cancel() noexcept {
+  if (!state_) return;
+  detail::CancelledTokens to_tell;
+  {
+    std::lock_guard lock(state_->mutex);
+    if (state_->status.load(std::memory_order_relaxed) != detail::CancelState::kLive) return;
+    state_->status.store(detail::CancelState::kCancelled, std::memory_order_seq_cst);
+    state_->next_to_tell = std::exchange(to_tell.first_, state_);
+  }
+  to_tell.Tell();
 }
 }  // namespace quixote

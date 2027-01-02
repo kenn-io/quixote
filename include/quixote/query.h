@@ -181,6 +181,9 @@ struct ExecutionOptions {
   bool profile = false;
   // Optional caller-supplied label reported in ExecutionInfo::tag while the query runs.
   std::string tag{};
+  // EXPERIMENTAL: this field can still change.
+  // Cancels only this execution when its CancelSource cancels, leaving the rest of the session running.
+  CancelToken cancel = {};
 };
 enum class JoinType : uint8_t { Inner, Left, LeftSemi, LeftAnti, Cross, Right, Full, RightSemi, RightAnti };
 // One end of a window frame, counted from the current row: a negative offset lies

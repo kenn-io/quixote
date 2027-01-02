@@ -95,7 +95,7 @@ the query uses them.
   In a window, `Expr::EwmMean` and `Expr::EwmMeanByTime` give exponentially weighted means.
   Sort with `query.Sort({{"key"}, {"total", true}})` (here, ascending `key` then
   descending `total`). Call `Collect()` for a table or `Stream()` for a move-only
-  cursor; both accept `ExecutionOptions` with `memory_limit` and `max_contexts`. Without the second, a query
+  cursor; both accept `ExecutionOptions` with `memory_limit`, `max_contexts` and `cancel`. Without `max_contexts`, a query
   [takes as many threads as its work is worth](python.md#how-many-threads-a-query-takes).
   Without a limit of its own, a query gets that of its session, which is 128 MiB for
   `Session(runtime)`. With 32 threads or more, this can be too little for all of them to
@@ -143,6 +143,11 @@ while queued or once released during cleanup), and the optional
 restored; the execution stays `Admitted` even while waiting to get its memory back.
 Entries in one list are read as active queries are walked and do not represent a
 single simultaneous instant.
+
+To let SQL on a session read runtime-wide diagnostics (`quixote_memory()`,
+`quixote_spill()`, and runtime rows of `quixote_settings()`), call
+`session.SetRuntimeDiagnostics(true)`. By default (`false`), a session can inspect
+only its own settings in `quixote_settings()`, and SQL cannot change this setting.
 
 ## Share an in-memory database
 
@@ -656,12 +661,45 @@ committed: mine=2/42 other=2/42
 - **The end.** Quixote does not know about your transaction. If your application ends or
   closes the session, roll back what is still open.
 
+### Let SQL and ADBC list your schemas, tables and columns
+
+This feature is experimental and can still change.
+
+By default, Quixote never asks a registered `Catalog` to list its objects: unscoped
+`SHOW TABLES`, `Session::ListTables()`, `information_schema` and ADBC `GetObjects` stay local
+so name-only and offline catalogs are never contacted unexpectedly.
+
+To let users discover your catalog, override `Catalog::SupportsListing()` to return `true`
+and override `ListSchemas`, `ListTables` and `ListColumns` on your `Catalog` (or on the
+`CatalogTransaction` returned by `BeginStatement()` so every lookup and listing in one
+statement sees the same snapshot):
+
+- **Where it runs.** `information_schema.schemata`, `information_schema.tables`,
+  `information_schema.views`, `information_schema.columns`, catalog-scoped
+  `SHOW TABLES FROM <catalog>[.<schema>]` (or `IN`), and ADBC `GetObjects` all call the same
+  methods. Unscoped `SHOW TABLES` and `Session::ListTables()` remain local.
+- **Filters and batches.** Direct `WHERE` conditions (`column = constant` or
+  `table_catalog IN (constants)` in the top-level `AND`, on a column belonging to one
+  non-nullable listing table outside `USING`/`NATURAL` joins) route only to those catalogs
+  and pass exact schema and table filters in `CatalogListFilter`. With any other condition
+  all opted-in catalogs are listed, and one that fails makes the query fail. Pass results to
+  `emit` in batches and stop when `emit` returns `false`, which lets simple `LIMIT` queries
+  end early.
+- **Metadata only.** Listing schemas and table names should not open data files or resolve row
+  sources. Honor `context.cancel()` while waiting.
+
 ### Cancel a lookup that waits
 
 `Session::Cancel()` cancels all statements and queries of the session, and so does
 `Session::Close()`. `Runtime::Close()` does it for all sessions. A statement that is still being planned fails with
 `ErrorCode::Cancelled`, whether it waits for a lookup or not. What you start after
 `Cancel()` is not affected. After `Close()` you cannot start any.
+
+To cancel one execution without stopping the rest of the session, create a
+`CancelSource` and pass `source.token()` in `ExecutionOptions::cancel` (experimental).
+`source.Cancel()` may be called from any thread, including from a callback of a query,
+and returns without waiting for the cancelled query to end. Copies share state, and
+destroying a `CancelSource` does not cancel its token.
 
 Quixote cannot interrupt your function. The statement ends when the function returns,
 and its answer or exception no longer counts. So let a function that waits for a server

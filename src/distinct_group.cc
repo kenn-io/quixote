@@ -268,7 +268,13 @@ void DistinctTable::ReserveMore(size_t rows) {
 void DistinctTable::MergeFrom(const DistinctTable& other, size_t begin, size_t count) {
   const size_t total = begin + count;
   if (pool_only_) {
-    for (size_t i = begin; i < total; ++i) strings_.Intern(other.strings_, i);
+    std::array<std::string_view, 256> texts;
+    std::array<uint64_t, 256> hashes;
+    while (begin < total) {
+      const size_t n = std::min(texts.size(), total - begin);
+      for (size_t i = 0; i < n; ++i, ++begin) texts[i] = other.strings_.Get(begin), hashes[i] = other.strings_.HashOf(begin);
+      strings_.InternAll(std::span(texts).first(n), std::span(hashes).first(n));
+    }
     return;
   }
   if (numbers_only_) return AddNumbers(other.keys().subspan(begin, count));
@@ -704,9 +710,39 @@ bool DistinctReducer::Step(std::pmr::memory_resource* resource, DistinctTable& t
 
 // --- DistinctState ---
 
+double ExpectedDifferent(double different, double read, double all) {
+  all = std::max(all, read);
+  const auto share = different / read;
+  if (share >= 1) return all * share;
+  // Solves (1 - exp(-x)) / x = share, where x is `read` divided by the number of values. The left side falls from one to zero.
+  double low = 0, high = 1 / share;
+  for (int step = 0; step < 50; ++step) {
+    const auto x = (low + high) / 2;
+    (x > 0 && -std::expm1(-x) / x > share ? low : high) = x;
+  }
+  const auto values = read / high;
+  return -values * std::expm1(-all / values);
+}
+
 std::atomic<size_t>& DistinctState::SmallSetRows() {
   static std::atomic<size_t> rows{8192};
   return rows;
+}
+
+std::atomic<uint64_t>& DistinctState::RowsLeftOut() {
+  static std::atomic<uint64_t> rows{0};
+  return rows;
+}
+
+DistinctState::~DistinctState() {
+  uint64_t rows = 0;
+  for (const auto& w : workers_) for (const auto& own : w.ops) rows += own.left_out;
+  if (rows) RowsLeftOut().fetch_add(rows, std::memory_order_relaxed);
+}
+
+std::atomic<uint64_t>& DistinctState::OwnTextBytes() {
+  static std::atomic<uint64_t> bytes{16 << 20};
+  return bytes;
 }
 
 bool DistinctState::HasDistinct(const BoundPlan& plan) {
@@ -1069,6 +1105,61 @@ size_t DistinctState::TakeEntries(WorkerState& w, WorkerOperandState& wo, const 
   return taken;
 }
 
+namespace {
+// Lists the rows with a text that is not in `known`. Reads the buffer 16 bytes at a time, but never behind its end. As FindShortTexts.
+template <class Offset, bool nullable, bool chosen>
+size_t ListUnknownTexts(const ShortTexts& known, const Column& column, uint64_t from, size_t rows, Selection selection, uint32_t* rest, size_t& present) {
+  const auto* const bytes = reinterpret_cast<const char*>(column.values.data());
+  const auto* const offsets = column.offsets.data() + (column.offset + from) * sizeof(Offset);
+  const auto* const bitmap = reinterpret_cast<const uint8_t*>(column.validity.data());
+  const auto readable = static_cast<int64_t>(column.values.size()) - static_cast<int64_t>(ShortText::kMost);
+  size_t left = 0;
+  for (size_t i = 0; i < rows; ++i) {
+    const uint32_t row = chosen ? (*selection)[i] : static_cast<uint32_t>(i);
+    std::array<Offset, 2> ends;
+    std::memcpy(&ends, offsets + row * sizeof(Offset), sizeof(ends));
+    const auto size = static_cast<size_t>(ends[1] - ends[0]);
+    const bool valid = !nullable || bits::GetBit(bitmap, column.offset + from + row);
+    bool found = false;
+    if (size <= ShortText::kMost) [[likely]] {
+      const auto text = ends[0] <= readable ? ShortText::ReadAll(bytes + ends[0], size)
+                                            : ShortText::Read(size ? std::string_view(bytes + ends[0], size) : std::string_view());
+      found = known.Find(text, size);
+    }
+    present += valid;
+    rest[left] = row;
+    left += valid && !found;
+  }
+  return left;
+}
+}  // namespace
+
+Selection DistinctState::WithoutKnownTexts(WorkerState& w, WorkerOperandState& own, const Column& column, uint64_t from, size_t rows, Selection selection, size_t& present) const {
+  auto& known = own.short_texts;
+  const auto fits = [&](size_t places) { return ShortTexts::Bytes(places) <= budget_->state()->Room() / contexts_ / 64; };
+  if (rows < 256 || Dictionary(column) || known.Rests()) return {};
+  if (!known.places()) {
+    if (!fits(ShortTexts::kPlaces)) return {};
+    known.Make(ShortTexts::kPlaces);
+  }
+  w.unknown.resize(kTileRows);
+  const auto list = [&]<class Offset>() {
+    const auto of = [&]<bool nullable>() {
+      return selection ? ListUnknownTexts<Offset, nullable, true>(known, column, from, rows, selection, w.unknown.data(), present)
+                       : ListUnknownTexts<Offset, nullable, false>(known, column, from, rows, selection, w.unknown.data(), present);
+    };
+    return column.validity.size() ? of.template operator()<true>() : of.template operator()<false>();
+  };
+  const auto left = column.offset_width == 8 ? list.template operator()<int64_t>() : list.template operator()<int32_t>();
+  const auto found = present - left;
+  own.left_out += found;
+  // Some hundred texts already push each other out of the small table. Each row that is not found there costs as much as ten others.
+  const bool collide = known.places() == ShortTexts::kPlaces && ++own.looks > 16 && 2 * found >= present && 16 * left > present;
+  if ((collide || (2 * found < present && known.WantsMore(present, found))) && fits(ShortTexts::kMostPlaces)) known.Make(ShortTexts::kMostPlaces);
+  else known.Judge(present, found);
+  return std::span<const uint32_t>(w.unknown).first(left);
+}
+
 template <class Get>
 size_t DistinctState::TakeTexts(WorkerState& w, size_t count, Selection selection, Get get) {
   // A table for the tile. A frequent text would otherwise fill the blocks of one partition.
@@ -1111,7 +1202,7 @@ void DistinctState::IngestPlain(size_t worker, size_t d, KernelScratch& scratch,
       if (const auto error = FirstError(out, {}, slice, chosen, false)) ThrowFailure(scratch, expr, input, from, slice, *error);
       return out;
     };
-    size_t taken = 0;
+    size_t taken = 0, passed = 0;
     w.without_key.clear();
     // The first tiles, and then one of 64, tell how many rows have a value. Long texts can fill the memory after some hundred rows, and what is
     // wrong in this number looks like values that repeat.
@@ -1130,7 +1221,13 @@ void DistinctState::IngestPlain(size_t worker, size_t d, KernelScratch& scratch,
       if (entries && input[value.column].children->length <= budget_->state()->limit / contexts_ / 64) {
         taken = TakeEntries(w, w.ops[d], input[value.column], *entries, from, rows, chosen);
       } else if (value.op == Op::Column) {
-        taken = TakeTexts(w, rows, chosen, [&, texts = StringColumnView(input[value.column])](uint64_t row) { return texts.Get(from + row); });
+        auto& known = w.ops[d].short_texts;
+        const auto unknown = WithoutKnownTexts(w, w.ops[d], input[value.column], from, rows, chosen, passed);
+        taken = TakeTexts(w, unknown ? unknown->size() : rows, unknown ? unknown : chosen, [&, texts = StringColumnView(input[value.column])](uint64_t row) { return texts.Get(from + row); });
+        // All of these are in a set or on their way to one after this tile, also if that goes to disk.
+        if (unknown)
+          for (const auto text : std::span(w.texts).first(taken)) if (text.size() <= ShortText::kMost) known.Add(ShortText::Read(text), text.size(), 0);
+        if (unknown) w.ops[d].local_rows += passed - taken;  // They tell NextLook how often texts come again.
       } else {
         const auto texts = evaluate(value);
         count_values([&](uint64_t row) { return IsValid(texts, row); });
@@ -1191,6 +1288,7 @@ void DistinctState::AddPlain(size_t worker, size_t d, bool parts, size_t taken, 
   auto& wo = w.ops[d];
   auto& op = operands_[d];
   const auto kind = *op.layout.kind;
+  if (!HasRows()) has_rows_.store(true, std::memory_order_relaxed);
   for (size_t i = 0; kind == DistinctParts::Kind::Text && i < taken; ++i)
     if (w.texts[i].size() > max_row_text_) throw EngineError(ErrorCode::ResourceLimit, "distinct row text exceeds 4 GiB");
   if (parts) {
@@ -1209,7 +1307,7 @@ void DistinctState::AddPlain(size_t worker, size_t d, bool parts, size_t taken, 
   if (kind == DistinctParts::Kind::Number) {
     set.AddNumbers(std::span(w.values).first(taken));
   } else if (kind == DistinctParts::Kind::Text) {
-    for (size_t i = 0; i < taken; ++i) set.InternKey(w.texts[i], w.tile_h64[i]);
+    set.InternKeys(std::span(w.texts).first(taken), std::span(w.tile_h64).first(taken));
   } else {
     const auto insert = [&](size_t rows, bool valid, auto key_at, const int64_t* values) {
       w.local_kbuf.resize(2 * rows);
@@ -1233,13 +1331,41 @@ void DistinctState::AddPlain(size_t worker, size_t d, bool parts, size_t taken, 
 }
 
 void DistinctState::TryActivate(size_t worker, size_t d, double seen) {
-  const auto& w = workers_[worker];
-  const auto& wo = w.ops[d];
-  if (contexts_ < 2 || wo.local->size() <= partition_threshold_) return;
+  auto& w = workers_[worker];
+  auto& wo = w.ops[d];
+  if (contexts_ < 2 || wo.local->size() <= std::max(partition_threshold_, wo.next_look)) return;
   // Of the last rows, what comes later does not count yet.
   const double read = double(w.rows_read) - double(w.last_read) * (1 - seen);
   const double expected = double(input_rows_) * std::min(1.0, double(wo.local_rows) / read);
+  if (operands_[d].layout.kind == DistinctParts::Kind::Text && (wo.next_look = NextLook(*wo.local, double(wo.local_rows), input_rows_ ? expected : std::numeric_limits<double>::infinity()))) return;
   TryActivatePartitioned(d, uint64_t(std::min(expected, double(4 * kManyValues))));
+}
+
+size_t DistinctState::NextLook(const DistinctTable& set, double rows, double expected_rows) const {
+  const double size = double(set.size()), different = ExpectedDifferent(size, rows, std::numeric_limits<double>::infinity());
+  const double text_bytes = double(set.strings().bytes()) / size + 32, each = expected_rows / double(contexts_);
+  const double most = double(std::min(OwnTextBytes().load(std::memory_order_relaxed), budget_->state()->limit.load(std::memory_order_relaxed) / contexts_ / 8));
+  if (different * text_bytes <= most && each >= 4 * different) return 2 * set.size();
+  // Values that come in turn show no repeat before all of them have come. To wait for that costs little if all turn out to be different, as long
+  // as it is only an eighth of the rows. Values in any other order would have shown some by now.
+  const double later = std::min(each / 8, most / text_bytes);
+  return rows - size < rows / 512 && size < later ? static_cast<size_t>(std::min(2 * size, later)) : 0;
+}
+
+void DistinctState::DivideTexts() {
+  if (contexts_ < 4) return;  // Two are as fast if one of them does it.
+  for (size_t d = 0; d < operands_.size(); ++d) {
+    if (operands_[d].layout.kind != DistinctParts::Kind::Text || operands_[d].partitioned.load(std::memory_order_relaxed)) continue;
+    uint64_t rows = 0, most = 0, bytes = 0;
+    for (const auto& w : workers_) {
+      const auto& own = w.ops[d].local;
+      if (!own) continue;
+      rows += own->size();
+      most = std::max<uint64_t>(most, own->size());
+      bytes += own->strings().bytes();
+    }
+    if (rows - most >= 2 * partition_threshold_ && bytes <= budget_->state()->Room() / 4) TryActivatePartitioned(d, rows);
+  }
 }
 
 // Both rows have non-null operands. A matching hash only selects a
@@ -1817,11 +1943,24 @@ std::optional<GrowthRoom::Taken> DistinctState::MakeRoom(size_t d, size_t p, siz
   return room;
 }
 
-uint64_t DistinctState::OwnGrowthBytes(size_t worker, size_t rows) const {
-  uint64_t bytes = 0;
+uint64_t DistinctState::OwnGrowthBytes(size_t worker, size_t rows, uint64_t text_bytes) const {
+  uint64_t bytes = 0, of_texts = 0;
   for (size_t d = 0; d < operands_.size(); ++d) {
     const auto& op = operands_[d];
     const auto& own = workers_[worker].ops[d];
+    if (op.layout.kind == DistinctParts::Kind::Text) {
+      const uint64_t has = own.local ? own.local->strings().bytes() : 0;
+      const bool parts = op.partitioned.load(std::memory_order_acquire);
+      const auto growth = [&](uint64_t text) -> uint64_t {
+        if (parts) return op.parts->GrowthBytes(worker, rows + (own.local ? own.local->size() : 0), text + has);
+        return own.local ? std::max<uint64_t>(has + own.local->size() * op.layout.row_stride, own.local->strings().GrowthBytes(rows) + text) : 0;
+      };
+      // The texts are those of all columns together. But each column can begin another block for some of them.
+      const auto without = growth(0);
+      bytes += without + (of_texts ? DistinctParts::kMostTextBytes : 0);
+      of_texts = std::max(of_texts, growth(text_bytes) - without);
+      continue;
+    }
     // If another context makes partitions, all tuples move to these first.
     const uint64_t moves = own.local ? own.local->size() * op.layout.row_stride : 0;
     if (!op.partitioned.load(std::memory_order_acquire)) {
@@ -1837,7 +1976,7 @@ uint64_t DistinctState::OwnGrowthBytes(size_t worker, size_t rows) const {
     for (const auto& chunk : own.staging) missing += chunk.rows.empty();
     bytes += moves + (missing * op.chunk_rows + rows) * op.layout.row_stride;
   }
-  return bytes;
+  return bytes + of_texts;
 }
 
 DistinctState::FinalWork DistinctState::WorkToFinish() const {
@@ -1845,12 +1984,14 @@ DistinctState::FinalWork DistinctState::WorkToFinish() const {
   FinalWork work;
   for (size_t d = 0; d < operands_.size(); ++d) {
     const auto& op = operands_[d];
-    uint64_t own = 0;
+    const bool texts = op.layout.kind == DistinctParts::Kind::Text;
+    uint64_t own = 0, own_text = 0;
     for (size_t i = 0; i < workers_.size(); ++i) {
       const auto& local = workers_[i].ops[d].local;
       if (!local) continue;
       own += local->size();
-      if (op.parts) work.chunk_bytes += op.parts->GrowthBytes(i, local->size());
+      if (texts) own_text += local->strings().bytes();
+      if (op.parts) work.chunk_bytes += op.parts->GrowthBytes(i, local->size(), op.layout.kind == DistinctParts::Kind::Text ? local->strings().bytes() : 0);
       if (op.num_partitions) work.chunk_bytes += std::min(local->size(), op.num_partitions + local->size() / op.chunk_rows) * op.chunk_rows * op.layout.row_stride;
     }
     if (op.parts) {
@@ -1871,7 +2012,8 @@ DistinctState::FinalWork DistinctState::WorkToFinish() const {
       const auto& first = workers_[0].ops[d].local;
       const auto more = own - (first ? first->size() : 0);
       work.tuples += own;
-      work.tasks.push_back({first ? first->GrowthBytes(more, false) : DistinctTable::BytesFor(more, key_count_ + 1), own});
+      const auto bytes = first ? texts ? first->strings().GrowthBytes(more) : first->GrowthBytes(more, false) : DistinctTable::BytesFor(more, key_count_ + 1);
+      work.tasks.push_back({bytes + own_text, own});
       continue;
     }
     for (size_t p = 0; p < op.num_partitions; ++p) {
@@ -2350,6 +2492,7 @@ DistinctTable* DistinctState::NextSpillTable(size_t d, size_t& drain_rows) {
 
 void DistinctState::ResetAfterSpill() {
   if (room_) KeepFree(room_->kept());
+  has_rows_.store(false, std::memory_order_relaxed);
   for (auto& op : operands_) {
     op.partitions.clear();
     op.partitioned.store(false, std::memory_order_relaxed);
@@ -2370,6 +2513,7 @@ void DistinctState::ResetAfterSpill() {
     for (auto& wo : ws.ops) {
       wo.local.reset();
       wo.local_rows = 0;
+      wo.next_look = 0;
       wo.staging.clear();
       wo.local_flushed = false;
       wo.dictionary = 0;

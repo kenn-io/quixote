@@ -35,6 +35,8 @@ struct ScanWork {
   // The same for the entries of a dictionary, which are tested once. So a wrong guess costs little there, and what the
   // rows before them took does not count.
   double entry_room = std::numeric_limits<double>::infinity();
+  bool any_key = false;  // The rows pass `runtime_filters` without a comparison, if that is not worth it.
+  uint64_t keys_tested = 0, keys_left_out = 0;  // The scan adds the rows that it compared with `runtime_filters`, and those that had none of the keys.
   uint64_t tested_rows = 0;  // For how many rows the scan has just evaluated the predicates.
   bool cut = false;          // Whether there were more rows than fit.
   // Rows that leave unseen take no room. A call can pass so many of them, if that is more than it may take.
@@ -152,6 +154,9 @@ class ScanState {
   // the key during execution. Only mark groups in Next if their interiors
   // are proven disjoint from all other groups, including other files.
   virtual bool EnableKeyOrderCheck(size_t /*column*/) { return false; }
+  // Whether the values of this column of the files are surely not in order over all rows that Next returns, also if each part is
+  // sorted. False if nobody knows. On any thread.
+  virtual bool IsOutOfOrder(size_t /*column*/) const { return false; }
   virtual ScanResult Next(QueryState&, std::size_t context, uint64_t max_rows,
                           ScanWork&) = 0;
   // The first source row that Next would return on this context, which is not reading at the moment. For
@@ -395,6 +400,17 @@ class ScanPlan {
   };
   virtual std::optional<std::vector<PartOfPiece>> SomeRows(const std::vector<bool>& /*wanted*/, std::span<const uint64_t> /*begins*/,
                                                      uint64_t /*rows*/) const { return {}; }
+  // Some rows for the planner, if the metadata do not tell how many pass a condition: `rows` from a few places, which are spread
+  // over all rows that the metadata leave for these conditions. Always the same places. All of it happens on this thread and in at most
+  // `memory` bytes. It takes nothing of the runtime, where all threads and all memory can belong to a query that waits for this plan. Nothing
+  // if nobody knows how long a read takes. It can fail where the query does not.
+  struct SomeOfFile {
+    std::vector<Column> columns;  // Those that are not wanted have no values.
+    uint32_t rows;
+    uint32_t places = 1;  // For how many of the places these rows stand.
+  };
+  virtual std::vector<SomeOfFile> ReadSome(const std::vector<bool>& /*wanted*/, std::span<const std::shared_ptr<const BoundExpr>> /*predicates*/,
+                                           uint32_t /*rows*/, uint64_t /*memory*/) const { return {}; }
   // The same scan with one more column for each of these fields, behind its own ones. So a query can read a field without the
   // rest of its struct, and test it like any other column. A field that is itself nested comes as its struct with nothing else
   // in it. Null if the scan cannot do that.

@@ -630,6 +630,35 @@ def test_a_parameter_inside_of_a_value_takes_its_type_from_the_other_query_of_a_
             assert cur.adbc_prepare(sql).types == [kind], sql
             cur.execute(sql, (value,))
             assert cur.fetchall() == rows, sql
+        # Beside another parameter, whose type is known from the start.
+        for sql, kinds in (("SELECT [?] AS l, CAST(? AS INTEGER) AS i UNION ALL SELECT ['x'], 1", [pa.string(), pa.int32()]),
+                           ("SELECT {'a': ?, 'b': ?} AS r, CAST(? AS INTEGER) AS i UNION ALL SELECT {'a': 'x', 'b': NULL}, 1", [pa.string(), pa.int32(), pa.int32()])):
+            assert cur.adbc_prepare(sql).types == kinds, sql
+        # A parameter that is a list itself. What is in it turns out only later.
+        texts, points = pa.list_(pa.field("item", pa.string())), pa.list_(pa.field("item", pa.struct([("a", pa.date32())])))
+        for first in ("SELECT [?] AS l UNION ALL SELECT [[]]", "SELECT CASE WHEN true THEN [?] ELSE [[]] END AS l", "SELECT coalesce([?], [[]]) AS l", "VALUES ([?]), ([[]])"):
+            assert cur.adbc_prepare(f"({first}) UNION ALL SELECT [['x']]").types == [texts], first
+            cur.execute(f"({first}) UNION ALL SELECT [['x']]", (None,))
+            assert cur.fetchall()[0] == ([None],), first
+        for sql, kinds in (("SELECT [[{'a': NULL}], ?, [{'a': DATE '2024-01-01'}]] AS l", [points]),
+                           ("SELECT IF(true, [?], ['x']) AS l, CAST(? AS INTEGER) AS i", [pa.string(), pa.int32()]),
+                           ("SELECT [?] = ['x'] AS e, CAST(? AS INTEGER) AS i", [pa.string(), pa.int32()]),
+                           ("SELECT IF(true, [?], [[]]) AS l UNION ALL SELECT [['x']]", [texts]),
+                           # Nothing says what the lists hold, but how deep they are.
+                           ("(SELECT [?] AS l UNION ALL SELECT [[]]) UNION ALL SELECT [[[]]]", [pa.list_(pa.field("item", pa.list_(pa.field("item", pa.int32()))))]),
+                           # The whole map is a parameter, and not one of its entries.
+                           ("SELECT map_entries(coalesce(?, MAP {'k': NULL}))::STRUCT(key TEXT, value TEXT)[] AS e", [pa.map_(pa.string(), pa.int32())]),
+                           # A cast says only what nothing else has said.
+                           ("SELECT coalesce(?, {'a': 1, 'b': NULL})::STRUCT(a TEXT, b TEXT) AS r", [pa.struct([("a", pa.int64()), ("b", pa.string())])]),
+                           # One parameter in two places. The place that takes only a list decides, and not the one that takes a text, too.
+                           ("SELECT coalesce($1, [NULL]) AS l, len($1) AS n, $1[1] AS e, $1::TEXT AS t", [pa.list_(pa.field("item", pa.int32()))]),
+                           ("SELECT $1::TEXT[] AS l, coalesce($1, {'a': NULL}) AS r", [pa.struct([("a", pa.int32())])]),
+                           ("SELECT coalesce($1, [NULL]) AS l, $1 = ['x'] AS e", [texts]),
+                           ("SELECT len($1) AS n, coalesce($1, [NULL]) AS l, $1 = ['x'] AS e", [texts]),
+                           ("SELECT coalesce($1, [[NULL]]) AS l, $1::TEXT[] AS t, array_length($1) AS n", [pa.list_(pa.field("item", pa.list_(pa.field("item", pa.int32()))))]),
+                           # Nor what b is, but what a is.
+                           ("(SELECT ? AS r UNION ALL SELECT {'a': NULL, 'b': NULL}) UNION ALL SELECT {'a': 'x', 'b': NULL}", [pa.struct([("a", pa.string()), ("b", pa.int32())])])):
+            assert cur.adbc_prepare(sql).types == kinds, sql
 
 
 def test_parameter_inference_with_folded_constants_and_case_unions(conn):

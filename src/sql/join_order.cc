@@ -26,9 +26,7 @@
 namespace quixote::sql {
 
 bool IsNonThrowingBound(const std::vector<ColumnRef>& cols, const Expr& expr, detail::Overflow overflow) {
-  Schema sc;
-  sc.fields.reserve(cols.size());
-  for (const auto& c : cols) sc.fields.push_back({c.physical, c.type, c.nullable, {}});
+  const auto sc = ColumnsFor(cols, expr);
   auto plan = detail::BindFilter(detail::BindInput(sc), expr);
   return std::ranges::all_of(plan.predicates, [&](const auto& p) {
     return p && detail::IsNonThrowingScanExpr(*p, overflow);
@@ -36,9 +34,7 @@ bool IsNonThrowingBound(const std::vector<ColumnRef>& cols, const Expr& expr, de
 }
 
 bool ComputesText(const std::vector<ColumnRef>& cols, const Expr& expr) {
-  Schema sc;
-  sc.fields.reserve(cols.size());
-  for (const auto& c : cols) sc.fields.push_back({c.physical, c.type, c.nullable, {}});
+  const auto sc = ColumnsFor(cols, expr);
   const auto computes = [](const auto& self, const detail::BoundExpr& e) -> bool {
     detail::CheckStack();
     if (e.type.has_byte_offsets() && e.op != detail::Op::Column && e.op != detail::Op::Literal && e.op != detail::Op::TypedNull) return true;
@@ -50,9 +46,7 @@ bool ComputesText(const std::vector<ColumnRef>& cols, const Expr& expr) {
 }
 
 bool IsNonThrowingScalarBound(const std::vector<ColumnRef>& cols, const Expr& expr, detail::Overflow overflow) {
-  Schema sc;
-  sc.fields.reserve(cols.size());
-  for (const auto& c : cols) sc.fields.push_back({c.physical, c.type, c.nullable, {}});
+  const auto sc = ColumnsFor(cols, expr);
   auto plan = detail::BindSelect(detail::BindInput(sc), {expr});
   return plan.values.size() == 1 && plan.values[0] && detail::IsNonThrowingScanExpr(*plan.values[0], overflow);
 }
@@ -60,9 +54,7 @@ bool IsNonThrowingScalarBound(const std::vector<ColumnRef>& cols, const Expr& ex
 std::pair<Expr, Expr> LookUpKeys(const std::vector<ColumnRef>& left_cols, Expr left, const std::vector<ColumnRef>& right_cols, Expr right) {
   const auto leaves_type = [](const std::vector<ColumnRef>& cols, const Expr& key) {
     if (detail::ExprAccess::Get(key).op != detail::Op::LookUpKey) return false;
-    Schema sc;
-    sc.fields.reserve(cols.size());
-    for (const auto& c : cols) sc.fields.push_back({c.physical, c.type, c.nullable, {}});
+    const auto sc = ColumnsFor(cols, key);
     return detail::BindSelect(detail::BindInput(sc), {key}).values[0]->op == detail::Op::LookUpKey;
   };
   auto l = detail::ExprAccess::LookUpKey(left), r = detail::ExprAccess::LookUpKey(right);
@@ -172,9 +164,7 @@ bool MayOverflow(const Query& query) {
   return MayOverflow({data.input, data.plan}, seen);
 }
 bool MayOverflow(const std::vector<ColumnRef>& cols, const Expr& expr) {
-  Schema schema;
-  for (const auto& c : cols) schema.fields.push_back({c.physical, c.type, c.nullable, {}});
-  return MayOverflow(detail::BindSelect(detail::BindInput(schema), {expr}).values);
+  return MayOverflow(detail::BindSelect(detail::BindInput(ColumnsFor(cols, expr)), {expr}).values);
 }
 bool StepCanFail(const detail::BoundPlan& step) {
   using detail::Op;
@@ -788,6 +778,14 @@ Relation OrderAndExecuteInnerJoins(PlannerState& st,
   if (n > 2 ? many_rows || (in_memory && largest * second >= kPairsWorthALook) : many_rows && std::ranges::any_of(leaf_stats, filtered)) {
     for (size_t i = 0; i < n; ++i) leaf_stats[i] = EstimateQueryStats(leaves[i].query, compared[i], true);
   }
+  // To look into a file takes longer. If only one table is large, the join keeps the others anyway.
+  const auto large = [least = static_cast<double>(RowsWorthAFileLook().load(std::memory_order_relaxed))](const QueryStats& leaf) { return leaf.rows_to_read >= least; };
+  if (std::ranges::count_if(leaf_stats, large) >= 2)
+    for (size_t i = 0; i < n; ++i) {
+      if (!leaf_stats[i].has_parquet_probe || !filtered(leaf_stats[i]) || !large(leaf_stats[i])) continue;
+      leaf_stats[i] = EstimateQueryStats(leaves[i].query, compared[i], true, &st.statement.file_looks);
+      if (leaf_stats[i].seen.first) leaves[i].query = detail::QueryAccess::WithSeen(leaves[i].query, leaf_stats[i].seen);
+    }
   // The number of values of a column, if somebody has counted them. Otherwise it is a guess, as for the key of a grouping.
   const auto counted = [&](size_t leaf, size_t col_idx) {
     auto values = LookupLeafColMost(leaves[leaf], leaf_stats[leaf], col_idx);

@@ -39,6 +39,20 @@ def test_threads_share_a_small_limit(files, query, limit):
                 assert rows.equals(want), (threads, kib)
 
 
+@pytest.mark.parametrize("values", ["numbers", "texts"])
+def test_a_larger_limit_never_makes_a_sort_fail(tmp_path, values):
+    """PyArrow puts each new value into a dictionary at first. A reader keeps the buffer that this came in for the whole row group."""
+    group, groups = 10_000, 16
+    numbers = [i * 2_654_435_761 % (1 << 40) for i in range(group * groups)]
+    data = pa.table({name: [n ^ flip if values == "numbers" else f"text {n ^ flip:x}" for n in numbers] for name, flip in (("a", 0), ("b", 12345), ("c", 67890))})
+    pq.write_table(data, tmp_path / "t.parquet", row_group_size=group, data_page_size=4096)
+    want = data.sort_by("a")
+    with make_runtime(cpu_threads=16, io_threads=2, spill_directory=tmp_path) as runtime, qe.Session(runtime) as session:
+        session.register("t", session.scan_parquet(tmp_path / "t.parquet"))
+        for mib in (2, 3, 4, 6, 8, 12, 16):
+            assert pa.table(session.sql("SELECT * FROM t ORDER BY a").stream(memory_limit=mib << 20)).equals(want), mib
+
+
 @pytest.mark.parametrize("threads", [1, 32])
 def test_a_larger_limit_never_makes_a_join_fail(files, tmp_path, threads):
     """It goes to disk at the smaller ones and stays in memory at the larger ones. Between these, the readers of the probe side need room too."""
