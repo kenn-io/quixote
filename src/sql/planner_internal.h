@@ -840,6 +840,24 @@ auto PlanWithSubqueries(PlannerState& st, const SelectAst& part, const Plan& pla
   }
 }
 
+// Scoped planner hints for information_schema.* catalog/schema/table pushdown.
+class InfoSchemaHintsScope {
+ public:
+  InfoSchemaHintsScope(PlannerState& st, const SelectAst& sel, const std::vector<OrderAst>& order_by,
+                       std::optional<uint64_t> limit, uint64_t offset);
+  InfoSchemaHintsScope(PlannerState& st, const TableRefAst& from, const std::vector<ExprAst>& preds);
+  ~InfoSchemaHintsScope();
+  InfoSchemaHintsScope(const InfoSchemaHintsScope&) = delete;
+  InfoSchemaHintsScope& operator=(const InfoSchemaHintsScope&) = delete;
+
+ private:
+  void Init(const TableRefAst& from, const std::vector<const ExprAst*>& where_conjuncts,
+            const SelectAst* sel, const std::vector<OrderAst>* order_by,
+            std::optional<uint64_t> limit, uint64_t offset);
+  PlannerState& st_;
+  std::vector<std::pair<const TableRefAst*, std::optional<InformationSchemaHint>>> saved_;
+};
+
 // While a subquery is planned: the columns of the query around it, for the error above.
 class OuterScope {
  public:

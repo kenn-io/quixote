@@ -510,8 +510,21 @@ void GetObjects(const Session& session, const ObjectFilter& filter, ArrowArraySt
             }
             if (!any_name_matches) continue;
             for (const auto& hosts : reads->hosts) {
-              if (auto before = detail::FindHostEntry(hosts, candidate->name);
-                  before && before->catalog && acquire_read(before->catalog, before->name).transaction) {
+              auto before = detail::FindHostEntry(hosts, candidate->name);
+              if (!before || !before->catalog) continue;
+              if (const auto it = std::ranges::find(reads->catalogs, before->catalog, &detail::CatalogRead::catalog);
+                  it != reads->catalogs.end()) {
+                if (it->beginning) {
+                  throw EngineError(ErrorCode::Invalid, "cyclic catalog lookup: " + before->name);
+                }
+                if (it->transaction) {
+                  effective_entry = before;
+                  break;
+                }
+                continue;
+              }
+              if (!before->catalog->SupportsListing()) continue;
+              if (acquire_read(before->catalog, before->name).transaction) {
                 effective_entry = before;
                 break;
               }

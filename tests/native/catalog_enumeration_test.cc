@@ -4,6 +4,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdlib>
 #include <functional>
 #include <iostream>
 #include <latch>
@@ -11,6 +12,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <random>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -774,7 +776,7 @@ void UnicodeCaseAndJoinRoutingEdgeCases() {
     CHECK(failing->calls == 0);
   }
 
-  // 3. ASOF JOIN must not push WHERE filter on the right-hand table before nearest-match selection.
+  // 3. ASOF JOIN must not push WHERE or later JOIN ON filters on the right-hand table before selection.
   {
     // A has ordinal 1, B has ordinals 1 and 2. For left ordinal 2, B (ordinal 2) is nearest and
     // must be rejected by WHERE c.table_name = 'A', yielding 0 rows (not falling back to A).
@@ -785,6 +787,14 @@ void UnicodeCaseAndJoinRoutingEdgeCases() {
         "  ON l.cat = c.table_catalog AND c.table_catalog = 'École' AND l.ord >= c.ordinal_position "
         "WHERE c.table_name = 'A'").table.value();
     CHECK(res.num_rows() == 0);
+    // A later JOIN ON filter after an ASOF JOIN must also not prune B before nearest-match selection.
+    auto res_later = session.Execute(
+        "SELECT c.table_name, c.ordinal_position "
+        "FROM ((VALUES ('École', 2)) AS l(cat, ord) "
+        "  ASOF JOIN information_schema.columns c "
+        "    ON l.cat = c.table_catalog AND c.table_catalog = 'École' AND l.ord >= c.ordinal_position) "
+        "JOIN (VALUES ('A')) AS d(name) ON c.table_name = d.name AND c.table_name = 'A'").table.value();
+    CHECK(res_later.num_rows() == 0);
     // Propagating l.table_catalog = 'École' across ON skips failing while still not pushing WHERE c.table_name = 'A'.
     auto res2 = session.Execute(
         "SELECT c.table_name, c.ordinal_position "
@@ -793,6 +803,70 @@ void UnicodeCaseAndJoinRoutingEdgeCases() {
         "  ON l.table_catalog = c.table_catalog AND l.ordinal_position + 1 >= c.ordinal_position "
         "WHERE l.table_catalog = 'École' AND l.table_name = 'A' AND c.table_name = 'A'").table.value();
     CHECK(res2.num_rows() == 0);
+    CHECK(failing->calls == 0);
+  }
+
+  // 3b. USING and NATURAL joins propagate filters (qualified and unqualified) and preserve ambiguity.
+  {
+    auto u1 = session.Execute(
+        "SELECT table_name, column_name FROM information_schema.tables "
+        "JOIN information_schema.columns USING (table_catalog, table_schema, table_name) "
+        "WHERE table_catalog = 'École' ORDER BY table_name, column_name").table.value();
+    CHECK(Strings(u1, 0) == (std::vector<std::string>{"A", "B", "B"}));
+    auto u2 = session.Execute(
+        "SELECT t.table_name, c.column_name FROM information_schema.tables t "
+        "LEFT JOIN information_schema.columns c USING (table_catalog, table_schema, table_name) "
+        "WHERE table_catalog = 'École' ORDER BY t.table_name, c.column_name").table.value();
+    CHECK(Strings(u2, 0) == (std::vector<std::string>{"A", "B", "B"}));
+    auto u3 = session.Execute(
+        "SELECT table_name, column_name FROM information_schema.tables "
+        "NATURAL JOIN information_schema.columns "
+        "WHERE table_catalog = 'École' ORDER BY table_name, column_name").table.value();
+    CHECK(Strings(u3, 0) == (std::vector<std::string>{"A", "B", "B"}));
+    CHECK(failing->calls == 0);
+  }
+
+  // 3c. EXISTS and correlated subqueries preserve catalog filters without calling failing.
+  {
+    auto ex1 = session.Execute(
+        "SELECT 1 AS hit WHERE EXISTS ("
+        "  SELECT 1 FROM information_schema.tables WHERE table_catalog = 'École' AND table_name = 'A'"
+        ")").table.value();
+    CHECK(ex1.num_rows() == 1);
+    auto ex2 = session.Execute(
+        "SELECT v.name FROM (VALUES ('A'), ('Z')) AS v(name) WHERE EXISTS ("
+        "  SELECT 1 FROM information_schema.tables t "
+        "  WHERE t.table_catalog = 'École' AND t.table_name = v.name"
+        ")").table.value();
+    CHECK(Strings(ex2, 0) == (std::vector<std::string>{"A"}));
+    CHECK(failing->calls == 0);
+  }
+
+  // 3d. table_catalog = NULL (literal or bound NULL parameter) skips all external catalogs while
+  // preserving outer-join preserved rows, and INSERT ... SELECT * inference skips external catalogs.
+  {
+    auto n1 = session.Execute(
+        "SELECT table_name FROM information_schema.tables WHERE table_catalog = NULL").table.value();
+    CHECK(n1.num_rows() == 0);
+    auto n2 = session.Execute(
+        "SELECT table_name FROM information_schema.tables WHERE table_catalog = $1",
+        {Value::Null(Type::Utf8)}).table.value();
+    CHECK(n2.num_rows() == 0);
+    auto n3 = session.Execute(
+        "SELECT l.table_name FROM information_schema.tables l "
+        "LEFT JOIN information_schema.columns r ON r.table_catalog = NULL "
+        "WHERE l.table_catalog = 'École' ORDER BY l.table_name").table.value();
+    CHECK(Strings(n3, 0) == (std::vector<std::string>{"A", "B"}));
+    CHECK(failing->calls == 0);
+
+    session.Execute("CREATE TEMP TABLE ins_target AS SELECT * FROM information_schema.tables WHERE table_catalog = NULL");
+    const int ecole_before = ecole->begin_calls.load();
+    auto ins_ast = sql::ParseStatement(
+        "INSERT INTO ins_target SELECT * FROM information_schema.tables WHERE table_catalog = $1");
+    auto inferred = sql::PlanForTypes(session, ins_ast, {}, {});
+    CHECK(inferred.size() == 1 && inferred[0].has_value() && *inferred[0] == Type::Utf8);
+    sql::ValidateStatement(session, ins_ast);
+    CHECK(ecole->begin_calls == ecole_before);
     CHECK(failing->calls == 0);
   }
 
@@ -1187,6 +1261,492 @@ void AdbcGetObjectsDiscovery() {
 }
 #endif
 
+// Replacing or unregistering an untouched offline catalog inside a nested callback must never
+// call BeginStatement() on the offline catalog in information_schema, SHOW TABLES, or ADBC GetObjects.
+void UntouchedOfflineReplacementNeverContactsOffline() {
+  auto rt = MakeTestRuntime({2, 2, 64 << 20});
+  Session session(rt, 16 << 20);
+  auto trigger = std::make_shared<EnumerableCatalog>();
+  trigger->SetSnapshot(1, {"sales"}, SampleLakeTables());
+  auto offline = std::make_shared<OfflineCatalog>();
+  auto replacement = std::make_shared<EnumerableCatalog>();
+  replacement->SetSnapshot(1, {"sales"}, SampleLakeTables());
+  session.RegisterCatalog("trigger", trigger);
+  session.RegisterCatalog("off", offline);
+
+  bool ran = false;
+  trigger->on_list = [&](const BindContext&, const std::string&) {
+    if (ran) return;
+    ran = true;
+    session.RegisterCatalog("off", replacement);
+    auto tbl = session.Execute(
+        "SELECT table_name FROM information_schema.tables WHERE table_catalog = 'off' ORDER BY table_name").table.value();
+    CHECK(tbl.num_rows() == 3);
+    auto show = session.Execute("SHOW TABLES FROM off").table.value();
+    CHECK(show.num_rows() == 3);
+#ifdef QUIXOTE_TEST_ADBC
+    adbc::ObjectFilter f;
+    f.depth = ADBC_OBJECT_DEPTH_TABLES;
+    f.catalog = "off";
+    auto cats = RunGetObjects(session, f);
+    CHECK(cats.size() == 1 && cats[0].name == "off");
+#endif
+    session.UnregisterCatalog("off");
+    auto gone = session.Execute(
+        "SELECT table_name FROM information_schema.tables WHERE table_catalog = 'off'").table.value();
+    CHECK(gone.num_rows() == 0);
+  };
+  auto outer = session.Execute(
+      "SELECT table_name FROM information_schema.tables WHERE table_catalog = 'trigger'").table.value();
+  CHECK(ran && outer.num_rows() == 3);
+  CHECK(offline->calls == 0);
+}
+
+std::vector<std::string> SerializeRows(const Table& table) {
+  std::vector<std::string> rows;
+  const auto& fields = table.schema().fields;
+  for (const auto& batch : table.batches()) {
+    const auto& cols = detail::Columns(batch);
+    for (uint64_t r = 0; r < batch.num_rows(); ++r) {
+      std::string line;
+      for (size_t c = 0; c < fields.size(); ++c) {
+        if (c > 0) line.push_back('\x1f');
+        const auto& data = cols[c];
+        const uint64_t idx = data.offset + r;
+        const bool is_null = data.validity.size() != 0 &&
+                             ((std::to_integer<unsigned>(data.validity.data()[idx / 8]) & (1U << (idx % 8))) == 0);
+        if (is_null) {
+          line += "\x01NULL\x01";
+        } else if (fields[c].type == Type::Utf8) {
+          const auto* offsets = reinterpret_cast<const int32_t*>(data.offsets.data());
+          const auto* chars = reinterpret_cast<const char*>(data.values.data());
+          line.push_back('\x02');
+          line.append(chars + offsets[idx], static_cast<size_t>(offsets[idx + 1] - offsets[idx]));
+          line.push_back('\x02');
+        } else if (fields[c].type == Type::Int64) {
+          const auto* vals = reinterpret_cast<const int64_t*>(data.values.data());
+          line += std::to_string(vals[idx]);
+        } else if (fields[c].type == Type::Int32) {
+          const auto* vals = reinterpret_cast<const int32_t*>(data.values.data());
+          line += std::to_string(vals[idx]);
+        } else {
+          throw std::runtime_error("unexpected column type in differential test");
+        }
+      }
+      rows.push_back(std::move(line));
+    }
+  }
+  return rows;
+}
+
+// Randomized differential test: compare information_schema queries against materialized copies
+// created via CREATE TABLE ... AS across all join types, nested joins, ON/WHERE predicates
+// (=, IN, lower(), IS NULL, OR, qualified/unqualified columns, parameters, LIMIT).
+void RandomizedInfoSchemaJoinDifferential() {
+  auto rt = MakeTestRuntime({2, 2, 64 << 20});
+  Session session(rt, 16 << 20);
+
+  Schema one_col{{{"c1", Type::Int64, false, {}}}, {}};
+  Schema two_cols{{{"c1", Type::Int64, false, {}}, {"c2", Type::Utf8, true, {}}}, {}};
+  Schema three_cols{{{"c1", Type::Int64, false, {}}, {"c2", Type::Utf8, true, {}}, {"c3", Type::Int64, true, {}}}, {}};
+
+  auto alpha = std::make_shared<EnumerableCatalog>();
+  alpha->SetSnapshot(
+      1, {"Sales", "sales", "Ärchiv"},
+      {
+          {"Sales", "Orders", CatalogObjectKind::Table, true, std::nullopt, one_col},
+          {"Sales", "Common", CatalogObjectKind::Table, false, std::nullopt, two_cols},
+          {"sales", "Common", CatalogObjectKind::View, false, "SELECT 1", three_cols},
+          {"Ärchiv", "Übersicht", CatalogObjectKind::Table, false, std::nullopt, two_cols},
+      });
+  auto umlaut = std::make_shared<EnumerableCatalog>();
+  umlaut->SetSnapshot(
+      1, {"Sales", "Ärchiv"},
+      {
+          {"Sales", "Common", CatalogObjectKind::Table, false, std::nullopt, one_col},
+          {"Ärchiv", "Orders", CatalogObjectKind::Table, true, std::nullopt, three_cols},
+      });
+  session.RegisterCatalog("Alpha", alpha);
+  session.RegisterCatalog("Älpha", umlaut);
+  session.Execute("CREATE TABLE local_t AS SELECT 1 AS a, 2 AS b");
+
+  // Materialize exact reference snapshots via CREATE TABLE ... AS in a separate session so
+  // the copy tables themselves do not appear inside session's live information_schema.
+  Session ref_session(rt, 16 << 20);
+  ref_session.RegisterTable("src_schemata", session.Execute("SELECT * FROM information_schema.schemata").table.value());
+  ref_session.RegisterTable("src_tables", session.Execute("SELECT * FROM information_schema.tables").table.value());
+  ref_session.RegisterTable("src_columns", session.Execute("SELECT * FROM information_schema.columns").table.value());
+  ref_session.Execute("CREATE TABLE copy_schemata AS SELECT * FROM src_schemata");
+  ref_session.Execute("CREATE TABLE copy_tables AS SELECT * FROM src_tables");
+  ref_session.Execute("CREATE TABLE copy_columns AS SELECT * FROM src_columns");
+
+  int target_queries = 200;
+  if (const char* env = std::getenv("QUIXOTE_INFO_SCHEMA_FUZZ_COUNT")) {
+    const int parsed = std::atoi(env);
+    if (parsed > 0) target_queries = parsed;
+  }
+
+  std::mt19937_64 rng(0xC47A106E5EEDULL);
+  auto pick = [&](int n) -> int { return static_cast<int>(rng() % static_cast<uint64_t>(n)); };
+
+  struct RelSpec {
+    const char* info_name;
+    const char* copy_name;
+    const char* cat_col;
+    const char* sch_col;
+    const char* tbl_col;  // nullptr for schemata
+    bool has_ord;         // true for columns
+  };
+  const RelSpec kRels[3] = {
+      {"information_schema.schemata", "copy_schemata", "catalog_name", "schema_name", nullptr, false},
+      {"information_schema.tables", "copy_tables", "table_catalog", "table_schema", "table_name", false},
+      {"information_schema.columns", "copy_columns", "table_catalog", "table_schema", "table_name", true},
+  };
+  const std::vector<std::string> kCatVals = {"Alpha", "Älpha", "alpha", "älpha", "ÄLPHA", "quixote", "missing"};
+  const std::vector<std::string> kSchVals = {"Sales", "sales", "Ärchiv", "main", "missing"};
+  const std::vector<std::string> kTblVals = {"Orders", "Common", "Übersicht", "local_t", "missing"};
+  const char* kJoinOps[] = {
+      "INNER JOIN", "LEFT JOIN", "RIGHT JOIN", "FULL JOIN",
+      "LEFT SEMI JOIN", "RIGHT SEMI JOIN", "LEFT ANTI JOIN", "RIGHT ANTI JOIN",
+  };
+
+  auto quote_sql = [](const std::string& s) { return "'" + s + "'"; };
+
+  int executed = 0;
+  int attempts = 0;
+  int non_empty = 0;
+  int asof_ok = 0;
+  int using_ok = 0;
+  int natural_ok = 0;
+  int limit_ok = 0;
+  int filtered_calls = 0;
+  int skipped_catalog_queries = 0;
+  (void)alpha->TakeCalls();
+  (void)umlaut->TakeCalls();
+  while (executed < target_queries && attempts < target_queries * 4) {
+    ++attempts;
+    const int num_rels = 2 + pick(2);  // 2 or 3 relations
+    int rel_idx[3] = {pick(3), pick(3), pick(3)};
+    const std::string alias[3] = {"t0", "t1", "t2"};
+    const bool use_asof[2] = {pick(5) == 0, num_rels == 3 && pick(5) == 0};
+    const bool use_using[2] = {!use_asof[0] && pick(6) == 0, num_rels == 3 && !use_asof[1] && pick(6) == 0};
+    const bool use_natural[2] = {!use_asof[0] && !use_using[0] && pick(8) == 0,
+                                 num_rels == 3 && !use_asof[1] && !use_using[1] && pick(8) == 0};
+    const bool right_deep = num_rels == 3 && pick(2) == 0;
+
+    // For ASOF, ensure both direct inputs have ordinal_position (columns) so the time predicate is valid.
+    if (use_asof[0]) {
+      rel_idx[0] = 2;
+      rel_idx[1] = 2;
+    }
+    if (num_rels == 3 && use_asof[1]) {
+      rel_idx[2] = 2;
+      if (right_deep) rel_idx[1] = 2;
+      else rel_idx[0] = 2;
+    }
+    // For USING / NATURAL, ensure both sides share table_catalog (tables/columns).
+    if (use_using[0] || use_natural[0]) {
+      if (rel_idx[0] == 0) rel_idx[0] = 1 + pick(2);
+      if (rel_idx[1] == 0) rel_idx[1] = 1 + pick(2);
+    }
+    if (num_rels == 3 && (use_using[1] || use_natural[1])) {
+      if (rel_idx[2] == 0) rel_idx[2] = 1 + pick(2);
+      if (rel_idx[right_deep ? 1 : 0] == 0) rel_idx[right_deep ? 1 : 0] = 1 + pick(2);
+    }
+
+    int jtype[2] = {pick(8), pick(8)};
+    for (int k = 0; k < num_rels - 1; ++k) {
+      if (use_asof[k]) jtype[k] = pick(2);  // INNER ASOF or LEFT ASOF
+      if (use_using[k] || use_natural[k]) jtype[k] = pick(4);  // INNER/LEFT/RIGHT/FULL
+    }
+
+    // Track which leaves are visible in WHERE / SELECT (semi/anti hide non-returned side).
+    bool visible[3] = {true, true, true};
+    auto apply_vis = [&](int jt, std::vector<int> left_leaves, std::vector<int> right_leaves) {
+      if (jt == 4 || jt == 6) {  // LEFT SEMI / LEFT ANTI
+        for (int idx : right_leaves) visible[idx] = false;
+      } else if (jt == 5 || jt == 7) {  // RIGHT SEMI / RIGHT ANTI
+        for (int idx : left_leaves) visible[idx] = false;
+      }
+    };
+    if (num_rels == 2) {
+      apply_vis(jtype[0], {0}, {1});
+    } else if (!right_deep) {
+      apply_vis(jtype[0], {0}, {1});
+      apply_vis(jtype[1], {0, 1}, {2});
+    } else {
+      apply_vis(jtype[1], {1}, {2});
+      apply_vis(jtype[0], {0}, {1, 2});
+    }
+
+    std::vector<Value> params;
+    auto add_param = [&](const std::string& v, bool as_null) -> std::string {
+      if (as_null) params.push_back(Value::Null(Type::Utf8));
+      else params.push_back(Value::Utf8(v));
+      return "$" + std::to_string(params.size());
+    };
+
+    auto count_col_in = [&](const std::vector<int>& scope, const std::string& cname) {
+      int cnt = 0;
+      for (int idx : scope) {
+        const auto& r = kRels[rel_idx[idx]];
+        if (cname == r.cat_col || cname == r.sch_col || (r.tbl_col && cname == r.tbl_col)) ++cnt;
+      }
+      return cnt;
+    };
+
+    auto col_expr = [&](int leaf, const std::string& cname, const std::vector<int>& scope, bool allow_unqual) {
+      if (allow_unqual && count_col_in(scope, cname) == 1 && pick(3) == 0) return cname;
+      return alias[leaf] + "." + cname;
+    };
+
+    auto make_atom = [&](const std::vector<int>& scope, bool allow_unqual) -> std::string {
+      const int leaf = scope[static_cast<size_t>(pick(static_cast<int>(scope.size())))];
+      const auto& r = kRels[rel_idx[leaf]];
+      const int which_col = r.tbl_col ? pick(3) : pick(2);
+      const std::string cname = which_col == 0 ? r.cat_col : (which_col == 1 ? r.sch_col : r.tbl_col);
+      const auto& pool = which_col == 0 ? kCatVals : (which_col == 1 ? kSchVals : kTblVals);
+      const std::string ce = col_expr(leaf, cname, scope, allow_unqual);
+      const int kind = pick(8);
+      if (kind == 0) {
+        const std::string& val = pool[static_cast<size_t>(pick(static_cast<int>(pool.size())))];
+        return ce + " = " + (pick(3) == 0 ? add_param(val, false) : quote_sql(val));
+      }
+      if (kind == 1 && which_col == 0) {
+        const std::string& val = kCatVals[static_cast<size_t>(pick(static_cast<int>(kCatVals.size())))];
+        return "lower(" + ce + ") = " + (pick(3) == 0 ? add_param(val, false) : quote_sql(val));
+      }
+      if (kind == 2 && which_col == 0) {
+        const bool folded = pick(2) == 0;
+        std::string s = (folded ? "lower(" + ce + ")" : ce) + " IN (";
+        const int nvals = 1 + pick(3);
+        for (int v = 0; v < nvals; ++v) {
+          if (v > 0) s += ", ";
+          if (pick(5) == 0) {
+            s += pick(2) == 0 ? "NULL" : add_param("", true);
+          } else {
+            const std::string& val = kCatVals[static_cast<size_t>(pick(static_cast<int>(kCatVals.size())))];
+            s += pick(3) == 0 ? add_param(val, false) : quote_sql(val);
+          }
+        }
+        return s + ")";
+      }
+      if (kind == 3) {
+        return ce + (pick(2) == 0 ? " IS NULL" : " IS NOT NULL");
+      }
+      if (kind == 4) {
+        return ce + " = " + (pick(2) == 0 ? "NULL" : add_param("", true));
+      }
+      if (kind == 5 && scope.size() >= 2) {
+        const int other = scope[static_cast<size_t>(pick(static_cast<int>(scope.size())))];
+        if (other != leaf) {
+          const auto& r2 = kRels[rel_idx[other]];
+          if (which_col == 0) return alias[leaf] + "." + r.cat_col + " = " + alias[other] + "." + r2.cat_col;
+          if (which_col == 1) return alias[leaf] + "." + r.sch_col + " = " + alias[other] + "." + r2.sch_col;
+          if (r2.tbl_col) return alias[leaf] + "." + r.tbl_col + " = " + alias[other] + "." + r2.tbl_col;
+        }
+      }
+      // Fallback: plain equality
+      const std::string& val = pool[static_cast<size_t>(pick(static_cast<int>(pool.size())))];
+      return ce + " = " + quote_sql(val);
+    };
+
+    auto make_clause = [&](const std::vector<int>& scope, int min_terms, int max_terms, bool allow_unqual) {
+      const int nterms = min_terms + pick(max_terms - min_terms + 1);
+      std::string out;
+      for (int t = 0; t < nterms; ++t) {
+        if (t > 0) out += " AND ";
+        if (pick(5) == 0) {
+          out += "(" + make_atom(scope, allow_unqual) + " OR " + make_atom(scope, allow_unqual) + ")";
+        } else {
+          out += make_atom(scope, allow_unqual);
+        }
+      }
+      return out;
+    };
+
+    auto make_join_sql = [&](const std::string& lhs_sql, const std::string& rhs_sql,
+                             const std::vector<int>& l_scope, const std::vector<int>& r_scope,
+                             int k) -> std::string {
+      if (use_natural[k]) {
+        const char* op = jtype[k] == 0 ? "NATURAL INNER JOIN"
+                         : jtype[k] == 1 ? "NATURAL LEFT JOIN"
+                         : jtype[k] == 2 ? "NATURAL RIGHT JOIN"
+                                         : "NATURAL FULL JOIN";
+        return "(" + lhs_sql + " " + op + " " + rhs_sql + ")";
+      }
+      if (use_using[k]) {
+        const char* ucol = pick(2) == 0 ? "table_catalog" : "table_catalog, table_schema";
+        return "(" + lhs_sql + " " + kJoinOps[jtype[k]] + " " + rhs_sql + " USING (" + ucol + "))";
+      }
+      std::vector<int> both = l_scope;
+      both.insert(both.end(), r_scope.begin(), r_scope.end());
+      if (use_asof[k]) {
+        const char* op = jtype[k] == 0 ? "ASOF JOIN" : "LEFT ASOF JOIN";
+        const int l_ord = l_scope.front();
+        const int r_ord = r_scope.front();
+        std::string on = alias[l_ord] + ".ordinal_position >= " + alias[r_ord] + ".ordinal_position";
+        if (pick(2) == 0) {
+          on += " AND " + alias[l_ord] + ".table_catalog = " + alias[r_ord] + ".table_catalog";
+        }
+        if (pick(2) == 0) {
+          on += " AND " + make_clause(both, 1, 2, false);
+        }
+        return "(" + lhs_sql + " " + op + " " + rhs_sql + " ON " + on + ")";
+      }
+      std::string on = alias[l_scope.front()] + "." + kRels[rel_idx[l_scope.front()]].cat_col + " = " +
+                       alias[r_scope.front()] + "." + kRels[rel_idx[r_scope.front()]].cat_col;
+      if (pick(3) != 0) on += " AND " + make_clause(both, 1, 2, false);
+      return "(" + lhs_sql + " " + kJoinOps[jtype[k]] + " " + rhs_sql + " ON " + on + ")";
+    };
+
+    auto build_from = [&](bool use_info) -> std::string {
+      auto leaf_sql = [&](int i) {
+        return std::string(use_info ? kRels[rel_idx[i]].info_name : kRels[rel_idx[i]].copy_name) + " AS " + alias[i];
+      };
+      if (num_rels == 2) {
+        return make_join_sql(leaf_sql(0), leaf_sql(1), {0}, {1}, 0);
+      }
+      if (!right_deep) {
+        std::vector<int> vis01;
+        if (jtype[0] != 5 && jtype[0] != 7) vis01.push_back(0);
+        if (jtype[0] != 4 && jtype[0] != 6) vis01.push_back(1);
+        const std::string j0 = make_join_sql(leaf_sql(0), leaf_sql(1), {0}, {1}, 0);
+        return make_join_sql(j0, leaf_sql(2), vis01, {2}, 1);
+      }
+      std::vector<int> vis12;
+      if (jtype[1] != 5 && jtype[1] != 7) vis12.push_back(1);
+      if (jtype[1] != 4 && jtype[1] != 6) vis12.push_back(2);
+      const std::string j1 = make_join_sql(leaf_sql(1), leaf_sql(2), {1}, {2}, 1);
+      return make_join_sql(leaf_sql(0), j1, {0}, vis12, 0);
+    };
+
+    // Important: build FROM once with a placeholder token so random params match between info and copy!
+    const std::string info_from = build_from(true);
+    std::string copy_from = info_from;
+    for (const auto& r : kRels) {
+      for (size_t pos = 0; (pos = copy_from.find(r.info_name, pos)) != std::string::npos;) {
+        copy_from.replace(pos, std::string(r.info_name).size(), r.copy_name);
+        pos += std::string(r.copy_name).size();
+      }
+    }
+
+    std::vector<int> vis_leaves;
+    for (int i = 0; i < num_rels; ++i) {
+      if (visible[i]) vis_leaves.push_back(i);
+    }
+    std::string select_list;
+    for (int i : vis_leaves) {
+      const auto& r = kRels[rel_idx[i]];
+      if (!select_list.empty()) select_list += ", ";
+      select_list += alias[i] + "." + r.cat_col + ", " + alias[i] + "." + r.sch_col;
+      if (r.tbl_col) select_list += ", " + alias[i] + "." + r.tbl_col;
+      if (r.has_ord) select_list += ", " + alias[i] + ".ordinal_position";
+    }
+
+    std::string where_sql;
+    if (pick(5) != 0) {
+      // Allow unqualified columns in WHERE (including USING/NATURAL merged columns!).
+      const bool allow_unqual = true;
+      where_sql = " WHERE " + make_clause(vis_leaves, 1, 3, allow_unqual);
+      if (pick(4) == 0 && ((use_using[0] || use_natural[0]) || (num_rels == 3 && (use_using[1] || use_natural[1])))) {
+        const std::string& val = kCatVals[static_cast<size_t>(pick(static_cast<int>(kCatVals.size())))];
+        where_sql += " AND table_catalog = " + quote_sql(val);
+      }
+    }
+
+    const bool has_limit = pick(5) == 0;
+    std::string limit_sql;
+    if (has_limit) {
+      const int lim = pick(6);
+      limit_sql = " LIMIT " + std::to_string(lim);
+      if (pick(3) == 0) limit_sql += " OFFSET " + std::to_string(pick(3));
+    }
+
+    const std::string info_sql = "SELECT " + select_list + " FROM " + info_from + where_sql + limit_sql;
+    const std::string copy_sql = "SELECT " + select_list + " FROM " + copy_from + where_sql + limit_sql;
+    const std::string copy_full_sql = "SELECT " + select_list + " FROM " + copy_from + where_sql;
+
+    std::optional<Table> info_tbl, copy_tbl;
+    std::optional<ErrorCode> info_err, copy_err;
+    (void)alpha->TakeCalls();
+    (void)umlaut->TakeCalls();
+    try {
+      info_tbl = session.Execute(info_sql, params).table;
+    } catch (const EngineError& e) {
+      info_err = e.code();
+    }
+    try {
+      copy_tbl = ref_session.Execute(copy_sql, params).table;
+    } catch (const EngineError& e) {
+      copy_err = e.code();
+    }
+    if (info_err || copy_err) {
+      if (info_err != copy_err) {
+        throw std::runtime_error("differential error mismatch on SQL: " + info_sql);
+      }
+      continue;
+    }
+    ++executed;
+    const auto a_calls = alpha->TakeCalls();
+    const auto u_calls = umlaut->TakeCalls();
+    if (a_calls.empty() || u_calls.empty()) ++skipped_catalog_queries;
+    for (const auto& c : a_calls) {
+      if (c.schema || c.table) ++filtered_calls;
+    }
+    for (const auto& c : u_calls) {
+      if (c.schema || c.table) ++filtered_calls;
+    }
+    if (use_asof[0] || (num_rels == 3 && use_asof[1])) ++asof_ok;
+    if (use_using[0] || (num_rels == 3 && use_using[1])) ++using_ok;
+    if (use_natural[0] || (num_rels == 3 && use_natural[1])) ++natural_ok;
+    if (has_limit) ++limit_ok;
+
+    auto info_rows = SerializeRows(*info_tbl);
+    auto copy_rows = SerializeRows(*copy_tbl);
+    if (!info_rows.empty()) ++non_empty;
+    std::sort(info_rows.begin(), info_rows.end());
+    std::sort(copy_rows.begin(), copy_rows.end());
+    if (!has_limit) {
+      if (info_rows != copy_rows) {
+        throw std::runtime_error("differential row mismatch on SQL: " + info_sql +
+                                 " (info=" + std::to_string(info_rows.size()) +
+                                 ", copy=" + std::to_string(copy_rows.size()) + ")");
+      }
+    } else {
+      if (info_rows.size() != copy_rows.size()) {
+        throw std::runtime_error("differential LIMIT row count mismatch on SQL: " + info_sql);
+      }
+      auto full_tbl = ref_session.Execute(copy_full_sql, params).table.value();
+      auto full_rows = SerializeRows(full_tbl);
+      std::map<std::string, int> avail;
+      for (const auto& row : full_rows) ++avail[row];
+      for (const auto& row : info_rows) {
+        auto it = avail.find(row);
+        if (it == avail.end() || it->second == 0) {
+          throw std::runtime_error("differential LIMIT row missing from full result on SQL: " + info_sql);
+        }
+        --it->second;
+      }
+    }
+  }
+  CHECK(executed == target_queries);
+  CHECK(non_empty > 0);
+  CHECK(asof_ok > 0);
+  CHECK(using_ok > 0);
+  CHECK(natural_ok > 0);
+  CHECK(limit_ok > 0);
+  CHECK(filtered_calls > 0);
+  CHECK(skipped_catalog_queries > 0);
+  if (std::getenv("QUIXOTE_INFO_SCHEMA_FUZZ_COUNT")) {
+    std::cout << "fuzz: executed=" << executed << " attempts=" << attempts
+              << " non_empty=" << non_empty << " asof=" << asof_ok
+              << " using=" << using_ok << " natural=" << natural_ok
+              << " limit=" << limit_ok << " filtered_calls=" << filtered_calls
+              << " skipped_catalog_queries=" << skipped_catalog_queries << "\n";
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -1198,6 +1758,8 @@ int main() {
   RejectInvalidUtf8AndCycles();
   UnicodeCaseAndJoinRoutingEdgeCases();
   NestedRetainedCatalogReplacement();
+  UntouchedOfflineReplacementNeverContactsOffline();
+  RandomizedInfoSchemaJoinDifferential();
 #ifdef QUIXOTE_TEST_ADBC
   AdbcGetObjectsDiscovery();
 #endif
