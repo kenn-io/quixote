@@ -1999,9 +1999,15 @@ SinkExecution StartWrite(const Query& query, std::shared_ptr<WriteFile> file,
                          std::function<void(QueryBudget&)> before_step,
                          std::shared_ptr<std::pmr::memory_resource> upstream) {
   const auto& schema = QueryAccess::OutputSchema(query);
-  if (!file || schema.fields.empty() || schema.fields.size() >= INT32_MAX || !options.row_group_rows ||
-      options.row_group_rows > INT32_MAX || !options.page_rows || options.page_rows > options.row_group_rows ||
-      options.page_rows > INT32_MAX / 17 ||
+  const auto check = [](const char* name, uint32_t rows, uint32_t most) {
+    if (!rows || rows > most) throw EngineError(ErrorCode::Invalid, std::string(name) + " must be between 1 and " + std::to_string(most));
+  };
+  check("row_group_rows", options.row_group_rows, INT32_MAX);
+  check("page_rows", options.page_rows, INT32_MAX / 17);
+  if (options.page_rows > options.row_group_rows)
+    throw EngineError(ErrorCode::Invalid, "a row group of " + std::to_string(options.row_group_rows) + " rows (row_group_rows) cannot hold a page of " +
+                                              std::to_string(options.page_rows) + " (page_rows); set page_rows to at most " + std::to_string(options.row_group_rows));
+  if (!file || schema.fields.empty() || schema.fields.size() >= INT32_MAX ||
       (options.compression != ParquetCompression::Zstd && options.compression != ParquetCompression::Snappy &&
        options.compression != ParquetCompression::Lz4Raw && options.compression != ParquetCompression::Gzip &&
        options.compression != ParquetCompression::Uncompressed))
