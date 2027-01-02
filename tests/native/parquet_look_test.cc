@@ -4,9 +4,11 @@
 #include <atomic>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <map>
 #include <memory>
+#include <random>
 #include <stdexcept>
 #include <string>
 #include <tuple>
@@ -187,6 +189,31 @@ void NothingFailsWhilePlanning(const std::shared_ptr<Runtime>& runtime, const Tr
   CHECK(Guess(session, sql) == seen);
 }
 
+// Some bytes of a file are wrong. Whatever the planner makes of its pages, it plans the query, and stays in its memory.
+void DamagedPages(const std::shared_ptr<Runtime>& runtime, const Trips& trips) {
+  std::mt19937 random(7);
+  const auto folder = trips.folder.dir / "packed";
+  for (const auto& file : std::filesystem::directory_iterator(folder)) {
+    const auto whole = Load(file.path());
+    // The footer and its length are at the end.
+    uint32_t footer;
+    std::memcpy(&footer, whole->data() + whole->size() - 8, sizeof(footer));
+    const auto pages = whole->size() - 8 - footer;
+    const auto path = trips.folder.dir / "damaged.parquet";
+    for (int i = 0; i < 60; ++i) {
+      auto damaged = *whole;
+      for (int n = 1 + static_cast<int>(random() % 200); n > 0; --n) damaged[4 + random() % (pages - 4)] = static_cast<std::byte>(random());
+      Save(path, damaged);
+      Session session(runtime, 256 << 20);
+      RegisterParquet(session, "made", path.string());
+      for (const std::string condition : {"total < 0 AND note LIKE '%void%'", "some > 0", "notes LIKE 'trip%' AND price > 0"}) {
+        const auto guess = Guess(session, "SELECT * FROM made WHERE " + condition);
+        CHECK(guess > 0 && guess <= kTrips);
+      }
+    }
+  }
+}
+
 // Only the application knows how long it takes to read from its files. The planner reads their footers and nothing else.
 void FilesOfTheApplication(const std::shared_ptr<Runtime>& runtime, const Trips& trips) {
   const auto bytes = Load(trips.folder.dir / "one" / "all.parquet");
@@ -221,6 +248,7 @@ int main() {
   RUN(TheFewAreKept(runtime, trips));
   RUN(TheSameEachTime(runtime, trips));
   RUN(NothingFailsWhilePlanning(runtime, trips));
+  RUN(DamagedPages(runtime, trips));
   RUN(FilesOfTheApplication(runtime, trips));
   RUN(PlansSayIt(runtime, trips));
   return 0;
