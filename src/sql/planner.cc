@@ -379,11 +379,21 @@ detail::FileScanOptions OptionsOf(const TableRefAst& ref) {
   for (size_t i = PathArguments(ref).size(), first = i; i < ref.func_args.size(); ++i) {
     const auto& [name, pos] = ref.arg_names[i];
     const auto option = detail::FoldAscii(name);
-    if (option != "binary_as_string" && option != "union_by_name")
-      Fail(pos, "read_parquet has no option '" + name + "', only: binary_as_string, union_by_name");
+    if (option != "binary_as_string" && option != "filename" && option != "union_by_name")
+      Fail(pos, "read_parquet has no option '" + name + "', only: binary_as_string, filename, union_by_name");
     for (size_t before = first; before < i; ++before)
       if (detail::FoldAscii(ref.arg_names[before].text) == option) Fail(pos, "read_parquet gets '" + option + "' twice");
     const auto& value = ref.func_args[i];
+    if (option == "filename") {
+      if (value.kind == ExprKind::Boolean) {
+        if (value.flag) options.filename_column = option;
+      } else if (value.kind == ExprKind::String && !value.text.empty()) {
+        options.filename_column = value.text;
+      } else {
+        Fail(value.pos, "filename is TRUE, FALSE or the name of the column in quotes");
+      }
+      continue;
+    }
     if (value.kind != ExprKind::Boolean) Fail(value.pos, option + " is TRUE or FALSE");
     (option == "union_by_name" ? options.union_by_name : options.binary_as_string) = value.flag;
   }
