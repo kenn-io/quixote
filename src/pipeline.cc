@@ -1114,9 +1114,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
   }
 
   InvokeResult Invoke(QueryState& query, std::size_t index) {
-    const auto result = spill_ ? InvokeInput<true>(query, index) : InvokeInput<false>(query, index);
-    if (result == InvokeResult::Waiting && (KeepsRows() ? texts_->own[index].count > 0 : !locals_[index].apart.empty())) has_own_rows = true;
-    return result;
+    return spill_ ? InvokeInput<true>(query, index) : InvokeInput<false>(query, index);
   }
 
   std::shared_ptr<const void> Keep() const override { return shared_from_this(); }
@@ -1657,6 +1655,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
         if (slot == SIZE_MAX || full) {
           ordered_waiting_ = true;
           if (output_->batch) return output_->BlockProducer();
+          has_own_rows = HasOwnRows(index);
           return InvokeResult::Waiting;
         }
       }
@@ -1668,7 +1667,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
         replay = replay_;
       } else {
         ProfileScope acquire(output_->scan_op);
-        resumes = keeps_rows ? texts_->own[index].count > 0 : !locals_[index].apart.empty();
+        resumes = HasOwnRows(index);
         if (!resumes) work = Acquire<spillable>(query, index, remaining, wake_after_lock);
         else if (!keeps_rows) work = NextApart(locals_[index]);
         if (resumes && keeps_rows ? !TakeOwnRows(index) : !work) {
@@ -1679,6 +1678,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
             ordered_waiting_ = true;
             return output_->BlockProducer();
           }
+          has_own_rows = resumes;
           return texts_ && std::exchange(texts_->output_blocked, false) ? InvokeResult::OutputBlocked : InvokeResult::Waiting;
         }
         if (keeps_rows) {
@@ -3714,6 +3714,8 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
 
   // Whether each context keeps the rows that it has taken from a table, until it has made batches of all of them.
   bool KeepsRows() const { return texts_ && !texts_->own.empty(); }
+  // Whether the context has taken rows that nobody else can take on. Called with mutex_ held, before the input has ended.
+  bool HasOwnRows(size_t index) const { return KeepsRows() ? texts_->own[index].count > 0 : !locals_[index].apart.empty(); }
 
   // How many of the next rows of a table an aggregate takes. Called with mutex_ held.
   uint64_t RowsInShare(size_t index, const Batch& input, uint64_t begin, uint64_t count) {
