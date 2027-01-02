@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // An ordered scan splits row groups that are too large for one context to read ahead, but only while no other
-// query works. Where there are fewer row groups than contexts, it always splits them.
+// query works. Where whole row groups would leave contexts without work, it splits them as well.
 #include "array_fixture.h"
 #include "check.h"
 #include "parquet/file.h"
@@ -133,7 +133,7 @@ void PartsWithAFilter(const std::string& path, const std::vector<Cell>& values, 
   const auto few = Stages(path, kGroupBytes / 5, at_most(200));
   CHECK(few.values == passing(200) && few.parts < 3 * kGroups);
   // One context can hold a row group.
-  CHECK(Stages(path, kGroupBytes, at_most(100'003)).parts == 0);
+  CHECK(Stages(path, kGroupBytes, at_most(100'003), 3).parts == 0);
   // Also behind twelve of these, a larger one is divided. Some rows of each page pass, so the page index rules out nothing.
   auto runtime = MakeTestRuntime({1, 1, 2 * kLimit});
   Session session(runtime, kLimit);
@@ -298,7 +298,24 @@ void NobodyTakesRowsBehindALimit(const std::string& path) {
   query->Wait();
   CHECK(rows == 3 * kGroupRows);
 }
+
+// Six row groups are two rounds for four contexts, and in the second one two of them would have no work. With two parts of each, all have
+// three. Each part repeats the page at its boundary and the dictionaries, so only as many are made as pay for that.
+void ContextsEndTogether(const std::string& path, const std::vector<Cell>& values, const std::string& one_page, const std::string& five,
+                         const std::vector<Cell>& five_values) {
+  constexpr uint64_t ahead = kGroups * kGroupBytes;  // No context has to read less for its memory.
+  for (const auto& [contexts, parts] : {std::pair<size_t, int64_t>{2, 0}, {3, 0}, {4, 2 * kGroups}, {5, 5 * kGroups}, {6, 0}, {8, 4 * kGroups}}) {
+    const auto [read, found] = Read(path, ahead, 1, Other::None, contexts);
+    CHECK(read == values && found == parts);
+  }
+  CHECK(Read(one_page, ahead, 1, Other::None, 4).parts == 0);
+  const auto dictionaries = Read(five, ahead, 1, Other::None, 4);
+  CHECK(dictionaries.values == five_values && dictionaries.parts == 0);
+  // While another query has work, each context takes a whole row group. And a part has no fewer rows than `range_rows`.
+  CHECK(Read(path, ahead, 1, Other::Waits, 4).parts == 0);
+  CHECK(Read(path, ahead, 1, Other::None, 4, kGroupRows).parts == 0);
 }
+}  // namespace
 
 int main() {
   const auto dir = MakeTestDirectory("quixote-row-group-parts");
@@ -339,7 +356,7 @@ int main() {
            // One of two values has eight pages in each row group, and a part needs three of them.
            Case{kGroupBytes / 5, 1, Other::None, 3 * kGroups, two},
            Case{kGroupBytes / 5, 1, Other::None, 0, five},
-           Case{kGroupBytes, 1, Other::None, 0, path},  // One context can hold a row group.
+           Case{kGroupBytes, 1, Other::None, 0, path, 3},  // One context can hold a row group.
            Case{kGroupBytes - 1, 1, Other::None, 2 * kGroups, path},
            Case{kGroupBytes / 5, 1, Other::None, 5 * kGroups, path},
            Case{1, 1, Other::None, 10 * kGroups, path},  // Not below 10 rows.
@@ -394,6 +411,7 @@ int main() {
   CHECK(PartsOfUnion(one_group, kGroupBytes, false, nested) == 4 * 4);
   CHECK(PartsOfUnion(one_group, kGroupBytes, true, nested) == 4 * 6);
   PartsWithAFilter(path, values, small, large);
+  ContextsEndTogether(path, values, one_page, five, five_values);
   PartsShareReads(path, kGroups);
   PartsShareReads(one_group, 1);
   ALateFilterLeavesOutEachPart(one_group);

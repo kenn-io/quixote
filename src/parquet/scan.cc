@@ -2819,6 +2819,29 @@ std::span<const uint64_t> State::PositionsIn(const RowGroup& group, int64_t begi
   return {first, std::ranges::lower_bound(first, all.end(), group.ordinal + end)};
 }
 
+// How many parts a row group has if one with the `most` rows has so many, all of about the same size.
+static uint64_t PartsOfSize(int64_t rows, int64_t most, uint64_t parts) {
+  return std::max<uint64_t>(1, (static_cast<uint64_t>(rows) * parts + static_cast<uint64_t>(most) - 1) / static_cast<uint64_t>(most));
+}
+
+// Into how many parts a row group with the `most` rows goes, and the others into parts of that size, so that contexts which take one part
+// after the other end at about the same time. With whole row groups, ten of them take two rounds with eight contexts, and in the second one six
+// contexts have nothing to do. Each further part repeats the share `again` of the work of a row group. `usual` is the number otherwise, and it
+// stays if another one saves less than a seventh of the time.
+static uint64_t EvenParts(std::span<const int64_t> rows, int64_t most, size_t contexts, double again, uint64_t usual) {
+  const auto time = [&](uint64_t parts) {
+    uint64_t all = 0;
+    for (const auto of_group : rows) all += PartsOfSize(of_group, most, parts);
+    const auto rounds = (all + contexts - 1) / contexts;
+    return static_cast<double>(rounds) / static_cast<double>(parts) * (1 + static_cast<double>(parts - 1) * again);
+  };
+  auto best = usual;
+  auto least = 0.85 * time(usual);
+  for (auto parts = usual + 1; parts <= 4 * usual + 12; ++parts)
+    if (const auto now = time(parts); now < least) best = parts, least = now;
+  return best;
+}
+
 void State::PlanRanges(size_t contexts, std::span<const ScanKeyFilter> keys, const ScanProjection& projection) {
   const auto part_bytes = projection.part_bytes;
   // A fetch reads few rows, and more readers than this only get in each other's way.
@@ -2864,7 +2887,9 @@ void State::PlanRanges(size_t contexts, std::span<const ScanKeyFilter> keys, con
     parts_ahead_ = true;
     split_all([&](const RowGroup& group) { return group.ordinal < end_row_ && survives(group); }, parts_of);
   };
-  if (groups.size() > contexts / 2 && !filters && !plan_.positions) return split_ahead([](const RowGroup&) { return true; });
+  // With more row groups than this for each context, the last ones make little difference.
+  const size_t few = plan_.positions || contexts <= 2 ? contexts / 2 : 4 * contexts;
+  if (groups.size() > few && !filters && !plan_.positions) return split_ahead([](const RowGroup&) { return true; });
   GroupStats stats;
   auto survives = [&](const RowGroup& group) {
     const auto& layout = plan_.Layout(group);
@@ -2873,12 +2898,30 @@ void State::PlanRanges(size_t contexts, std::span<const ScanKeyFilter> keys, con
            MayMatch(layout, group, selected_, predicates_, &stats) && MatchesKeys(layout, group, selected_, keys) &&
            HasSummary(group, stats) != Known::Yes;
   };
-  // Share the groups out only when every survivor can get at least two readers. Keep the
-  // original tickets for pruned groups so they still advance source order.
-  size_t survivors = 0;
-  for (const auto& group : groups)
-    if (survives(group) && ++survivors > contexts / 2) return split_ahead(survives);
+  // Keep the original tickets for pruned groups so they still advance source order.
+  std::pmr::vector<int64_t> surviving(&resource_);
+  const RowGroup* largest = nullptr;
+  for (const auto& group : groups) {
+    if (!survives(group)) continue;
+    if (surviving.size() == few) return split_ahead(survives);
+    surviving.push_back(group.rows);
+    if (!largest || group.rows > largest->rows) largest = &group;
+  }
+  const auto survivors = surviving.size();
   if (!survivors) return;
+  const auto usual = std::max<uint64_t>(1, contexts / survivors);
+  auto even = usual;
+  // Behind a limit, more readers would read rows that nobody needs.
+  if (contexts > 2 && !plan_.positions && end_row_ == UINT64_MAX && wanted_rows_ == UINT64_MAX) {
+    // Two contexts decompress the page at a boundary, and each decodes the dictionaries anew. Both count twice: when they counted once or not at
+    // all, text columns took up to a third more CPU time for nothing, and files with large dictionaries up to eight times as long.
+    const auto paging = plan_.PagingOf(*largest, selected_);
+    const auto again = 2 / static_cast<double>(paging.pages) + 2 * static_cast<double>(paging.dictionaries) / static_cast<double>(std::max<uint64_t>(paging.stored, 1));
+    even = EvenParts(surviving, largest->rows, contexts, again, usual);
+  }
+  if (survivors > contexts / 2 && even == usual) return split_ahead(survives);
+  // While other queries have work, each context takes the rest of its row group.
+  parts_ahead_ = survivors > contexts / 2;
   // Whether the rows that pass may all lie in one place. That is so if a condition chooses by a column with long runs of equal values, as in
   // a file that is sorted by it. Of parts with equally many rows, most have next to nothing to do then, and the others decide how long it
   // takes.
@@ -2905,14 +2948,16 @@ void State::PlanRanges(size_t contexts, std::span<const ScanKeyFilter> keys, con
   };
   const auto shared_bytes = plan_.SharedPartBytes(budget_->state()->limit, contexts);
   split_all(survives, [&](const RowGroup& group, bool located) {
-    uint64_t most = contexts / survivors;
+    uint64_t most = even == usual ? usual : PartsOfSize(group.rows, largest->rows, even);
+    // To walk to the pages of a part takes a read for each header if the file is not in memory. That is for contexts with nothing else to do.
+    if (parts_ahead_ && !group.indexed && !located) most = 1;
     // Contexts that are done early take further parts. But two of them decompress each page at a boundary, as for PartsAhead. That is up to
     // a fifth more CPU time. With a boundary for eight pages it was less, but one query lost more than half of what it gains. With one or
     // two contexts there is next to nothing to share out, and the parts took up to 13 % longer.
     if (contexts > 2 && in_one_place(group)) most = std::clamp(1 + plan_.PagingOf(group, selected_).pages / 3, most, 3 * most);
     const auto count = std::min(plan_.PartsShared(group, selected_, shared_bytes, located), most);
     // A context that has read as far ahead as it may waits for those before it. So a part must not be longer than that.
-    return part_bytes && !projection.keeps_rows ? std::max(count, parts_of(group, located)) : count;
+    return part_bytes && (parts_ahead_ || !projection.keeps_rows) ? std::max(count, parts_of(group, located)) : count;
   });
 }
 
