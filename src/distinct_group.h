@@ -355,6 +355,9 @@ class DistinctState {
   // About how many these are, within a few percent. That looks at all rows, unless `stop()`. With `rough` it looks at one block of 16
   // and says how many there can be: the other blocks have as many at most, one like the other. Another call repeats the answer.
   uint64_t GroupCount(bool rough, const std::function<bool()>& stop);
+  // Which part of the tuples in WorkToFinish are different ones. The contexts do not know of each other's, so the same can be there once for each.
+  // It looks at some thousand of them. One if nobody can tell, as with several keys.
+  double DifferentShare() const;
   void StopAsking() {
     asks_ = false;
     for (auto& op : operands_) if (op.parts) op.parts->AskForRoom(nullptr);

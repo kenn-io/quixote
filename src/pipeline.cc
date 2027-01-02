@@ -1248,8 +1248,9 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
   }
 
   // How many different values `all` rows have, if `read` of them had so many `different` ones, and each row takes one of the values at random. The
-  // repeats so far tell how many values there are. Without any, each row has one of its own. If some values are more frequent than others, there
-  // can be more, but then most of the rows are of the frequent ones.
+  // repeats so far tell how many values there are. Without any, each row has one of its own. It can be too few: if most rows have one of a few
+  // values and the others one of their own, or if the input is in order. Then a file is divided and written once more, which costs far less than
+  // many files with small pieces.
   static double ExpectedDifferent(double different, double read, double all) {
     all = std::max(all, read);
     const auto share = different / read;
@@ -1270,7 +1271,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     const auto tuples = static_cast<double>(distinct_->WorkToFinish().tuples);
     const auto read = static_cast<double>(std::accumulate(spill.grouped_rows.begin(), spill.grouped_rows.end(), uint64_t{0}));
     if (tuples < 1 || read < 1 || !input_rows_known_) return;
-    const auto expected = ExpectedDifferent(tuples / static_cast<double>(distinct_->num_operands()), read, static_cast<double>(input_rows_));
+    const auto expected = ExpectedDifferent(distinct_->DifferentShare() * tuples / static_cast<double>(distinct_->num_operands()), read, static_cast<double>(input_rows_));
     // A number has 24 bytes there with its slots, and a pair about as much, or twice that in a table that has just doubled. With texts
     // it is what they take now.
     const auto bytes = has_variable_groups_ ? static_cast<double>(spill.memory.size()) / tuples : 48.0;

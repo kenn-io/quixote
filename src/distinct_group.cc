@@ -2170,6 +2170,43 @@ uint64_t DistinctState::GroupCount(bool rough, const std::function<bool()>& stop
   return groups * each;
 }
 
+double DistinctState::DifferentShare() const {
+  double sum = 0;
+  for (size_t d = 0; d < operands_.size(); ++d) {
+    const auto& op = operands_[d];
+    if (!op.layout.kind) {
+      sum += 1;
+      continue;
+    }
+    uint64_t all = op.parts ? op.parts->RowCount() : 0;
+    for (const auto& w : workers_) if (const auto& local = w.ops[d].local) all += local->size();
+    // Equal tuples have equal hashes. So all of them are among those that count here, or none is.
+    constexpr uint64_t kMost = 4096;
+    const auto bits = std::bit_width(all / kMost);
+    std::vector<uint64_t> some;
+    const auto add = [&](uint64_t hash) {
+      hash = MixDistinctHash64(hash);
+      if (!bits || !(hash >> (64 - bits))) some.push_back(hash);
+    };
+    const auto pair = [](int64_t key, int64_t value) { return MixDistinctHash64(static_cast<uint64_t>(key)) * 3 + static_cast<uint64_t>(value); };
+    const auto kind = *op.layout.kind;
+    for (const auto& w : workers_)
+      if (const auto& local = w.ops[d].local)
+        for (size_t i = 0; i < local->size(); ++i)
+          add(kind == DistinctParts::Kind::Text ? local->strings().HashOf(i) : kind == DistinctParts::Kind::Pair ? pair(local->KeyAt(2 * i), local->KeyAt(2 * i + 1)) : static_cast<uint64_t>(local->KeyAt(i)));
+    if (op.parts)
+      op.parts->EachRow([&](const DistinctParts::Rows& rows) {
+        for (size_t i = 0; i < rows.count; ++i)
+          add(kind == DistinctParts::Kind::Text ? rows.texts()[i].hash : kind == DistinctParts::Kind::Pair ? pair(rows.words[2 * i], rows.words[2 * i + 1]) : static_cast<uint64_t>(rows.words[i]));
+      });
+    std::ranges::sort(some);
+    const auto count = some.size();
+    some.erase(std::ranges::unique(some).begin(), some.end());
+    sum += count ? static_cast<double>(some.size()) / static_cast<double>(count) : 1;
+  }
+  return sum / static_cast<double>(operands_.size());
+}
+
 std::optional<Batch> DistinctState::PopSpillKeyFrame(size_t d, const Schema& frame_schema,
                                                      size_t max_rows, size_t max_bytes) {
   // Limit queued input as well as output. Many chunks can collapse to
