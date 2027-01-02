@@ -432,6 +432,17 @@ there. That copies no pair, which matters if the keys are long texts. Then the c
 are added up. A key can become frequent at any time, so this does not rely on the sample.
 Without memory for the counts, the pairs go on to the second step, which then counts them.
 
+If the keys choose and only the keys with the most different `x` are wanted, as in
+`ORDER BY count(DISTINCT x) DESC LIMIT 10`, the rows wait until the input ends if there is
+memory for them. A key cannot have more values than rows. So each partition first counts the
+rows of each key, and makes groups only for those with the most
+(`RadixGroupState::GroupTheBestPrefixes`). That gives it ten keys and the number of values of
+each. Another key can only win if it has more rows than the last of the ten has values. Those
+that do have their turn in a second round, and nobody else can win then. With a second sort
+key, as many rows are enough. The best of one partition spare the others work, too. Where
+every key has as many rows, a partition sees that from the counts and makes all groups. A key
+with very many rows ends the waiting, so that its partition can become crowded.
+
 With two or three different arguments of `count(DISTINCT)`, each gets a grouping of its own
 in two steps, and an inner join by the keys puts them together (`distinct_join.h`). All
 other aggregates are in the first grouping. Every grouping has every group, because none
