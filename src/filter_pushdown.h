@@ -24,6 +24,9 @@ WaitingConditions BesideRow(const JoinPlan& join, const BoundPlan& above, const 
 // The conditions from further up that say something about a right row of a join alone. The right side can start after their values are
 // known, too.
 WaitingConditions OnRightRows(const JoinPlan& join, const BoundPlan& above, const WaitingConditions& later);
+// Adds what the conditions on the left rows of a window join or an as-of join say about the keys of its right rows, such as
+// k < 5 on both sides. The scan there tests it if that drops many rows. An ordinary join gives its keys to the scan on the left instead.
+void AddRightKeys(const JoinPlan& join, WaitingConditions& conditions);
 // Whether these conditions drop enough of the rows that pass the `own` ones of a stage, so that it saves time to test them in the stage
 // and not only later.
 bool DropsMany(const Input& input, const std::vector<std::shared_ptr<const BoundExpr>>& own, const std::vector<std::shared_ptr<const BoundExpr>>& conditions);

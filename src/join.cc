@@ -1765,9 +1765,9 @@ class BuildStore {
 
   // Whether an exact bitmap of the build keys can settle the join in the probe
   // scan, with no index and nothing of the build side in the output.
-  bool MaySettleInScan(const JoinFilters* filters) const {
-    if (!filters || filters->probe_gate || !plan_.left.input->scan || plan_.filter ||
-        !integer_.enabled || plan_.right_keys.size() != 1) return false;
+  bool MaySettleInScan(const JoinFilters* filters) const { return filters && !filters->probe_gate && ScanMaySettle(); }
+  bool ScanMaySettle() const {
+    if (!plan_.left.input->scan || plan_.filter || !integer_.enabled || plan_.right_keys.size() != 1) return false;
     if (plan_.type == JoinType::LeftSemi) return true;
     return plan_.type == JoinType::Inner && (plan_.schema.fields.empty() || (!plan_.output_columns.empty() &&
         plan_.output_columns.back() < plan_.left.plan->schema.fields.size()));
@@ -5321,8 +5321,7 @@ class JoinState {
     RebuildOutputSizing();
     if (!resource_->ledger()->spill && !LeftOnly(plan.type) && plan.right_keys.size() == 1 &&
         IntegerKey(plan.right.plan->schema.fields[plan.right_keys.front()].type) &&
-        (RightOnly(plan.type) || plan.schema.fields.empty() || plan.output_columns.empty() ||
-         plan.output_columns.back() >= plan.left.plan->schema.fields.size()))
+        (plan.schema.fields.empty() || !store_->ScanMaySettle()))
       sequence_.emplace();
   }
 
@@ -7034,7 +7033,8 @@ std::shared_ptr<const JoinPlan> BindJoin(JoinChild left, JoinChild right,
     auto x = KeyIndex(a, left_keys[i]), y = KeyIndex(b, right_keys[i]);
     if (a.fields[x].type.is_nested()) throw EngineError(ErrorCode::Type, "nested join keys are unsupported");
     if (a.fields[x].type != b.fields[y].type)
-      throw EngineError(ErrorCode::Invalid, "join key types must match");
+      throw EngineError(ErrorCode::Invalid, "join key types must match: " + left_keys[i] + " is " + a.fields[x].type.ToString() + " on the left, and " +
+          right_keys[i] + " is " + b.fields[y].type.ToString() + " on the right. Cast one of them");
     plan->left_keys.push_back(x);
     plan->right_keys.push_back(y);
   }

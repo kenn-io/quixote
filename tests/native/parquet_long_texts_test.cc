@@ -3,6 +3,7 @@
 // here needs more than the limit if all of its rows are taken at once, which one thread alone would do. All threads together have an
 // eighth of the limit in the making, beside a page and a dictionary for each.
 #include <algorithm>
+#include <atomic>
 #include <functional>
 #include <numeric>
 #include <optional>
@@ -10,6 +11,7 @@
 #include <utility>
 #include <vector>
 
+#include "parquet/column.h"
 #include "parquet_pages.h"
 #include "quixote/sql.h"
 #include "run_test.h"
@@ -314,6 +316,22 @@ void PagesOfTextsThatNoKeyNeeds() {
       CHECK(Engine(1).Stream("SELECT k, s FROM t WHERE " + condition + " ORDER BY k LIMIT 5", {file}, limit).rows == want);
 }
 
+// A step that takes few rows looks at the lengths of few texts, and not at those of all rows that are left in the page. Otherwise a
+// query with little memory spends most of its time on that. To find its rows, a step looks at 1, 2, 4 and so on of them, up to the
+// first number that is too large.
+void SmallStepsLookAtFewTexts(Coding coding) {
+  constexpr size_t rows = 65536;
+  const auto text = [](size_t i) { return Letters(i, 20 + i * 7919 % 160); };
+  const auto file = Make(text, rows, {.page_rows = 8192, .text_sizes = true}, coding);
+  std::atomic<uint64_t> looks{0};
+  quixote::detail::parquet_scan::TextLengthsRead() = &looks;
+  const auto got = Engine(8).Stream("SELECT i, s FROM t", {file}, 6 * M);
+  quixote::detail::parquet_scan::TextLengthsRead() = nullptr;
+  CHECK(got.rows.size() == rows && got.batches.size() > 50);
+  for (size_t i = 0; i < rows; ++i) CHECK(got.rows[i] == std::to_string(i) + "|" + text(i));
+  CHECK(looks >= rows && looks < 5 * rows);
+}
+
 // --- Everything else. ---
 
 void OtherBatchesStayWhole() {
@@ -353,5 +371,6 @@ int main() {
   RUN(RowsThatAFilterHasDropped());
   RUN(AFilterWithoutTexts());
   RUN(PagesOfTextsThatNoKeyNeeds());
+  for (const auto coding : {Coding::Dictionary, Coding::Plain, Coding::DeltaLength, Coding::DeltaBytes}) RUN(SmallStepsLookAtFewTexts(coding));
   RUN(OtherBatchesStayWhole());
 }
