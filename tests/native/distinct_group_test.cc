@@ -207,7 +207,7 @@ void PartitionsFitTheCache() {
 }
 
 // The number of different texts, once all rows have come.
-uint64_t FinishCount(DistinctState& state, size_t contexts, const BoundPlan& plan) {
+std::vector<Accumulator> FinishCounts(DistinctState& state, size_t contexts, const BoundPlan& plan) {
   for (size_t context = 0; context < contexts; ++context)
     while (!state.FinishWorkerFlush(context)) {}
   state.PrepareFinalTasks();
@@ -219,8 +219,10 @@ uint64_t FinishCount(DistinctState& state, size_t contexts, const BoundPlan& pla
     while (!state.RunFinalStep(0, nullptr, counts, decimals)) {}
     claim = SIZE_MAX;
   }
-  return static_cast<uint64_t>(counts[0].count);
+  return counts;
 }
+
+uint64_t FinishCount(DistinctState& state, size_t contexts, const BoundPlan& plan) { return static_cast<uint64_t>(FinishCounts(state, contexts, plan)[0].count); }
 
 // A context leaves out short texts that it has passed on before. Here are all lengths up to some that are too long for that, texts that differ only
 // in zeros at their end, rows without a text, and rows that a filter leaves out. With 700 texts the small table has collisions, and with 20,000 no
@@ -311,7 +313,7 @@ void CountsRememberEntries(size_t counts, uint64_t least, uint64_t most) {
   state.IngestBatch(0, scratch, input, 0, rows, {});
   CHECK(budget->state()->Used() >= least && budget->state()->Used() < most);
   state.DivideTexts();
-  CHECK(FinishCount(state, 2, *plan) == 500);
+  for (const auto& count : FinishCounts(state, 2, *plan)) CHECK(count.count == 500);
 }
 
 // A context goes on with a set of its own as long as most texts come again there and the set does not get too large. Else the texts go to

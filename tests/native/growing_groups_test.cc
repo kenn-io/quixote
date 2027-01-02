@@ -439,6 +439,28 @@ void ColumnsOfTextsSayWhatTheyTakeNext() {
         CHECK(steps);
       }
   }
+  // The order of the columns does not matter. Here one has blocks of 1 MiB so far, and the other one small ones.
+  const auto texts = session.Sql("SELECT repeat('x', 900) || (1000000000 + i) AS u, 'w' || i AS w FROM range(6000) t(i)").Collect();
+  std::vector<uint64_t> asked;
+  DistinctState::OwnTextBytes() = 0;
+  for (const auto& [first, second] : {std::pair{0, 1}, std::pair{1, 0}}) {
+    const Schema schema{{{"a", Type::Utf8, false, {}}, {"b", Type::Utf8, false, {}}}, {}};
+    std::shared_ptr<const BoundPlan> plan = std::make_shared<BoundPlan>(BindGroupBy(BindInput(schema), {}, {Col("a").CountDistinct(), Col("b").CountDistinct()}));
+    while (plan && !DistinctState::HasDistinct(*plan)) plan = plan->upstream;
+    const auto storage = DistinctStoragePlan(plan);
+    const auto operands = DistinctOperands(*plan, *storage);
+    const auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), uint64_t{1} << 30);
+    std::pmr::unsynchronized_pool_resource pool;
+    DistinctState state(&pool, budget, *plan, operands, 2);
+    KernelScratch scratch(&pool);
+    for (const auto& batch : texts.batches()) {
+      const std::array<Column, 2> columns{Columns(batch)[first], Columns(batch)[second]};
+      state.IngestBatch(0, scratch, columns, 0, batch.num_rows(), {});
+    }
+    CHECK(state.NumPartitions(0) && state.NumPartitions(1));
+    asked.push_back(state.OwnGrowthBytes(0, 500, 500'000));
+  }
+  CHECK(asked[0] == asked[1]);
   DistinctState::SmallSetRows() = 8192;
   DistinctState::OwnTextBytes() = 16 << 20;
 }

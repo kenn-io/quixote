@@ -1945,7 +1945,7 @@ std::optional<GrowthRoom::Taken> DistinctState::MakeRoom(size_t d, size_t p, siz
 }
 
 uint64_t DistinctState::OwnGrowthBytes(size_t worker, size_t rows, uint64_t text_bytes) const {
-  uint64_t bytes = 0, of_texts = 0;
+  uint64_t bytes = 0, of_texts = 0, blocks = 0, least_block = UINT64_MAX;
   for (size_t d = 0; d < operands_.size(); ++d) {
     const auto& op = operands_[d];
     const auto& own = workers_[worker].ops[d];
@@ -1956,10 +1956,14 @@ uint64_t DistinctState::OwnGrowthBytes(size_t worker, size_t rows, uint64_t text
         if (parts) return op.parts->GrowthBytes(worker, rows + (own.local ? own.local->size() : 0), text + has);
         return own.local ? std::max<uint64_t>(has + own.local->size() * op.layout.row_stride, own.local->strings().GrowthBytes(rows) + own.local->strings().TextGrowthBytes(text)) : 0;
       };
-      // The texts are those of all columns together. But each column can begin another block for some of them, and `without` can have one already.
+      // The texts are those of all columns together. One of them gets most, and each other one can begin another block for a few. `without` can have
+      // one already.
       const auto without = growth(0);
-      bytes += without + (!of_texts ? 0 : parts ? op.parts->NextTextBlockBytes(worker, 1) : StringPool::kLastBlock);
+      const uint64_t block = parts ? op.parts->NextTextBlockBytes(worker, 1) : StringPool::kLastBlock;
+      bytes += without;
       of_texts = std::max(of_texts, growth(text_bytes) - without);
+      blocks += block;
+      least_block = std::min(least_block, block);
       continue;
     }
     // If another context makes partitions, all tuples move to these first.
@@ -1977,7 +1981,7 @@ uint64_t DistinctState::OwnGrowthBytes(size_t worker, size_t rows, uint64_t text
     for (const auto& chunk : own.staging) missing += chunk.rows.empty();
     bytes += moves + (missing * op.chunk_rows + rows) * op.layout.row_stride;
   }
-  return bytes + of_texts;
+  return bytes + of_texts + (blocks && text_bytes ? blocks - least_block : 0);
 }
 
 DistinctState::FinalWork DistinctState::WorkToFinish() const {
