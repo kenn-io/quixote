@@ -1113,10 +1113,11 @@ void DistinctState::IngestPlain(size_t worker, size_t d, KernelScratch& scratch,
     };
     size_t taken = 0;
     w.without_key.clear();
-    // One tile of 64, beginning with the first, tells how many rows have a value.
+    // The first tiles, and then one of 64, tell how many rows have a value. Long texts can fill the memory after some hundred rows, and what is
+    // wrong in this number looks like values that repeat.
     const auto count_values = [&](const auto& valid) {
       auto& own = w.ops[d];
-      if (own.tiles++ % 64) return;
+      if (own.tiles++ % 64 && own.counted_rows >= 4096) return;
       own.counted_rows += rows;
       for (size_t r = 0; r < rows; ++r) own.counted_values += bool(valid(chosen ? (*chosen)[r] : r));
     };
@@ -2236,6 +2237,8 @@ std::optional<DistinctState::Seen> DistinctState::SeenBy(size_t d, const std::fu
   // The first partitions are enough once they have so many rows. Until then most are in the sets of the contexts.
   constexpr uint64_t kEnough = 1 << 16, kFew = 4096;
   uint64_t rows_there = 0, tuples = op.parts ? op.parts->RowCount() : 0, rows = 0, values = 0;
+  uint64_t texts = 0, text_bytes = 0;
+  const auto note = [&](std::string_view text) { ++texts, text_bytes += text.size(); };
   size_t partitions = 0;
   while (op.parts && partitions < op.parts->partitions_with_key() && rows_there < kEnough) rows_there += op.parts->KeptRows(partitions) + op.parts->WaitingRows(partitions), ++partitions;
   if (op.parts && rows_there < kEnough) partitions = op.parts->partitions();
@@ -2250,6 +2253,7 @@ std::optional<DistinctState::Seen> DistinctState::SeenBy(size_t d, const std::fu
     const auto all = local.From(0);
     for (size_t i = 0; i < local.size(); ++i) {
       if (i % kEnough == kEnough - 1 && stop()) return {};
+      if (*op.layout.kind == Kind::Text && i % 16 == 0) note(local.GetText(static_cast<int64_t>(i)));
       hashes->Add(*op.layout.kind == Kind::Text ? local.strings().HashOf(i) : *op.layout.kind == Kind::Pair ? pair(all.ValidAt(i, 0), local.KeyAt(2 * i), local.KeyAt(2 * i + 1)) : static_cast<uint64_t>(local.KeyAt(i)));
     }
   }
@@ -2257,11 +2261,14 @@ std::optional<DistinctState::Seen> DistinctState::SeenBy(size_t d, const std::fu
   if (op.parts)
     op.parts->EachRow(partitions, [&](const DistinctParts::Rows& some) {
       if (stopped || (stopped = stop())) return;
+      if (*op.layout.kind == Kind::Text) for (size_t i = 0; i < some.count; i += 16) note(some.texts()[i].View());
       for (size_t i = 0; i < some.count; ++i)
         hashes->Add(*op.layout.kind == Kind::Text ? some.texts()[i].hash : *op.layout.kind == Kind::Pair ? pair(!some.without_key, some.words[2 * i], some.words[2 * i + 1]) : static_cast<uint64_t>(some.words[i]));
     });
   if (stopped) return {};
-  return Seen{hashes->Share() * static_cast<double>(tuples), rows && values ? static_cast<double>(values) / static_cast<double>(rows) : 1};
+  Seen seen{hashes->Share() * static_cast<double>(tuples), rows && values ? static_cast<double>(values) / static_cast<double>(rows) : 1, static_cast<double>(tuples), {}};
+  if (*op.layout.kind == Kind::Text) seen.text_bytes = texts ? static_cast<double>(text_bytes) / static_cast<double>(texts) : 0;
+  return seen;
 }
 
 std::optional<Batch> DistinctState::PopSpillKeyFrame(size_t d, const Schema& frame_schema,

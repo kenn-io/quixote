@@ -581,34 +581,28 @@ void SetsAreAddedUpAtAnyLimit() {
 }
 
 // Once values repeat, most of them are known, and new ones do not go on to come as often as at first. More files than they need make each piece
-// that is written small. Here are 20,000 texts of 200 bytes, in no order and about 20 times each, and numbers that are all different.
+// that is written small. So 16 files are enough unless something has many different values, or long ones.
 void SetsThatRepeatNeedFewFiles() {
-  Rows rows(4, false, 400'000);
-  auto& files = NumericPartitionHooks().first_set_files;
-  auto& files_of_last = NumericPartitionHooks().last_set_files;
-  const auto files_of = [&](const std::string& value, uint64_t limit) {
-    files = 0;
-    CHECK(rows.WrittenBy("SELECT count(DISTINCT " + value + "), count(*), max(v) FROM t", limit));
-    return files.load();
+  Rows many(4, false, 400'000), fewer(4, false, 100'000);
+  const auto files_of = [](Rows& rows, const std::string& sql, uint64_t limit) {
+    auto &first = NumericPartitionHooks().first_set_files, &last = NumericPartitionHooks().last_set_files;
+    first = last = 0;
+    CHECK(rows.WrittenBy(sql, limit));
+    return std::pair(first.load(), last.load());
+  };
+  const auto two_sets = [&](Rows& rows, const std::string& first, const std::string& second) {
+    return files_of(rows, "SELECT count(DISTINCT " + first + "), count(DISTINCT " + second + "), max(v) FROM t", 2 << 20);
   };
   // A value under a missing key is another pair than the same one under zero. So nothing repeats here.
-  const auto pairs = [&](const std::string& key) {
-    files = 0;
-    CHECK(rows.WrittenBy("SELECT sum(a), count(*), max(n) FROM (SELECT " + key + " AS k, count(DISTINCT v // 2) AS a, count(*) AS n FROM t GROUP BY k)", 3 << 20));
-    return files.load();
-  };
-  CHECK(pairs("CASE WHEN v % 2 = 1 THEN 0 END") >= pairs("v % 2"));
-  // A missing value is no repeat. And each of two sets has the files that it needs.
-  const auto two_sets = [&](const std::string& first, const std::string& second) {
-    files = files_of_last = 0;
-    CHECK(rows.WrittenBy("SELECT count(DISTINCT " + first + "), count(DISTINCT " + second + "), max(v) FROM t", 2 << 20));
-    return std::pair(files.load(), files_of_last.load());
-  };
-  CHECK(files_of("CASE WHEN v % 4 > 0 THEN u END", 2 << 20) > 16);
-  const auto large_first = two_sets("u", "v % 3"), large_last = two_sets("v % 3", "u");
+  CHECK(files_of(many, "SELECT sum(a), count(*), max(n) FROM (SELECT CASE WHEN v % 2 = 1 THEN 0 END AS k, count(DISTINCT v // 2) AS a, count(*) AS n FROM t GROUP BY k)", 3 << 20).first > 16);
+  // Each of two sets has the files that it needs. A missing value is no repeat.
+  const auto large_first = two_sets(many, "u", "v % 3"), large_last = two_sets(many, "v % 3", "CASE WHEN v % 4 > 0 THEN u END");
   CHECK(large_first.first > 16 && large_first.second == 16 && large_last.first == 16 && large_last.second > 16);
-  const auto few = files_of("repeat('x', 200) || u * u % 1000003 % 20000", 8 << 20), many = files_of("u", 2 << 20);
-  if (few != 16 || many <= 16) throw std::runtime_error(std::to_string(few) + " files for texts that repeat, and " + std::to_string(many) + " for numbers that do not");
+  // Here are 5,000 texts of 200 bytes, in no order and 20 times each.
+  CHECK(files_of(fewer, "SELECT count(DISTINCT repeat('x', 200) || u * u % 1000003 % 5000), count(*), max(v) FROM t", 2 << 20).first == 16);
+  // Long texts need more files, but they do not make the numbers in the other set any larger.
+  const auto texts_first = two_sets(fewer, "CASE WHEN v % 16 = 0 THEN repeat('x', 3000) || v END", "u");
+  if (texts_first.first <= 16 || texts_first.second != 16) throw std::runtime_error(std::to_string(texts_first.first) + " files for the long texts, and " + std::to_string(texts_first.second) + " for the numbers");
 }
 
 // The same where nobody reads the number of rows. Then the set is all that knows the groups until the input ends.

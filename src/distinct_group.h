@@ -359,6 +359,8 @@ class DistinctState {
   struct Seen {
     double different = 0;   // tuples. The contexts do not know of each other's, so the same can be there once for each, and counts once here.
     double with_value = 1;  // The part of the rows that had a value. The others are in no set.
+    double tuples = 0;      // All of them.
+    std::optional<double> text_bytes;  // Of one text, if these are texts.
   };
   // It counts some thousand of the tuples. Nothing if nobody can tell, as with several keys, or if `stop()`.
   std::optional<Seen> SeenBy(size_t d, const std::function<bool()>& stop) const;

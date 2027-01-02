@@ -1272,13 +1272,22 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     const auto read = static_cast<double>(std::accumulate(spill.grouped_rows.begin(), spill.grouped_rows.end(), uint64_t{0}));
     if (tuples < 1 || read < 1 || !input_rows_known_) return;
     const auto all = std::max(read, static_cast<double>(input_rows_));
-    // A number has 24 bytes there with its slots, and a pair about as much, or twice that in a table that has just doubled. With texts
-    // it is what they take now.
-    const auto bytes = has_variable_groups_ ? static_cast<double>(spill.memory.size()) / tuples : 48.0;
+    // A number has 24 bytes there with its slots, and a pair about as much, or twice that in a table that has just doubled. Texts take what the
+    // numbers leave of the memory in use, and long ones more of it than short ones. If nobody can tell which is which, all take as much.
+    constexpr double kNumber = 48, kBesideText = 32;
+    const auto memory = static_cast<double>(spill.memory.size()), average = has_variable_groups_ ? memory / tuples : kNumber;
     const auto room = static_cast<double>(budget_->state()->limit) / (has_variable_groups_ ? 4 : 3);  // See DistinctMemoryPressure.
     try {
+      std::vector<std::optional<DistinctState::Seen>> all_seen;
+      double numbers = 0, texts = 0;
       for (size_t d = 0; d < spill.distinct_files.size(); ++d) {
-        const auto seen = distinct_->SeenBy(d, [&] { return query.IsTerminal(); });
+        const auto& seen = all_seen.emplace_back(distinct_->SeenBy(d, [&] { return query.IsTerminal(); }));
+        if (seen) (seen->text_bytes ? texts : numbers) += seen->tuples * (seen->text_bytes ? kBesideText + *seen->text_bytes : kNumber);
+      }
+      const auto grown = texts > 0 ? std::max(1.0, (memory - numbers) / texts) : 1.0;
+      for (size_t d = 0; d < spill.distinct_files.size(); ++d) {
+        const auto& seen = all_seen[d];
+        const auto bytes = !seen ? average : seen->text_bytes ? (kBesideText + *seen->text_bytes) * grown : kNumber;
         const auto expected = seen ? ExpectedDifferent(seen->different, read * seen->with_value, all * seen->with_value)
                                    : tuples / static_cast<double>(distinct_->num_operands()) * all / read;
         const auto files = std::min<uint64_t>(static_cast<uint64_t>(std::min(1.05 * expected * bytes / room, 1e9)) + 1,
