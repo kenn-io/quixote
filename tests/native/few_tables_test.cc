@@ -266,6 +266,36 @@ void FewRepeatsSayNothing() {
   }
 }
 
+// Nine of ten rows have the same key, as if it was missing there. So most rows have a group already after a few steps, but of the other
+// keys most are still to come.
+void AFrequentKeyHidesTheOthers() {
+  const auto usual = ReadAheadSettings().step_rows.exchange(2000);
+  Session maker(MakeTestRuntime({2, 1, uint64_t{1} << 30}), 512 << 20);
+  const auto rows = InBatchesOf(2000, maker.Sql("SELECT CASE WHEN x % 10 > 0 THEN 0 ELSE x // 10 % 1201 * 1000003 END AS k, v FROM (SELECT (range * range + 7 * range) * 7919 % 1000003 AS x, range AS v FROM range(160000)) AS q").Collect());
+  const auto fits = [&](size_t contexts, uint64_t limit, uint64_t seed, bool source) {
+    const auto [runtime, order] = ChosenOrder::Make({contexts, 1, uint64_t{1} << 30}, ChosenOrder::Calls::AreSteps);
+    order->Seed(seed);
+    Session session(runtime, limit);
+    if (source) session.RegisterQuery("rows", session.FromSource(std::make_shared<BatchesSource>(rows)));
+    else session.RegisterTable("rows", rows);
+    auto query = QueryAccess::StartCollect(session.Sql("SELECT count(*) AS n, sum(s)::BIGINT AS s FROM (SELECT k, sum(v) AS s FROM rows GROUP BY k) AS q"), {});
+    order->RunAll();
+    bool fits = true;
+    try { CHECK(First(query.Finish()) == "1201 | 12799920000"); } catch (const EngineError& error) { CHECK(error.code() == ErrorCode::ResourceLimit); fits = false; }
+    order->RunAll();
+    return fits;
+  };
+  for (const bool source : {false, true}) {
+    uint64_t least = 64 << 10;
+    while (!fits(1, least, 0, source)) least += least / 8;
+    for (const double more : {1.5, 2.0, 3.0})
+      for (uint64_t seed = 0; seed < 4; ++seed)
+        if (const auto limit = static_cast<uint64_t>(more * static_cast<double>(least)) + (128 << 10); !fits(16, limit, seed, source))
+          throw std::runtime_error(std::string(source ? "source" : "table") + ": 16 contexts need more than " + std::to_string(limit >> 10) + " KiB, and one needs " + std::to_string(least >> 10));
+  }
+  ReadAheadSettings().step_rows = usual;
+}
+
 // With enough groups all contexts merge the tables together. Each divides its own first, so those without one have to come as well. Here
 // some still wait when the last rows have been read.
 void AllComeToTheMerge() {
@@ -353,6 +383,7 @@ int main() try {
 #endif
   RUN(NewKeysAfterTheDiskAreNoRepeats());
   RUN(FewRepeatsSayNothing());
+  RUN(AFrequentKeyHidesTheOthers());
   RUN(AllComeToTheMerge());
   RUN(AnEndWhileSomeWait());
 #ifdef QUIXOTE_TEST_PARQUET

@@ -1273,39 +1273,65 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     --grouping_;
     return true;
   }
-  // After a step of a context that had so many rows: how many keys there are, going by how many rows had a group already.
+  // After a step of a context that had so many rows. If all keys are about equally frequent, the rows that had a group already tell how many
+  // keys there are. But often one key has most rows, and then the others look as if there were few of them. So that counts only if it has
+  // foretold the groups of twice as many rows. And a few repeats can be a matter of luck.
   void ExpectTable(size_t index, uint64_t rows) {
     auto& group = groups_[index];
+    if (!rows || !group.state || !group.state->size()) return;
+    constexpr uint64_t kFewRows = 1024, kFewRepeats = 16;
+    const uint64_t groups = group.state->size();
     group.grouped_rows += rows;
-    if (!group.state || !group.state->size()) return;
-    const auto groups = static_cast<double>(group.state->size());
-    // How many keys there are follows from how many rows had a group already. If these are few, it can be a matter of luck, and they can
-    // be twice as many as it seems. More tables would stay, so a few repeats say nothing.
-    const auto again = std::max(0.0, static_cast<double>(group.grouped_rows) - groups);
-    group.keys = again < 16 ? std::numeric_limits<double>::infinity() : ExpectedKeys(groups, groups + again) * (1 + 2 / std::sqrt(again));
-    group.table_groups = group.state->size();
+    group.new_share = std::min(1.0, static_cast<double>(groups - std::min(groups, group.table_groups) + 1) / static_cast<double>(rows));
+    if (group.grouped_rows >= 2 * group.half_rows) {
+      const auto expected = ExpectedGroups(static_cast<double>(group.half_groups), static_cast<double>(group.half_rows), static_cast<double>(group.grouped_rows));
+      group.as_expected = group.half_rows && static_cast<double>(groups) <= expected * 17 / 16;
+      group.half_rows = group.grouped_rows;
+      group.half_groups = groups;
+    }
+    const auto again = group.grouped_rows - std::min(groups, group.grouped_rows);
+    group.keys = group.as_expected && group.grouped_rows >= kFewRows && again >= kFewRepeats
+        ? ExpectedKeys(static_cast<double>(groups), static_cast<double>(groups + again)) * (1 + 2 / std::sqrt(static_cast<double>(again)))
+        : std::numeric_limits<double>::infinity();
+    group.table_groups = groups;
     group.table_bytes = group.state->FilledBytes();
   }
-  // Whether so many contexts can each have a table, if they share the rows that are left. If each key comes once, more tables take no
-  // more than one. If all keys come often, each table has all of them.
-  bool TablesFit(size_t tables) const {
+  // How many groups a table gets at most, if so many contexts share the rows that are left. If each key comes once, each has a part of
+  // the groups. If all keys come often, each has all of them.
+  double GroupsInEach(size_t tables) const {
     double keys = 0;
-    uint64_t rows = 0, groups = 0, bytes = 0;
+    uint64_t rows = 0;
     for (const auto& group : groups_) {
       // The rows of one context can repeat by chance where others find new keys. So the largest number counts.
-      keys = std::max(keys, group.keys);
+      if (!std::isinf(group.keys)) keys = std::max(keys, group.keys);
       rows += group.grouped_rows;
+    }
+    // If nobody knows how many rows come, all keys can.
+    const auto each = input_rows_known_ ? static_cast<double>(std::max(rows, input_rows_)) / static_cast<double>(tables) : std::numeric_limits<double>::infinity();
+    double expected = keys ? GroupsOfKeys(keys, each) : 0;
+    // Most of the first rows start a group. So one that has just begun tells nothing new as long as it has fewer than this one.
+    const auto& longest = *std::ranges::max_element(groups_, {}, &GroupContext::grouped_rows);
+    for (const auto& group : groups_) {
+      const auto here = static_cast<double>(group.table_groups);
+      if (!here || (&group != &longest && here <= static_cast<double>(longest.table_groups) * 9 / 8)) continue;
+      if (keys && here <= GroupsOfKeys(keys, static_cast<double>(group.grouped_rows)) * 9 / 8 + 1) continue;
+      // Here the keys are not like that. But the later a row comes, the more likely its key is there already. So of the rows to come no
+      // larger share starts a group than of the last ones.
+      expected = std::max(expected, std::min(each, here + group.new_share * each));
+    }
+    return expected;
+  }
+  bool TablesFit(size_t tables) const {
+    uint64_t groups = 0, bytes = 0;
+    for (const auto& group : groups_) {
       bytes += group.table_bytes;
       groups += group.table_groups;
       tables += group.table_groups && !group.takes_part;  // One that reads no more keeps its table.
     }
     if (!groups) return false;
-    // If nobody knows how many rows come, all keys can.
-    const auto all = input_rows_known_ ? static_cast<double>(std::max(rows, input_rows_)) : std::numeric_limits<double>::infinity();
-    const auto n = static_cast<double>(tables);
     // A table that is full gets twice the room, and stands beside that until all groups have moved. And each context has arrays for
     // the rows of a step.
-    const auto needed = 4 * n * GroupsOfKeys(keys, all / n) * static_cast<double>(bytes) / static_cast<double>(groups);
+    const auto needed = 4 * static_cast<double>(tables) * GroupsInEach(tables) * static_cast<double>(bytes) / static_cast<double>(groups);
     return needed <= static_cast<double>(GroupHeadroom() + bytes);
   }
   // Whether others that wait may group now.
@@ -1330,8 +1356,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
   // groups. So they wait as long as enough tables fit, or one if it is that small.
   bool FewTablesPay() const {
     if (may_group_ == UINT16_MAX || PartitionedGroupingActivationGroups().load(std::memory_order_relaxed)) return false;
-    const auto keys = std::ranges::max_element(groups_, {}, &GroupContext::keys)->keys;
-    return TablesFit(keys <= 32768 ? 1 : std::max<size_t>(2, groups_.size() / 4));
+    return TablesFit(GroupsInEach(1) <= 32768 ? 1 : std::max<size_t>(2, groups_.size() / 4));
   }
 
   // Adds the new groups of this context to the census. Returns whether there are so many that the partitions should not
