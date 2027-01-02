@@ -418,7 +418,7 @@ struct GroupSpill {
   // plan has distinct aggregates: those read no rows, so a float among their
   // operands asks for nothing here, and the kernels skip them in `input`.
   void PrepareFloatingRows(const BoundPlan& plan, const BoundPlan& input, const std::shared_ptr<QueryBudget>& budget) {
-    if (float_rows || !std::ranges::any_of(input.values, [](const auto& expr) {
+    if (float_rows || tails.size() > 1 || !std::ranges::any_of(input.values, [](const auto& expr) {
           return (expr->op == Op::Sum || expr->op == Op::Avg) && expr->left->type.is_floating();
         })) return;
     float_rows.emplace(plan);
@@ -904,8 +904,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
           std::ranges::all_of(plan_->values, [](const auto& e) {
             return e->op == Op::Collect ? MostCollected(e->left->type).has_value() : !e->type.has_byte_offsets() && !e->type.is_nested();
           });
-      // Preserve frame order for floating-point partials and leave room
-      // for every concurrent frame, partition copy and writer buffer.
+      // Leave room for every concurrent frame, partition copy and writer buffer.
       const auto per_context = budget_->state()->limit / contexts;
       if (!has_distinct_ && has_variable_groups_ && contexts > 1 &&
           std::ranges::all_of(plan_->keys, [](const auto& e) {
@@ -919,10 +918,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       }
       BindLargeTable(projection);
       spill_->parallel_flush = !has_distinct_ && contexts > 1 && (!has_variable_groups_ || spill_->long_key_bytes) &&
-          per_context >= (4u << 20) &&
-          std::ranges::none_of(plan_->values, [](const auto& expr) {
-            return expr->left && expr->left->type.is_floating();
-          });
+          per_context >= (4u << 20);
       // Smaller disk partitions can be reduced concurrently within the budget.
       // Correspondingly larger flush frames amortize each per-bucket header.
       if (spill_->parallel_flush && per_context >= (128u << 20)) {
@@ -1555,6 +1551,12 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     // Contexts that merge texts at the same time share the memory, so more of them can do that if the files are smaller.
     if (files <= most && spill.parallel_flush && spill.long_key_bytes)
       files = std::max(files, std::min<uint64_t>(64, std::bit_floor((budget_->state()->limit / groups_.size()) >> 20)));
+    // The same without texts, where the tables of all contexts together can take two thirds of what is free, see StartReplays. Half of the memory leaves
+    // room for what the rest of the query has. But to write pieces of less than 4 KiB takes more processor time than it is worth.
+    if (files <= most && spill.parallel_flush && !has_variable_groups_ && GrowthIsKnown()) {
+      const auto all_tables = at_most * static_cast<double>(GroupRowBytes()) * static_cast<double>(groups_.size());
+      files = std::max(files, std::min(std::min<uint64_t>(most, frame / 4096), static_cast<uint64_t>(1.05 * all_tables / (static_cast<double>(budget_->state()->limit) / 2)) + 1));
+    }
     if (files > most || files <= spill.partitions.size()) return;
     spill.usual_files = spill.partitions.size();
     try {
@@ -6154,9 +6156,15 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     return InvokeResult::Ready;
   }
 
+  // What the table for a file takes, or for the rows that stayed in memory instead. It has at most a group for each row, and where no
+  // group stores bytes that is known. Else it is a guess from the size of the file, which a retry makes larger.
+  uint64_t ReplayBytes(const GroupSpill::Run& run) const {
+    if (run.buffered) return run.buffered->rows * GroupRowBytes();
+    const auto guess = run.file->size() * spill_->replay_expansion;
+    return has_variable_groups_ || !GrowthIsKnown() ? guess : std::min<uint64_t>(guess, run.file->rows() * GroupRowBytes());
+  }
+
   // Size a window of disjoint partitions from the remaining query budget.
-  // Buffered integer rows have a known upper bound per group. For files
-  // estimate the expansion from their byte sizes and adapt after a retry.
   bool StartReplays() {
     auto& spill = *spill_;
     if (spill.max_replay_width <= 1 || groups_.size() < 2) return false;
@@ -6168,10 +6176,9 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     size_t width = 0;
     for (auto run = spill.runs.rbegin(); run != spill.runs.rend() && width < limit; ++run) {
       if (run->level != 1) break;
-      const auto units = run->buffered ? run->buffered->rows : run->file->size();
-      const auto cost = run->buffered ? GroupRowBytes() : spill.replay_expansion;
-      if (units > available / cost) break;
-      available -= units * cost;
+      const auto cost = ReplayBytes(*run);
+      if (cost > available) break;
+      available -= cost;
       ++width;
     }
     if (!width || (width == 1 && !spill.runs.back().buffered)) return false;
@@ -6194,6 +6201,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
         reserve_rows = largest + GroupLimit()->rows;
       }
     }
+    if (auto& most = NumericPartitionHooks().most_replays; width > most.load(std::memory_order_relaxed)) most.store(width, std::memory_order_relaxed);
     spill.replays.reserve(width);
     for (size_t i = 0; i < width; ++i) {
       auto& replay = spill.replays.emplace_back(resource_.get());
@@ -6250,10 +6258,10 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
           if (!group.state) {
             group.Init(&spill.memory, plan);
             if (!run.buffered) {
-              // Narrow spill records still expand to full accumulators.
-              // Leave a third of this run's share for frames and scratch.
-              const auto allowance = run.file->size() * spill.replay_expansion;
-              group.state->ReserveReplay(run.file->rows(), allowance - allowance / 3);
+              // Narrow spill records still expand to full accumulators. The rows of a file bound that with room to spare.
+              // If its size is only a guess, leave a third of it for frames and scratch.
+              const auto rows = run.file->rows(), bytes = ReplayBytes(run);
+              group.state->ReserveReplay(rows, bytes < rows * GroupRowBytes() ? bytes - bytes / 3 : bytes);
             }
           }
           if (run.buffered && !replay.next_frame) {
@@ -6304,6 +6312,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     if (++spill.completed_replays == spill.replays.size()) {
       spill.completed_replays = 0;
       if (spill.replay_limited) {
+        NumericPartitionHooks().replay_retries.fetch_add(1, std::memory_order_relaxed);
         // Nothing in this window has been published. Reduce the replay width
         // and raise the expansion estimate so the next attempt fits without
         // collapsing immediately to single-threaded replay.

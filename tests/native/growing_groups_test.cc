@@ -16,9 +16,6 @@
 #include <string>
 #include <thread>
 #include <vector>
-#ifndef _WIN32
-#include <sys/resource.h>
-#endif
 
 #include "array_fixture.h"
 #include "batches_source.h"
@@ -564,6 +561,30 @@ struct Rows {
   std::map<std::string, std::optional<std::array<std::vector<Cell>, 3>>> answers;  // With enough memory.
 };
 
+// What does not fit is written and merged by all contexts, each with files of its own. The rows of a file tell how much its table takes, also if they are
+// narrow, and there are so many files that the tables of all contexts fit at the same time. With several contexts nobody adds floating-point numbers in
+// the order of the rows, so they are no exception. Here they need no rounding.
+void AllContextsMergeWhatComesFromDisk() {
+  auto& most = NumericPartitionHooks().most_replays;
+  auto& retries = NumericPartitionHooks().replay_retries;
+  struct Case { const char* values; int groups; uint64_t limit; };
+  constexpr const char* five = "min(v) + sum(CAST(v AS DOUBLE)) + max(v) + min(-v) + max(v % 1000)";
+  // The first one needs more files than usual. In the second one each file has a few more groups than 2 to the power of 14, so a table that doubles would
+  // take nearly twice what it needs. The last one has narrow files.
+  for (const auto& [values, groups, limit] : {Case{five, 540'000, 24 << 20}, Case{five, 272'000, 16 << 20}, Case{"max(CAST(v % 30000 AS SMALLINT))", 300'000, 16 << 20}}) {
+    Rows rows(4, false, groups);
+    const auto sql = "SELECT CAST(sum(n) AS BIGINT), count(*), CAST(sum(s) AS BIGINT) FROM (SELECT count(*) AS n, " + std::string(values) + " AS s FROM t GROUP BY u)";
+    most = retries = ParallelSpillFrames() = 0;
+    if (!rows.WrittenBy(sql, limit) || most != 4 || retries || !ParallelSpillFrames())
+      throw std::runtime_error(std::to_string(groups) + " groups of " + values + ": " + std::to_string(most) + " contexts have merged at the same time, " + std::to_string(retries) +
+                               " times from the beginning, and others than the first have written " + std::to_string(ParallelSpillFrames()) + " times");
+  }
+  // One context adds them in the order of the rows, also from disk. So each sum has the same bits as in memory.
+  Rows one(1, false, 200'000);
+  // Here each is less than 2 to the power of 12, so this whole number shows them all.
+  CHECK(one.WrittenBy("SELECT CAST(sum(CAST(s * 2199023255552 AS BIGINT) % 1000000007) AS BIGINT), count(*), count(s) FROM (SELECT sum(sqrt(CAST(v AS DOUBLE))) AS s FROM t GROUP BY v * v % 1000003 % 50000)", 2 << 20));
+}
+
 void GroupsThatFitStayInMemory() {
   Rows rows(4, false);
   // The tables take about half of the limit. How much depends on the steps in which the vectors of a library grow.
@@ -708,15 +729,7 @@ void TextsThatFitStayInMemory() {
 // after that can be more as well: here are 40 counts of short texts, and for each of them both threads keep a table of 384 KiB. Then nothing waits.
 // If it did, the query would write nothing again and again.
 void ALongTextWaitsOnlyForSetsWithRows() {
-#ifndef _WIN32
-  // Each count has files of its own, 16 or more. A process on macOS may open only 256 at first.
-  rlimit files{};
-  CHECK(!getrlimit(RLIMIT_NOFILE, &files));
-  if (files.rlim_cur < 2048) {
-    files.rlim_cur = std::min<rlim_t>(2048, files.rlim_max);
-    CHECK(!setrlimit(RLIMIT_NOFILE, &files));
-  }
-#endif
+  // Each count has files of its own, 16 or more. On macOS a process may open only 256 at first, which is enough.
   Rows rows(2, false, 60'000);
   std::string columns, counts;
   for (int c = 0; c < 40; ++c) {
@@ -936,6 +949,7 @@ int main() {
     RUN(LookupsAskForEverySize());
     RUN(WaitingRowsAskForEnough());
     RUN(GroupsThatFitStayInMemory());
+    RUN(AllContextsMergeWhatComesFromDisk());
     RUN(AnEighthStaysFree());
     RUN(WaitingRowsReachTheDisk());
     RUN(ASortLeavesWaitingRowsAlone());
