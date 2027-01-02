@@ -246,6 +246,20 @@ void ALeftSideThatNeedsMemoryWaits() {
   }
 }
 
+// A view computes the time from whole numbers, and the sum could be too large. So the scan only hears of the keys. If the left rows lie close together
+// at the end of a long history, the join has to leave out the rest by itself.
+void AViewOfTheTime(Session& session) {
+  const auto left = session.Sql("SELECT k, bid + 2990 AS at FROM memory WHERE ts < TIMESTAMP '2026-01-05 10:00:20' AND k < 2");
+  const std::vector<Expr> sums{CountRows().Alias("n"), Col("bid").Sum().Alias("bids")};
+  for (const std::string source : {"memory", "file"}) {
+    const auto right = session.Sql("SELECT k, epoch(ts)::BIGINT - 1767607200 AS ts, bid FROM " + source);
+    for (const auto& query : {left.WindowJoin(right, {"k"}, {"k"}, "at", "ts", sums, {-10, 0}), left.AsofJoin(right, {"k"}, {"k"}, "at", "ts", {.within = FrameBound{10}})}) {
+      const auto all = [&] { const Few none(0); return Run(query); }(), some = Run(query);
+      if (some.rows != all.rows || all.taken != 3000 || some.taken > 300) throw std::runtime_error(source + ": the join got " + std::to_string(some.taken) + " rows");
+    }
+  }
+}
+
 // A scan takes no condition on unsigned times. So the join alone leaves out what no left row can take, also if the scan waits for the keys, and if the
 // left rows lie close together at the end of a long history.
 void UnsignedTimes(Session& session) {
@@ -262,12 +276,14 @@ void UnsignedTimes(Session& session) {
 // The join reads the columns of a table in memory where they are. To leave out half of the rows makes a copy of the others. That only happens if it takes
 // less than the rows that go would have taken, or if there is room for all.
 void ACopyNeedsRoom() {
+  // With the shorter range a quarter of the rows stays. Their copy takes 9 bytes for each row that there was, and the index has only 8 for one.
+  for (const int range : {200, 100})
   for (const auto& [mib, fewer] : {std::pair{4, false}, {64, true}}) {
     Session session(Runtime::Make({1, 1, 256 << 20}), static_cast<uint64_t>(mib) << 20);
     session.Execute("CREATE TABLE numbers AS SELECT range AS at, range AS a, range AS b, range AS c, range AS d FROM range(20000)");
     const auto left = session.Sql("SELECT at FROM numbers WHERE at % 1000 = 500"), right = session.Sql("SELECT * FROM numbers");
-    const auto got = Run(left.WindowJoin(right, {}, {}, "at", "at", {Col("a").Sum().Alias("a"), Col("b").Sum().Alias("b"), Col("c").Sum().Alias("c"), Col("d").Sum().Alias("d")}, {-200, 0}));
-    if (got.rows.size() != 20 || (got.taken < 15'000) != fewer) throw std::runtime_error(std::to_string(mib) + " MiB: the join got " + std::to_string(got.taken) + " rows");
+    const auto got = Run(left.WindowJoin(right, {}, {}, "at", "at", {Col("a").Sum().Alias("a"), Col("b").Sum().Alias("b"), Col("c").Sum().Alias("c"), Col("d").Sum().Alias("d")}, {-range, 0}));
+    if (got.rows.size() != 20 || (got.taken < 15'000) != fewer) throw std::runtime_error(std::to_string(range) + " before, " + std::to_string(mib) + " MiB: the join got " + std::to_string(got.taken) + " rows");
   }
 }
 
@@ -330,6 +346,7 @@ int main() {
   RUN(TheScanOfAJoinGivesWhatCounts(tables.session));
   RUN(SmallBatchesCount(tables.session));
   RUN(ALeftSideThatNeedsMemoryWaits());
+  RUN(AViewOfTheTime(tables.session));
   RUN(UnsignedTimes(tables.session));
   RUN(ACopyNeedsRoom());
   RUN(ACopyOfLongTextsNeedsRoom());

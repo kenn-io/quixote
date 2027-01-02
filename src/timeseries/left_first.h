@@ -36,8 +36,9 @@ class LeftFirst {
   // Whether pieces() can have something. Then the join begins with the left rows even if no scan waits for them. The right side is a table or a
   // scan, so it has no part that the left side needs, too.
   bool MakesPieces() const { return ends_ && right_rows_; }
-  // Says that a scan waits. If it can compare the times with a constant, it then leaves out the right rows before and after that of all left ones.
-  void ScanWaits() { scan_waits_ = true; }
+  // With what a scan on the right tests its rows. If that are both ends of the time, it leaves out the rows before and after that of all left ones.
+  // A scan does not hear of a time that a view computes, if that can fail, or of an unsigned one.
+  void ScanReads(std::span<const WaitingConditions::Value> values);
   // After Look() has said so: tells more about single right rows, if the left ones are few beside them and each has a range.
   const PieceFilter* pieces() const { return pieces_.get(); }
   // Looks at the rows that have come. Returns whether it is known if they are few. All contexts call this until then.
@@ -75,7 +76,8 @@ class LeftFirst {
   size_t places_ = 0;
   std::optional<PieceFilter::Ends> ends_;
   uint64_t right_rows_ = 0;  // of a table or a scan
-  bool scan_waits_ = false;
+  std::vector<size_t> time_places_;  // of the ends of the time
+  bool scan_knows_times_ = false;
   std::shared_ptr<const PieceFilter> pieces_;
   std::atomic<bool> known_{false}, looks_{false};
   // Of the context that looks.

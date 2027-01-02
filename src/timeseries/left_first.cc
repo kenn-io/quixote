@@ -99,6 +99,10 @@ std::shared_ptr<LeftFirst> LeftFirst::Make(const JoinPlan& join, uint64_t limit,
     else out->AddNumbers(match.left_time, match.right_time, within ? std::optional(-*within) : std::nullopt, 0);
     if (within) out->ends_ = PieceFilter::Ends{match.left_time, match.left_time, match.forward ? Int128{0} : -*within, match.forward ? *within : Int128{0}};
   }
+  for (const auto& number : out->numbers_) {
+    if (number.add_to_first) out->time_places_.push_back(number.place);
+    if (number.add_to_last) out->time_places_.push_back(number.place + 1);
+  }
   for (size_t k = 0; k < join.left_keys.size(); ++k) {
     const auto left = join.left_keys[k], right = join.right_keys[k];
     const auto& field = join.right.plan->schema.fields[right];
@@ -113,6 +117,12 @@ std::shared_ptr<LeftFirst> LeftFirst::Make(const JoinPlan& join, uint64_t limit,
     }
   }
   return out->conditions_.empty() && !out->MakesPieces() ? nullptr : out;
+}
+
+void LeftFirst::ScanReads(std::span<const WaitingConditions::Value> values) {
+  scan_knows_times_ |= !time_places_.empty() && std::ranges::all_of(time_places_, [&](size_t place) {
+    return std::ranges::any_of(values, [&](const auto& value) { return value.row == values_ && value.column == place; });
+  });
 }
 
 bool LeftFirst::Look(QueryState& query, OutputState& left) {
@@ -203,10 +213,8 @@ void LeftFirst::MakePieces(QueryState& query) {
   if (!ends_ || right_rows_ / kRightRows < rows_) return;
   for (const auto end : {ends_->first, ends_->last}) if (left[end].type != right[join_.asof->right_time].type) return;
   for (size_t k = 0; k < join_.left_keys.size(); ++k) if (left[join_.left_keys[k]].type != right[join_.right_keys[k]].type) return;
-  // For other times the scan only hears of the keys.
-  const bool inside = scan_waits_ && IsPlainNumber(right[join_.asof->right_time].type);
   try {
-    pieces_ = PieceFilter::Make(std::make_shared<BudgetResource>(query.budget()), join_.left.plan->schema, join_.left_keys, *ends_, batches_, right_rows_, inside);
+    pieces_ = PieceFilter::Make(std::make_shared<BudgetResource>(query.budget()), join_.left.plan->schema, join_.left_keys, *ends_, batches_, right_rows_, scan_knows_times_);
   } catch (const EngineError& error) {
     if (error.code() != ErrorCode::ResourceLimit) throw;
   }

@@ -57,7 +57,8 @@ struct WaitingConditions {
   bool closed = false;  // Nothing comes behind these.
 
   bool empty() const { return exprs.empty(); }
-  // The gates of the values that the conditions read.
+  // Those of the values that the conditions read, and their gates.
+  std::vector<Value> Read() const;
   std::vector<std::shared_ptr<std::atomic<bool>>> Gates() const;
   // Adds the next condition, or what it says about other rows. Everything that gets into the list, on the way down and when the
   // values are known, comes through here.
