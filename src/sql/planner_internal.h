@@ -435,6 +435,12 @@ struct PlannerState {
   std::vector<std::optional<Type>> inferred_insert_types;
   // Generic fallback types (Tier 3, e.g. from IS NULL or bare SELECT items).
   std::vector<std::optional<Type>> inferred_param_defaults;
+  // Whether what is known of one parameter can say something of another one. They have to fit each other, as in coalesce($1, $2), or are
+  // inside of lists and structs, which can meet later.
+  bool types_depend = false;
+  // Whether a value is looked up in a list and neither has a type. INTEGER is a guess for both then, or certain with `settle_elements`.
+  bool open_elements = false;
+  bool settle_elements = false;
   // Monotonic counter incremented whenever an unbound parameter (or an untyped-null
   // column/key/aggregate flowing from one) is bound during inference, or one that is unknown.
   uint64_t param_refs_seen = 0;
@@ -740,6 +746,11 @@ struct LookupInput {
   std::set<std::string> keys;
 };
 std::optional<LookupInput> MatchLookupInput(const Relation& inner, const Relation& outer, const GroupEnv& group);
+
+// The statement with a number in the place of each parameter and expression after LIMIT, OFFSET and FETCH. Nothing if it has none of
+// these. Everything that looks at a limit then finds it as if it were written there.
+std::optional<StatementAst> WithLimits(StatementState& statement, const Session& session, const StatementAst& stmt,
+                                       const std::vector<BoundParam>& params);
 
 // Query planner (implemented in planner.cc):
 Relation PlanQuery(PlannerState& st, const QueryAst& ast, const Relation* aggregate_parent = nullptr);

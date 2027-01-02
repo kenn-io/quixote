@@ -143,10 +143,12 @@ void AStreamGetsMoreToo() {
   const uint64_t limit = 64 * kMiB, quarter = limit / 4, most = Most(limit) - limit / 16;
   const Rows rows(4, limit);
   const auto all = rows.Run(rows.set, kGroups);
-  CHECK(all.written > 0);
+  CHECK(all.sums);
   const auto open = [&](const Session& session) { return session.Sql(kGroups).Stream({.profile = true}); };
   {
-    auto set = open(rows.set);
+    // With the rows above, a quarter is enough if one thread gets nearly all of them. With twice as many it never is.
+    const Rows more(4, limit, true, 400'000);
+    auto set = open(more.set);
     while (set.Next()) {}
     CHECK(set.profile()->peak_reserved_bytes == quarter && set.profile()->total_spilled_bytes > 0);
   }
@@ -244,6 +246,24 @@ void WhoGetsNoMore() {
   RuntimeAccess::LetQueriesGrow(session);
   session.RegisterQuery("t", session.FromSource(std::make_shared<BatchesSource>(rows.usual.Sql("SELECT v, u FROM t").Collect())));
   CHECK(reserved(rows, session, kGroups) == quarter);
+  // A polling source can also wait on or run another query, so it must not grow past its limit.
+  struct PollBatchesSource final : PollBatchSource {
+    std::vector<Batch> batches;
+    std::size_t next = 0;
+    Schema schema_;
+    explicit PollBatchesSource(Table table)
+        : batches(table.batches().begin(), table.batches().end()), schema_(table.schema()) {}
+    const Schema& schema() const override { return schema_; }
+    BatchPoll PollNext(SourceWake) override {
+      if (next >= batches.size()) return BatchEnd{};
+      return batches[next++];
+    }
+    void RequestCancel() noexcept override {}
+  };
+  Session poll_session(rows.runtime, quarter);
+  RuntimeAccess::LetQueriesGrow(poll_session);
+  poll_session.RegisterQuery("t", poll_session.FromSource(std::make_shared<PollBatchesSource>(rows.usual.Sql("SELECT v, u FROM t").Collect())));
+  CHECK(reserved(rows, poll_session, kGroups) == quarter);
   // Results that the application keeps take 24.4 of the 64 MiB. A quarter stays free for the next query, so there is room for a
   // single step of 4 MiB.
   std::string columns = "v + 1 AS c0";

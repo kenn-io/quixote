@@ -318,16 +318,17 @@ In Python, write `qe.scan_parquet("trips/*.parquet", union_by_name=True)`, and i
 
 - a column is `NULL` in the rows of a file that does not have it. This does not work for
   lists, structs and maps yet, so a query that reads one of them fails.
-- a column with several types gets the one that `UNION ALL` gives it: the wider integer,
-  `DOUBLE` for an integer beside a floating-point number, the finer unit of two timestamps or
+- a column with several types gets the one that `UNION ALL` gives it: the wider integer, a
+  `DECIMAL` for an integer beside one, for two with other digits and for `UBIGINT` beside a signed
+  integer, `DOUBLE` for an integer beside a floating-point number, the finer unit of two timestamps or
   times, or a timestamp for a date beside one. Lengths of time get the finer unit as well.
 - a column that has no values in a file, and so no type, gets the type that it has in the others.
 - numbers never change without a word. If a file has 9007199254740993 and the column is a
   `DOUBLE`, which would make it 9007199254740992, a query that reads it fails. A file is read in
   pages, so it can fail as well if a condition leaves out that very row.
 
-Text beside a number, a decimal beside another type or with another scale, `UBIGINT` beside
-a signed integer, and lists, structs or maps with other types inside have no common type here.
+Text beside a number, a decimal beside a floating-point number, decimals that need more than 38
+digits together, and lists, structs or maps with other types inside have no common type here.
 Read these files apart, and cast the column in one of them:
 
 ```sql

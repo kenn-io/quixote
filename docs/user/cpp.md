@@ -95,7 +95,7 @@ the query uses them.
   In a window, `Expr::EwmMean` and `Expr::EwmMeanByTime` give exponentially weighted means.
   Sort with `query.Sort({{"key"}, {"total", true}})` (here, ascending `key` then
   descending `total`). Call `Collect()` for a table or `Stream()` for a move-only
-  cursor; both accept `ExecutionOptions` with `memory_limit` and `max_contexts`. Without the second, a query
+  cursor; both accept `ExecutionOptions` with `memory_limit`, `max_contexts` and `cancel`. Without `max_contexts`, a query
   [takes as many threads as its work is worth](python.md#how-many-threads-a-query-takes).
   Without a limit of its own, a query gets that of its session, which is 128 MiB for
   `Session(runtime)`. With 32 threads or more, this can be too little for all of them to
@@ -145,9 +145,11 @@ Entries in one list are read as active queries are walked and do not represent a
 single simultaneous instant.
 
 To let SQL on a session read runtime-wide diagnostics (`quixote_memory()`,
-`quixote_spill()`, and runtime rows of `quixote_settings()`), call
-`session.SetRuntimeDiagnostics(true)`. By default (`false`), a session can inspect
-only its own settings in `quixote_settings()`, and SQL cannot change this setting.
+`quixote_spill()`, runtime rows of `quixote_settings()`, and other sessions'
+executions in `quixote_queries()`), call `session.SetRuntimeDiagnostics(true)`. By
+default (`false`), a session can inspect only its own settings in
+`quixote_settings()` and its own in-flight executions in `quixote_queries()`, and
+SQL cannot change this setting.
 
 ## Share an in-memory database
 
@@ -386,6 +388,32 @@ they return. Starting a query and releasing a batch never do. Code that Quixote 
 such as `Next()` or a release callback, may call `Session::Cancel()` too. Quixote then
 calls `RequestCancel()` on another thread, or after your code has returned, so do not wait
 for it there.
+
+### Wait without holding a thread (experimental)
+
+If many queries wait on external readiness at once, `Session::FromSource(std::shared_ptr<PollBatchSource>)`
+lets a single-use source park without occupying a waiting thread. `PollNext(SourceWake)`
+runs on an engine worker thread without holding any engine lock and must not block: return
+a `Batch`, `BatchEnd{}`, or keep `wake` and return `BatchPending{}` until `wake.Wake()` is
+called from any thread.
+
+```cpp
+--8<-- "examples/cpp/poll_source.cc"
+```
+
+The program prints `total=42`.
+
+- **Wake tokens.** After `Wake()`, the token is empty (`!wake`) and another `Wake()` does
+  nothing. Dropping `wake` without calling `Wake()` is allowed after returning a `Batch` or
+  `BatchEnd{}`, or after `RequestCancel()`; dropping a live token after `BatchPending{}`
+  fails the query on an engine worker thread, never on the caller's thread.
+- **Single use.** Like `BatchSource`, each `PollBatchSource` can be executed once; a second
+  execution fails with `ErrorCode::Invalid`.
+- **Memory while waiting.** While parked on `BatchPending{}`, the query keeps its memory
+  reservation. By default a query reserves a quarter of the runtime's memory, so four or
+  five idle waiting queries block every other query (even `SELECT 1`). Set
+  `ExecutionOptions::memory_limit` low (or use a small session limit) when many poll
+  queries may wait at the same time.
 
 ## Look up tables on demand
 
@@ -668,6 +696,12 @@ statement sees the same snapshot):
 `Session::Close()`. `Runtime::Close()` does it for all sessions. A statement that is still being planned fails with
 `ErrorCode::Cancelled`, whether it waits for a lookup or not. What you start after
 `Cancel()` is not affected. After `Close()` you cannot start any.
+
+To cancel one execution without stopping the rest of the session, create a
+`CancelSource` and pass `source.token()` in `ExecutionOptions::cancel` (experimental).
+`source.Cancel()` may be called from any thread, including from a callback of a query,
+and returns without waiting for the cancelled query to end. Copies share state, and
+destroying a `CancelSource` does not cancel its token.
 
 Quixote cannot interrupt your function. The statement ends when the function returns,
 and its answer or exception no longer counts. So let a function that waits for a server

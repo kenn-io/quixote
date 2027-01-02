@@ -5,16 +5,19 @@
 #include <exception>
 #include <functional>
 #include <list>
+#include <memory_resource>
 #include <optional>
 #include <vector>
 
 #include "memory.h"
 #include "executor.h"
 #include "regex_engine.h"
+#include "quixote/cancel_token.h"
 #include "quixote/runtime.h"
 
 namespace quixote {
 class Batch;
+class SourceWake;
 namespace detail {
 class ActiveStatements;
 // A context that is Resting waits too, but not for the turn of its rows, or for the caller to take some. See QueryState::WakeBusy. One that
@@ -76,10 +79,42 @@ struct ExecutionContext {
   uint64_t news = 0;
 };
 
+class QueryState;
+
+// Shared state between a PollBatchSource::PollNext() call and the SourceWake token handed to the host.
+// State transitions are atomic:
+//   InPoll -> WokenEarly      (host calls Wake() before PollNext returns)
+//   InPoll -> AbandonedEarly  (host drops SourceWake before PollNext returns)
+//   InPoll -> Waiting         (PollNext returned BatchPending{} after BeginExternalWait())
+//   InPoll -> Done            (PollNext returned Batch/BatchEnd/threw, or stage stopped/cancelled)
+//   Waiting -> Woken          (host calls Wake() after PollNext returned BatchPending{})
+//   Waiting -> Abandoned      (host drops SourceWake without Wake() after BatchPending{})
+//   Waiting -> Done           (stage stopped/cancelled before Wake())
+struct PollLease {
+  enum State : uint8_t {
+    kInPoll = 0,
+    kWokenEarly = 1,
+    kAbandonedEarly = 2,
+    kWaiting = 3,
+    kWoken = 4,
+    kAbandoned = 5,
+    kDone = 6,
+  };
+  explicit PollLease(std::weak_ptr<QueryState> q) noexcept : query(std::move(q)) {}
+  static SourceWake MakeWake(std::shared_ptr<PollLease> lease) noexcept;
+  std::weak_ptr<QueryState> query;
+  std::atomic<uint8_t> state{kInPoll};
+  std::atomic<bool> woken{false};
+};
+
+// Retires a PollLease on stage stop or cancellation. If the lease was in kWaiting,
+// releases its external wait registration on the query. Safe to call multiple times or with null.
+void RetirePollLease(const std::shared_ptr<PollLease>& lease) noexcept;
+
 // Each QueryState::Wake() calls this as the last thing, if a test sets it.
 inline constinit void (*after_wake)() noexcept = nullptr;
 
-class QueryState {
+class QueryState : public std::enable_shared_from_this<QueryState> {
  public:
   QueryState(std::shared_ptr<RuntimeState> runtime, std::shared_ptr<SessionState> session,
              uint64_t limit, uint64_t reservation, Invocation invoke,
@@ -142,6 +177,16 @@ class QueryState {
   // Whether the task that asks is the last one of the query that runs or is ready to. It may then publish the result
   // itself, without StartPublish.
   bool IsLastTask() const noexcept;
+  std::weak_ptr<QueryState> WeakSelf() noexcept { return weak_from_this(); }
+  // Registers an external non-blocking wait (PollBatchSource). Returns false if the query is no longer active.
+  bool BeginExternalWait() noexcept;
+  // Releases one external wait registered by BeginExternalWait().
+  void EndExternalWait() noexcept;
+  // Releases one external wait and wakes the query on an engine worker thread.
+  void EndExternalWaitAndWake() noexcept;
+  // Releases one external wait and fails the query asynchronously on an engine worker thread (never running
+  // cancel hooks or cleanup on the calling host thread).
+  void FailFromExternalWait(std::exception_ptr error) noexcept;
   // The contexts from `usual` on are only there to wait for requests to the application. A scan lets them rest while that
   // gains nothing. Comes before the query starts.
   void SetMostMemory(uint64_t bytes) noexcept { most_ = std::max(limit_, bytes); }  // See BudgetState::most. Before it starts.
@@ -182,6 +227,8 @@ class QueryState {
   // context that runs.
   RegexTable* TableOf(const std::shared_ptr<const RegexProgram>& program) const { return regexes_.Find(program, budget_); }
   void Cancel() noexcept;
+  // Request-only cancellation for token callbacks: never runs cancel hooks or cleanup inline.
+  void CancelAsync() noexcept;
   // For the destructor of a stream. Cancel() and Wait() if it may wait, else Drop(): that cancels without
   // running a cancel hook in the code of the host that destroys the stream.
   bool MayWait() const noexcept;
@@ -237,6 +284,7 @@ class QueryState {
   std::atomic<std::size_t> begun_parts_{0};                      // since the caller last got rows
   std::exception_ptr error_;
   std::size_t pending_ = 0;
+  std::size_t external_waiting_ = 0;
   std::list<std::shared_ptr<QueryState>>::iterator registry_position_;
   QueryQueueLink cpu_link_, io_link_;
   std::size_t cpu_running_ = 0, cpu_ready_ = 0, io_ready_ = 0;
@@ -261,14 +309,19 @@ class QueryState {
   std::atomic<bool> extra_io_ready_{false};
   std::atomic<uint64_t>& IoWord(std::size_t index) noexcept;
   void QueueIO(std::size_t index, std::function<void()> body, bool publish);
+  bool IsCancelPending() const noexcept;
   std::atomic<bool> terminal_{false};
   const std::atomic<bool>* complete_ = nullptr;  // see SetComplete()
   std::atomic<bool>* failed_reads_ = nullptr;    // see ForgiveReads()
-  bool hook_needed_ = false, hook_running_ = false, hook_called_ = false;
-  bool published_ = false;
+  bool hook_needed_ = false, hook_running_ = false, hook_called_ = false, hook_on_worker_only_ = false;
+  std::atomic<bool> published_{false};
   bool serial_start_;
   std::atomic<bool> waits_{false};  // In MemoryLedger::waiting. Changes under the lock.
   int64_t waits_since_ = 0;
+  bool registered_ = false;
+  bool has_cancel_callback_ = false;
+  CancelToken cancel_token_;
+  CancelCallback cancel_callback_;
   bool visible_ = true;
   bool admission_ended_ = false;
   uint64_t execution_id_ = 0;
@@ -303,8 +356,21 @@ struct DiagnosticsSnapshot {
   uint64_t max_spill_bytes = 0;
   MemoryStats memory{};
 };
+struct ExecutionSnapshotRow {
+  uint64_t execution_id = 0;
+  uint64_t session_id = 0;
+  ExecutionState state = ExecutionState::Queued;
+  uint64_t elapsed_ns = 0;
+  uint64_t admission_wait_ns = 0;
+  uint64_t memory_limit = 0;
+  uint64_t reserved_bytes = 0;
+  std::shared_ptr<const std::string> tag;
+};
 struct RuntimeAccess {
   static DiagnosticsSnapshot SnapshotDiagnostics(const SessionBinding& binding);
+  static void SnapshotExecutions(const SessionBinding& binding,
+                                 std::pmr::vector<ExecutionSnapshotRow>& out,
+                                 bool include_tag);
   static ActiveStatements& Statements(const Session& session);
   static const SessionState* State(const Session& session) noexcept;
   // Throws if the session or its runtime is closed. The lock of the statements is held.
@@ -320,6 +386,7 @@ struct RuntimeAccess {
   static std::size_t CancelQueries(Runtime& runtime, std::chrono::milliseconds wait);
   static SessionBinding Bind(const Session& session);
   static void CheckProcess(const SessionBinding& binding);
+  static void CheckOpen(const SessionBinding& binding);
   static void CheckExternal(const SessionBinding& binding);
   // Runs `call`, code of the host that takes rows of a query which has not ended. Until the call returns, the query
   // keeps its memory. Another query that waits for that would never begin, so CheckExternal() fails inside.
@@ -343,7 +410,7 @@ struct RuntimeAccess {
       std::size_t contexts = 1, std::optional<uint64_t> reservation = {}, bool serial_start = false,
       std::shared_ptr<QueryProfiler> profiler = {}, std::size_t usual_contexts = SIZE_MAX,
       const std::atomic<bool>* complete = nullptr, uint64_t most = 0, bool has_reader = false,
-      std::string tag = {}, bool visible = true);
+      std::string tag = {}, bool visible = true, const CancelToken& cancel = {});
   // Runs `work` on the calling thread and on up to `helpers` CPU threads of the runtime,
   // which take turns with running queries. `work` takes its tasks from a shared counter and
   // returns when none is left. It must not throw on a helper. The caller waits only for

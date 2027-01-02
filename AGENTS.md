@@ -10,7 +10,7 @@ rejected attempts up to December 25, 2026 are in
 [an old log](https://github.com/kenn-io/quixote/blob/9a5c7db2a1eafee3c9163cd1e1d5934cab4c6dd5/docs/development-progress.md),
 each for the commit it names. Later ones are in the text of their pull requests.
 
-`0.10.0` ships wheels for Linux, macOS and Windows, standalone C++20 SDKs for
+`0.10.1` ships wheels for Linux, macOS and Windows, standalone C++20 SDKs for
 Linux and macOS, a SQL frontend, the experimental language Sancho and an ADBC
 1.1 driver. What is left to do is in the GitHub issues, and there is no other plan.
 Begin with those labeled

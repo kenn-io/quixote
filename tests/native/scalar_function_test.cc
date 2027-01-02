@@ -1235,6 +1235,7 @@ const std::vector<Refused> kRefused{
     {"SELECT row_number() OVER w FROM t WINDOW w AS (ORDER BY @(x), id)", "OVER"},
     {"SELECT id FROM t WINDOW w AS (ORDER BY id ROWS BETWEEN @(1) PRECEDING AND CURRENT ROW)", "OVER"},
     {"SELECT id FROM t WINDOW w AS (ORDER BY id ROWS BETWEEN @(1) PRECEDING AND CURRENT ROW) QUALIFY sum(x) OVER w > 0", "OVER"},
+    {"SELECT 1 AS a LIMIT @(CAST(1 AS BIGINT))", "LIMIT"},
     {"VALUES (@(CAST(-1 AS BIGINT)))", "VALUES"},
     {"INSERT INTO m VALUES (7, @(CAST(-1 AS BIGINT)), 1)", "VALUES"},
     {"DELETE FROM m WHERE @(x) > 2", "WHERE"},
