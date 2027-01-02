@@ -203,6 +203,9 @@ A name with parentheses in `FROM` is always a function: `range(3)` or `main.rang
 To give the columns of a table other names, write them after an alias:
 `FROM main.sales AS s(day, amount)`.
 
+Use `SELECT * FROM quixote_functions()` to inspect the signatures of all built-in SQL
+functions and any host functions registered on the session.
+
 ## Inspect settings, memory and spill
 
 Read-only diagnostic table functions take a fresh snapshot on each execution (not

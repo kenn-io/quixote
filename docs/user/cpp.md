@@ -129,6 +129,21 @@ much it may keep, or to zero to keep none. See
 [memory between queries](python.md#memory-between-queries) for the default and
 for when the memory goes back.
 
+Call `Runtime::Executions()` or `Session::Executions()` from any thread to list
+in-flight queries as `ExecutionInfo` snapshots. Each entry reports a runtime-unique
+`execution_id` (matching `ResultStream::execution_id()`, which stays valid after
+EOF or `Close()`), `session_id` (matching `Session::id()`), `state` (`Queued`,
+`Admitted`, or `Stopping`), `elapsed_ns` (since registration), `admission_wait_ns`
+(time spent waiting for initial memory admission before starting), `memory_limit`
+(the execution's current working-memory budget), `reserved_bytes` (working-memory
+bytes currently reserved for this execution in the runtime's admission ledger, zero
+while queued or once released during cleanup), and the optional
+`ExecutionOptions::tag` string. When an unread open result gives unused memory back,
+`reserved_bytes` drops to what it still holds and rises again when memory is
+restored; the execution stays `Admitted` even while waiting to get its memory back.
+Entries in one list are read as active queries are walked and do not represent a
+single simultaneous instant.
+
 To let SQL on a session read runtime-wide diagnostics (`quixote_memory()`,
 `quixote_spill()`, and runtime rows of `quixote_settings()`), call
 `session.SetRuntimeDiagnostics(true)`. By default (`false`), a session can inspect
@@ -876,3 +891,12 @@ The program prints `home: visits=12, users=4` and `shop: visits=2, users=1`.
   256 times before that.
 - **Names.** The rules are those of `RegisterFunction`. One name cannot stand for a scalar
   function and an aggregate.
+
+## Inspect available functions
+
+`Session::ListFunctions()` (experimental) returns the signatures of all built-in SQL
+functions and any host scalar, aggregate, or table functions registered on that session,
+one `FunctionInfo` per overload, without invoking host callbacks. Attach optional
+`FunctionMetadata` (`description` and `examples`) to `ScalarFunction`, `Aggregate<State>`,
+or `TableFunction` before registering it. SQL queries can inspect the same catalog through
+`SELECT * FROM quixote_functions()`.

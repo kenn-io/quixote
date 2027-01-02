@@ -44,6 +44,7 @@ constexpr size_t kMaxPlannedSelects = 20'000;
 constexpr size_t kMaxExpandedColumns = size_t{1} << 20;
 inline thread_local size_t sql_max_expanded_columns = kMaxExpandedColumns;
 
+struct Untyped;
 struct ColumnRef {
   std::string qualifier;         // display table/alias name
   std::string folded_qualifier;  // ASCII lowercase qualifier
@@ -68,6 +69,9 @@ struct ColumnRef {
   // For one with `untyped_null`: nobody has to compute it. Otherwise it is a CASE or the like, whose condition can fail, and what
   // gives it a type still has to read it. See BareNullOf.
   bool plain_null = false;
+  // The parts of a list, struct or map without a type of their own. Set operations give them that of the other arm, and nothing else
+  // asks for them: for a function such a part is an INTEGER.
+  std::shared_ptr<const Untyped> untyped_parts;
   // For a column whose type Quixote does not have: that type, and the error for a query that needs it. A name stands for it
   // like for any other column. In the query it is an Op::Unreadable, which fails when the query runs, if a check is missing.
   std::shared_ptr<const detail::UnreadColumn> unreadable;
@@ -203,6 +207,7 @@ struct CteEntry {
   std::vector<std::string> output_names;  // display column names
   std::vector<bool> untyped_nulls;        // bare NULL columns (see ColumnRef::untyped_null)
   std::vector<bool> plain_nulls;          // see ColumnRef::plain_null
+  std::vector<std::shared_ptr<const Untyped>> untyped_parts;  // see ColumnRef::untyped_parts
   std::vector<bool> whole;                // see ColumnRef::whole
   std::vector<std::vector<size_t>> untyped_param_lists;
 };

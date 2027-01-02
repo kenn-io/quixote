@@ -33,6 +33,7 @@ struct TableFunction;
 struct Schema;
 struct ExecutionOptions;
 struct CatalogEntry;
+struct FunctionInfo;
 struct SqlExecutionResult;
 namespace detail {
 class DatabaseCatalog;
@@ -70,6 +71,41 @@ struct RuntimeOptions {
   QUIXOTE_EXPORT static uint64_t DefaultKeptMemoryLimit(uint64_t runtime_memory_limit) noexcept;
 };
 
+enum class ExecutionState : uint8_t {
+  Queued,    // Waiting for initial memory admission before starting work.
+  // Admitted to run. An unread open result stream that gave unused memory back,
+  // including while waiting to get memory back to resume, stays Admitted rather
+  // than returning to Queued even though its contexts do not run until memory
+  // is restored.
+  Admitted,
+  Stopping,  // Cancelled, failed, or finishing cleanup.
+};
+
+// Point-in-time snapshot of one in-flight query execution.
+// Entries in one Executions() list are read while walking active queries and
+// do not represent a single simultaneous instant across all entries.
+struct ExecutionInfo {
+  uint64_t execution_id = 0;  // Unique within the runtime (starts at 1, never reused).
+  uint64_t session_id = 0;    // Session::id() of the session that started the query.
+  ExecutionState state = ExecutionState::Queued;
+  // Wall-clock nanoseconds since the runtime registered this execution.
+  uint64_t elapsed_ns = 0;
+  // Wall-clock nanoseconds spent waiting for initial memory admission before starting work;
+  // stops counting once admitted or once the execution stops waiting (does not include
+  // later waits by an unread stream to get returned memory back).
+  uint64_t admission_wait_ns = 0;
+  // Current working-memory budget of this execution in bytes (may grow while running when
+  // no explicit per-query limit was set).
+  uint64_t memory_limit = 0;
+  // Working-memory bytes currently reserved for this execution in the runtime's admission
+  // ledger (0 while Queued or once the reservation has been released during cleanup).
+  // For an open stream that gives unused memory back while nobody reads it, this drops to
+  // what the open result still holds and rises again when memory is restored.
+  uint64_t reserved_bytes = 0;
+  // Caller-supplied label from ExecutionOptions::tag (empty if unset).
+  std::string tag{};
+};
+
 class QUIXOTE_EXPORT Runtime {
  public:
   static std::shared_ptr<Runtime> Make(RuntimeOptions options = {});
@@ -78,6 +114,9 @@ class QUIXOTE_EXPORT Runtime {
   Runtime& operator=(const Runtime&) = delete;
   void Close();
   MemoryStats stats() const;
+  // Returns read-only snapshots of in-flight executions on this runtime.
+  // Safe to call from any thread, including while queries run or after Close().
+  std::vector<ExecutionInfo> Executions() const;
   std::size_t cpu_threads() const noexcept;
   std::size_t io_threads() const noexcept;
   uint64_t memory_limit() const noexcept;
@@ -161,6 +200,11 @@ class QUIXOTE_EXPORT Session {
   // is not affected.
   void Cancel() noexcept;
   void Close();
+  // Unique identifier of this session within its runtime (starts at 1, never reused).
+  uint64_t id() const noexcept;
+  // Returns read-only snapshots of in-flight executions started by this session.
+  // Safe to call from any thread, including while queries run or after Close().
+  std::vector<ExecutionInfo> Executions() const;
   uint64_t query_memory_limit() const noexcept;
   // EXPERIMENTAL: this can still change. Controls whether SQL diagnostic table functions on
   // this session may read runtime-wide counters and settings (quixote_memory(), quixote_spill(),
@@ -230,6 +274,9 @@ class QUIXOTE_EXPORT Session {
   // statement that runs meanwhile can still call the function.
   bool UnregisterTableFunction(std::string_view name);
   std::vector<CatalogEntry> ListTables() const;
+  // EXPERIMENTAL: this can still change. Lists built-in SQL functions and host functions
+  // registered on this session, one entry per signature. Never invokes host callbacks.
+  std::vector<FunctionInfo> ListFunctions() const;
   Schema GetTableSchema(std::string_view name) const;
   Query Sql(std::string_view statement, const std::map<std::string, Query>& tables = {}) const;
   // EXPERIMENTAL: this and the language can still change. The last table of a program in Sancho, a language for time
