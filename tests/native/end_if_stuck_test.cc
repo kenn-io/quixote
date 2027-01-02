@@ -4,6 +4,7 @@
 #include <chrono>
 #include <optional>
 #include <semaphore>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
@@ -30,7 +31,7 @@ void CountsOnlyLooksAtWhichNothingMoves() {
   for (int i = 0; i < 1'000; ++i) CHECK(looks.Look(Threads{{1, 10, false}, {2, 20, true}}) == 0);
 }
 
-#if defined(__linux__) || defined(__APPLE__)
+#if defined(__linux__) || defined(__APPLE__) || defined(_WIN32)
 bool OneWants() {
   const auto threads = OtherThreads();
   CHECK(threads && !threads->empty());
@@ -115,14 +116,38 @@ void LeavesAloneWhatGoesOn() {
   other.join();
 }
 #endif
+
+#if defined(_WIN32)
+__declspec(noinline) void WaitsInThisFunction(std::binary_semaphore& go_on) {
+  go_on.acquire();
+  std::atomic_signal_fence(std::memory_order_seq_cst);  // Otherwise this could be a jump, which leaves no frame.
+}
+
+void SaysWhereAThreadWaits() {
+  std::binary_semaphore go_on(0);
+  std::thread waits([&] { WaitsInThisFunction(go_on); });
+  std::string stacks;
+  // At first it can wait for something else, on its way there.
+  for (int looks = 0; stacks.find("WaitsInThisFunction") == stacks.npos; ++looks) {
+    if (looks == 100) throw std::runtime_error("not where it should be:\n" + stacks);
+    while (OneWants()) std::this_thread::yield();
+    stacks = WindowsStacks();
+  }
+  go_on.release();
+  waits.join();
+}
+#endif
 }  // namespace
 
 int main() {
   CountsOnlyLooksAtWhichNothingMoves();
-#if defined(__linux__) || defined(__APPLE__)
+#if defined(__linux__) || defined(__APPLE__) || defined(_WIN32)
   SeesWhetherAThreadWantsToRun();
   EndsWhatIsStuck();
   EndsWhatRunsOnAndOn();
   LeavesAloneWhatGoesOn();
+#endif
+#if defined(_WIN32)
+  SaysWhereAThreadWaits();
 #endif
 }
