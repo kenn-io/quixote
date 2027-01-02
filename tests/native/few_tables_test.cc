@@ -296,6 +296,25 @@ void AFrequentKeyHidesTheOthers() {
   ReadAheadSettings().step_rows = usual;
 }
 
+// There is room for two or three tables, and each has all groups soon. Partitions would take several times as long. One that has just begun
+// must not start them, although most of its first rows start a group. The rows are as many as a step usually takes.
+void TheFirstRowsOfAContextStartNoPartitions() {
+  Session maker(MakeTestRuntime({2, 1, uint64_t{1} << 30}), 512 << 20);
+  const auto rows = InBatchesOf(32768, maker.Sql("SELECT range * 48271 % 20011 * 1000003 AS k, range AS v FROM range(400000)").Collect());
+  for (uint64_t seed = 0; seed < 4; ++seed) {
+    const auto [runtime, order] = ChosenOrder::Make({8, 1, uint64_t{1} << 30}, ChosenOrder::Calls::AreSteps);
+    order->Seed(seed);
+    Session session(runtime, 24 << 20);
+    session.RegisterTable("rows", rows);
+    auto query = QueryAccess::StartCollect(session.Sql("SELECT k, sum(v) AS s FROM rows GROUP BY k"), {.profile = true});
+    order->RunAll();
+    const auto result = query.Finish();
+    order->RunAll();
+    CHECK(result.num_rows() == 20011 && PrepareMergeHooks().places > 1);
+    if (std::ranges::any_of(result.profile()->spans, [](const TraceSpan& span) { return span.name == "GroupBy.RadixBuild"; })) throw std::runtime_error("partitions, seed " + std::to_string(seed));
+  }
+}
+
 // With enough groups all contexts merge the tables together. Each divides its own first, so those without one have to come as well. Here
 // some still wait when the last rows have been read.
 void AllComeToTheMerge() {
@@ -384,6 +403,7 @@ int main() try {
   RUN(NewKeysAfterTheDiskAreNoRepeats());
   RUN(FewRepeatsSayNothing());
   RUN(AFrequentKeyHidesTheOthers());
+  RUN(TheFirstRowsOfAContextStartNoPartitions());
   RUN(AllComeToTheMerge());
   RUN(AnEndWhileSomeWait());
 #ifdef QUIXOTE_TEST_PARQUET
