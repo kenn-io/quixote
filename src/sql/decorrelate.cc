@@ -1754,25 +1754,28 @@ Shaped CommonShape(const std::vector<Shaped>& values, Position pos) {
   return {common, nullptr};
 }
 
-// The parameters among the parts without a type get the types that these have in `type`.
-void RecordUntypedParams(PlannerState& st, const std::shared_ptr<const Untyped>& untyped, const Type& type) {
+}  // namespace
+
+void RecordUntypedParams(PlannerState& st, const std::shared_ptr<const Untyped>& untyped, const Type& type, const std::shared_ptr<const Untyped>& open) {
   detail::CheckStack();
+  if (HasNoType(open)) return;
   if (HasNoType(untyped)) {
     // INTEGER can also mean that nothing has decided yet.
     for (const size_t param : untyped->params) RecordParamIndex(st, param, type, type == Type::Int32);
     return;
   }
   if (type.is_list()) {
-    if (const auto item = PartOf(untyped, "")) RecordUntypedParams(st, item, type.value_field().type);
+    if (const auto item = PartOf(untyped, "")) RecordUntypedParams(st, item, type.value_field().type, PartOf(open, ""));
   } else if (type.id() == TypeId::kStruct) {
     for (const auto& field : type.fields())
-      if (const auto part = PartOf(untyped, field.name)) RecordUntypedParams(st, part, field.type);
+      if (const auto part = PartOf(untyped, field.name)) RecordUntypedParams(st, part, field.type, PartOf(open, field.name));
   } else if (type.id() == TypeId::kMap) {
-    if (const auto key = PartOf(untyped, "key")) RecordUntypedParams(st, key, type.key_field().type);
-    if (const auto item = PartOf(untyped, "value")) RecordUntypedParams(st, item, type.item_field().type);
+    if (const auto key = PartOf(untyped, "key")) RecordUntypedParams(st, key, type.key_field().type, PartOf(open, "key"));
+    if (const auto item = PartOf(untyped, "value")) RecordUntypedParams(st, item, type.item_field().type, PartOf(open, "value"));
   }
 }
 
+namespace {
 // The type `from` in which only the parts without a type have become those of `to`.
 Type ResolveUntyped(const Type& from, const std::shared_ptr<const Untyped>& untyped, const Type& to) {
   detail::CheckStack();

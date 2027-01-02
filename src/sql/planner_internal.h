@@ -1139,6 +1139,8 @@ std::pair<BoundVal, BoundVal> UnifyPair(PlannerState& st, BoundVal a, BoundVal b
 std::optional<Type> CommonResultType(std::span<const std::pair<const BoundVal*, Position>> vals,
                                      std::shared_ptr<const Untyped>* untyped = nullptr);
 BoundVal CastTo(PlannerState& st, BoundVal val, Type target, Position pos, bool try_cast);
+// The parameters among the parts without a type get the types that these have in `type`. Not those in parts that are still `open`.
+void RecordUntypedParams(PlannerState& st, const std::shared_ptr<const Untyped>& untyped, const Type& type, const std::shared_ptr<const Untyped>& open = nullptr);
 
 // Helper to determine the Quixote output type of a bound expression on a given column scope.
 Type InferExprType(const std::vector<ColumnRef>& cols, const Expr& expr);

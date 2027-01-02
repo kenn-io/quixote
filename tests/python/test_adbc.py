@@ -630,6 +630,10 @@ def test_a_parameter_inside_of_a_value_takes_its_type_from_the_other_query_of_a_
             assert cur.adbc_prepare(sql).types == [kind], sql
             cur.execute(sql, (value,))
             assert cur.fetchall() == rows, sql
+        # Beside another parameter, whose type is known from the start.
+        for sql, kinds in (("SELECT [?] AS l, CAST(? AS INTEGER) AS i UNION ALL SELECT ['x'], 1", [pa.string(), pa.int32()]),
+                           ("SELECT {'a': ?, 'b': ?} AS r, CAST(? AS INTEGER) AS i UNION ALL SELECT {'a': 'x', 'b': NULL}, 1", [pa.string(), pa.int32(), pa.int32()])):
+            assert cur.adbc_prepare(sql).types == kinds, sql
 
 
 def test_parameter_inference_with_folded_constants_and_case_unions(conn):
