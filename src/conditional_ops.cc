@@ -101,11 +101,7 @@ RowBits ReadBits(const uint8_t* bitmap, uint64_t offset, const LaneRows& rows, b
       for (uint64_t i = 0; i < count; ++i) word |= uint64_t{bits::GetBit(bitmap, offset + rows[at + i])} << i;
       continue;
     }
-    // Up to nine bytes, of which none after the last row is read.
-    const auto first = offset + rows[at], shift = first % 8, bytes = (shift + count + 7) / 8;
-    std::memcpy(&word, bitmap + first / 8, std::min<uint64_t>(8, bytes));
-    word >>= shift;
-    if (bytes == 9) word |= uint64_t{bitmap[first / 8 + 8]} << (64 - shift);
+    word = ValidityMask(bitmap, offset + rows[at], static_cast<unsigned>(count));
   }
   return to;
 }
@@ -396,11 +392,12 @@ QUIXOTE_OWN_FRAME size_t RowsOfArms(const BoundExpr& expr, const KernelScratch& 
   const KeptResults::Rows rows{begin, count, selection, narrow_decimals};
   PredicateMask test;
   size_t size = 0;
+  uint64_t left = selection ? selection->size() : count;  // The rows that are still open.
   const auto* next = &expr;
   for (; size < kMostArms && next->op == Op::IfElse && next->type == expr.type; next = next->otherwise.get()) {
     // A part that something else needs too is computed on its own.
     if (size && scratch.reuse && scratch.reuse->Repeats(*next, rows) != RepeatedParts::kNone) break;
-    if (!test.Bind(*next->left, batch, begin)) break;
+    if (!test.Bind(*next->left, batch, begin, left)) break;
     if (!size) {
       bits.resize((kMostArms + 1) * words);
       std::fill_n(bits.data(), words, selection ? 0 : -1);
@@ -408,13 +405,12 @@ QUIXOTE_OWN_FRAME size_t RowsOfArms(const BoundExpr& expr, const KernelScratch& 
       else if (count % 64) bits[words - 1] = static_cast<int64_t>((uint64_t{1} << (count % 64)) - 1);
     }
     auto *taken = bits.data() + size * words, *open = taken + words;
-    uint64_t left = 0;
     for (uint64_t w = 0; w < words; ++w) {
       const auto before = static_cast<uint64_t>(taken[w]);
       const auto hits = before ? test.Mask(w * 64, static_cast<unsigned>(std::min<uint64_t>(64, count - w * 64)), before) : 0;
       taken[w] = static_cast<int64_t>(hits);
       open[w] = static_cast<int64_t>(before & ~hits);
-      left |= before & ~hits;
+      left -= static_cast<uint64_t>(std::popcount(hits));
     }
     arms[size++] = next;
     if (!left) break;
@@ -627,7 +623,7 @@ bool EvaluateCondition(KernelScratch& scratch, const BoundExpr& condition, std::
   // The test reads all rows, 64 at a time.
   if (selection && selection->size() < count / 16) return false;
   PredicateMask test;
-  if (!test.Bind(condition, batch, begin)) return false;
+  if (!test.Bind(condition, batch, begin, count)) return false;
   if (scratch.next == scratch.slots.size()) scratch.slots.emplace_back(scratch.slots.get_allocator().resource());
   auto& bits = scratch.slots[scratch.next++].validity;
   bits.resize((count + 63) / 64 * 8);

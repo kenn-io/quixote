@@ -6,11 +6,15 @@
 #include <cstring>
 
 namespace quixote::detail {
+// So many rows are computed before the numbers are checked.
+constexpr size_t kDecimalBlock = 32;
+
 // Physical decimal lanes may be unaligned. Width zero broadcasts a literal.
 struct DecimalLanes {
   const std::byte* data;
   unsigned width;
   int64_t literal;
+  DecimalLanes From(size_t row) const { return {width ? data + row * width : data, width, literal}; }
   bool Get(size_t row, int64_t& result) const {
     switch (width) {
       case 0: result = literal; break;
@@ -71,7 +75,7 @@ struct DecimalBlocks {
                     std::span<int64_t> out) {
     const size_t end = out.size() - out.size() % lanes;
     for (size_t first = 0; first < end;) {
-      const size_t next = std::min(first + 32, end);
+      const size_t next = std::min(first + kDecimalBlock, end);
       U invalid{}, biased_inputs{};
       for (size_t i = first; i < next; i += lanes) {
         const auto x = Simd::template Load<A>(a, i, invalid);
@@ -124,9 +128,7 @@ struct DecimalBlocks {
     if (a.width != 8 && b.width == 8) std::swap(a, b);
     const auto done = DispatchWidths<Op::Multiply>(a, b, min, max, out);
     if (out.size() - done < lanes) return done;
-    if (a.width) a.data += done * a.width;
-    if (b.width) b.data += done * b.width;
-    return done + DispatchWidths<Op::Multiply, true>(a, b, min, max, out.subspan(done));
+    return done + DispatchWidths<Op::Multiply, true>(a.From(done), b.From(done), min, max, out.subspan(done));
   }
 };
 }

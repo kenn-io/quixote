@@ -198,7 +198,7 @@ void SourceReplay::Cancel(Input& input) {
     std::shared_ptr<PollLease> lease;
     {
       std::lock_guard lock(mutex_);
-      lease = std::exchange(poll_lease_, nullptr);
+      lease = poll_lease_;  // It stays there, see Pipeline::CancelPoll().
     }
     RetirePollLease(lease);
   }
@@ -310,7 +310,7 @@ InvokeResult SourceReplay::RunPoll(QueryState& query, const std::shared_ptr<Inpu
     std::lock_guard guard(mutex_);
     lease = poll_lease_;
   }
-  if (!lease) return InvokeResult::Ready;
+  if (!lease || lease->IsDone()) return InvokeResult::Ready;  // Nobody needs more rows.
   BatchPoll polled = BatchEnd{};
   try {
     polled = input->poll_source->PollNext(PollLease::MakeWake(lease));
@@ -400,10 +400,7 @@ InvokeResult SourceReplay::RunPoll(QueryState& query, const std::shared_ptr<Inpu
     {
       std::lock_guard guard(mutex_);
       reading_ = false;
-      if (Stopped()) {
-        poll_lease_.reset();
-        retire = true;
-      }
+      retire = Stopped();
     }
     if (retire) RetirePollLease(lease);
     return InvokeResult::Waiting;

@@ -94,7 +94,7 @@ constexpr int kRows = 12'000, kGroups = 4'000;
 Table Numbers(const std::string& large) {
   Session session(MakeTestRuntime({1, 1, 512 << 20}), 256 << 20);
   const auto rows = std::to_string(kRows), groups = std::to_string(kGroups);
-  const auto made = session.Sql("SELECT i, i % " + groups + " AS g, 1 AS one, i // 8 * 769 % 1500 AS run, (CASE WHEN i % 11 = 0 THEN 18446744073709551621 WHEN i % 200 = 3 THEN (1 - i // 200 % 2 * 2) * " + large +
+  const auto made = session.Sql("SELECT i, i % " + groups + " AS g, 1 AS one, i // 8 * 769 % 1500 AS run, (CASE WHEN i % 11 = 0 THEN 18446744073709551621 WHEN i % 200 = 3 AND i < " + groups + " THEN (1 - i // 200 % 2 * 2) * " + large +
                                 " + (i + " + groups + ") % " + rows + " * 37 % 100003 ELSE i * 37 % 100003 END)::DECIMAL(38, 0) AS d, CASE WHEN i % 11 <> 0 THEN 0 END::DECIMAL(38, 0) AS there"
                                 " FROM range(" + rows + ") AS r(i) ORDER BY i").Collect();
   auto schema = made.schema();
@@ -125,7 +125,8 @@ const std::vector<std::string> kWindows{
 // Statements that group, compare or carry the value itself. The last one is the way out that the error names.
 const std::vector<Call> kStatements{
     {"SELECT d, count(*) FROM t GROUP BY d"}, {"SELECT DISTINCT d FROM t"}, {"SELECT d FROM t ORDER BY d DESC NULLS LAST LIMIT 90", true}, {"SELECT i, d FROM t WHERE d > 900", true},
-    {"SELECT t.i, t.d FROM t JOIN t AS u ON t.d = u.d AND t.i = u.i", true}, {"SELECT d::DECIMAL(38, 2) AS x, count(*) FROM t GROUP BY 1", true}};
+    {"SELECT t.i, t.d FROM t JOIN t AS u ON t.d = u.d AND t.i = u.i"}, {"SELECT t.i, u.i AS j FROM t JOIN t AS u ON t.d = u.d"}, {"SELECT t.i, u.i AS j FROM t LEFT JOIN (SELECT i, d FROM t WHERE i < 900) AS u ON t.d = u.d"},
+    {"SELECT i FROM t WHERE NOT EXISTS (SELECT 1 FROM t AS u WHERE u.d = t.d AND u.i % 2 = 0)"}, {"SELECT d::DECIMAL(38, 2) AS x, count(*) FROM t GROUP BY 1", true}};
 
 // Every number fits into 64 bits, or not all do. A grouping goes into partitions from so many groups on, or with 0 as it does by itself.
 void ExactOrAnError(bool fits, size_t partitioned) {

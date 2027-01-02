@@ -14,6 +14,12 @@ struct ScanKeyFilter {
   size_t column;  // Index in the eager column list.
   const RuntimeFilter* filter;
 };
+// What a context has seen of one of these filters. A join that compares the keys of all rows itself can do without it, and if nearly every
+// row passes, a test of each one costs more than it saves.
+struct KeyTrial {
+  uint64_t tested = 0, left_out = 0;  // rows since the last decision
+  uint64_t rest = 0;                  // rows that pass without a test before the next ones are tested again
+};
 struct KernelScratch;
 struct ProfileSlot;
 struct ScanWork {
@@ -35,8 +41,13 @@ struct ScanWork {
   // The same for the entries of a dictionary, which are tested once. So a wrong guess costs little there, and what the
   // rows before them took does not count.
   double entry_room = std::numeric_limits<double>::infinity();
-  bool any_key = false;  // The rows pass `runtime_filters` without a comparison, if that is not worth it.
-  uint64_t keys_tested = 0, keys_left_out = 0;  // The scan adds the rows that it compared with `runtime_filters`, and those that had none of the keys.
+  // One for each of `runtime_filters`, or none if all rows have to be tested. The scan counts in them.
+  std::span<KeyTrial> key_trials{};
+  bool Rests(size_t key) const { return key < key_trials.size() && key_trials[key].rest; }
+  bool TestsKeys() const {
+    for (size_t k = 0; k < runtime_filters.size(); ++k) if (!Rests(k)) return true;
+    return false;
+  }
   uint64_t tested_rows = 0;  // For how many rows the scan has just evaluated the predicates.
   bool cut = false;          // Whether there were more rows than fit.
   // Rows that leave unseen take no room. A call can pass so many of them, if that is more than it may take.

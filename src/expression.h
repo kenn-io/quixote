@@ -571,6 +571,7 @@ struct BoundExpr {
 // Whoever computes it earlier or for more rows must not: an error on a row that a WHERE or a CASE leaves out is wrong.
 // The same can hold for a time to which a constant interval is added, as it only leaves its type far outside of the times that data has. But
 // whoever gives a condition to an earlier step has to say so: TimesMayHide for these alone, and AllMayHide for both.
+// With MayHide and AllMayHide, it also does not count that the texts that || makes can take more than 2 GiB.
 // Accepted also leaves out decimals that become too large. It is for whoever takes that error for a much faster plan.
 enum class Overflow { Fails, TimesMayHide, MayHide, AllMayHide, Accepted };
 template <typename Visit>
@@ -720,6 +721,9 @@ BoundPlan BindGroupBy(const BoundPlan&, const std::vector<Expr>& keys,
 bool CanFailOnAnyRow(const BoundExpr&, Overflow overflow = Overflow::Fails);
 // The largest value, without its sign, that an integer expression can have by its types and literals.
 Int128 LargestInteger(const BoundExpr&);
+// Whether only a whole column can be computed this way: what makes or reads the key of a list, struct or map, and the parts of a
+// series. It can be no part of another expression, so it must not take the place of a column in one.
+bool IsWholeColumn(const BoundExpr&);
 // Whether the expression has no more than `room` nodes, where a shared one counts each time. A pass that puts expressions
 // in place of columns needs a limit: each of some nested selects can use a column twice.
 bool IsShort(const BoundExpr&, int& room);
@@ -778,6 +782,7 @@ struct ScanProjection {
   uint64_t accepts_coded_text = 0;
   // See OutputState::gathers_text. And the physical columns of those which no other slot needs as text.
   std::vector<bool> gathers_text;
+  bool sorts_all = false;  // See OutputState::sorts_all.
   std::vector<size_t> gathered_text;
   // Those of them whose filter slots may have the numbers too, because all conditions on them can do with these.
   std::vector<size_t> coded_filters;
@@ -814,6 +819,7 @@ struct ScanProjection {
   // The consumer takes no more than this many of the rows that pass the filter, the first ones in the order of the file. The
   // scan may skip those behind them.
   uint64_t wanted_rows = UINT64_MAX;
+  bool stops_early = false;  // A limit follows, and nobody knows how many rows of the file it needs, as behind a join.
 };
 // Predicates and values are remapped to their respective input column lists.
 // A column named as `first_filter` takes the first filter slot if a predicate reads it.

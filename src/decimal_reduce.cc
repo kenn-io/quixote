@@ -2,6 +2,7 @@
 #include "decimal_reduce.h"
 #include "kernels_ext.h"
 #include "kernels_visit.h"
+#include "simd_filter.h"
 #include "vendor/arrow/bit_util.h"
 #include "quixote/error.h"
 #include <bit>
@@ -43,11 +44,7 @@ uint64_t DecimalProduct::Accumulate(const FilterRanges& ranges, const Column& a,
     std::memcpy(&value, column.values.data() + i * 8, 8);
     return value;
   };
-  const auto present = [](const Column& column, uint64_t i) {
-    return !column.validity.size() || ((uint8_t(column.validity.data()[i / 8]) >> (i % 8)) & 1);
-  };
-  const bool narrow = !a.validity.size() && !b.validity.size() &&
-      product_type.precision() >= 19 && (!subtract ||
+  const bool narrow = product_type.precision() >= 19 && (!subtract ||
       (factor_type.precision() >= 10 && constant >= INT32_MIN && constant <= INT32_MAX));
   uint64_t valid = 0, matched = 0;
   for (uint64_t row = 0; row < count; row += 64) {
@@ -58,6 +55,9 @@ uint64_t DecimalProduct::Accumulate(const FilterRanges& ranges, const Column& a,
       if (!mask) break;
     }
     if constexpr (count_matches) matched += std::popcount(mask);
+    for (const auto* column : {&a, &b})
+      if (mask && column->validity.size())
+        mask &= ValidityMask(reinterpret_cast<const uint8_t*>(column->validity.data()), column->offset + begin + row, n);
     while (mask) {
       const auto lane = std::countr_zero(mask);
       const auto i = begin + row + lane;
@@ -73,7 +73,6 @@ uint64_t DecimalProduct::Accumulate(const FilterRanges& ranges, const Column& a,
         }
       }
       mask &= mask - 1;
-      if (!present(a, a.offset + i) || !present(b, b.offset + i)) continue;
       auto right = load(b, b.offset + i);
       if (subtract && (__builtin_sub_overflow(constant, right, &right) || !FitsDecimal(right, factor_type)))
         ThrowAt(product->right->place, ErrorCode::Invalid, FailureMessage(*product->right));
