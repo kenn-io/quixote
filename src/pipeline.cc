@@ -1238,25 +1238,22 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
 
   // Whether keys that each context meets in order are not in order over the whole input, as with several sorted files. Then the groups
   // of all contexts have to be merged after all, and until then nearly every row is a group of its own. The row groups of a file tell
-  // it, and a few keys of a table in memory. Of other inputs nobody knows it. Call it without the lock, as it looks at all of that when
-  // it is asked for the first time. Two contexts that ask then find the same.
+  // it, and a few keys of a table in memory. Of other inputs nobody knows it. Call it without the lock: whoever asks first looks at
+  // all of that. Until it has, the others hear that nobody knows. If any groups will do, there is no need to divide them.
   bool OutOfOrder() {
-    auto known = out_of_order_.load(std::memory_order_relaxed);
-    if (known == Known::Nothing) {
-      const bool out = plan_->keys.size() == 1 && plan_->keys.front()->op == Op::Column &&
-          (scan_key_ ? scan_->IsOutOfOrder(*scan_key_) : input_->table && OutOfOrder(*input_->table, *plan_));
-      known = out ? Known::Yes : Known::No;
-      out_of_order_.store(known, std::memory_order_relaxed);
-    }
-    return known == Known::Yes;
+    auto known = Known::Nothing;
+    if (Page() || !out_of_order_.compare_exchange_strong(known, Known::Asked, std::memory_order_relaxed)) return known == Known::Yes;
+    const bool out = plan_->keys.size() == 1 && plan_->keys.front()->op == Op::Column &&
+        (scan_key_ ? scan_->IsOutOfOrder(*scan_key_) : input_->table && OutOfOrder(*input_->table, *plan_, resource_.get()));
+    out_of_order_.store(out ? Known::Yes : Known::No, std::memory_order_relaxed);
+    return out;
   }
-  static bool OutOfOrder(const Table& table, const BoundPlan& plan) {
+  static bool OutOfOrder(const Table& table, const BoundPlan& plan, std::pmr::memory_resource* memory) try {
     const auto& key = *plan.keys.front();
     if (key.type.is_unsigned_integer() ||
         !std::ranges::all_of(plan.predicates, [](const auto& e) { return IsNonThrowingScanExpr(*e, Overflow::Fails); })) return false;
-    std::pmr::monotonic_buffer_resource memory;
-    KernelScratch scratch(&memory);
-    std::pmr::vector<uint32_t> kept(&memory);
+    KernelScratch scratch(memory);
+    std::pmr::vector<uint32_t> kept(memory);
     const uint64_t step = std::max<uint64_t>(1, table.num_rows() / 512);
     std::optional<int64_t> previous;
     uint64_t begin = 0, next = 0;
@@ -1277,6 +1274,9 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       begin += batch.num_rows();
     }
     return false;
+  } catch (const EngineError& error) {
+    if (error.code() != ErrorCode::ResourceLimit) throw;
+    return false;  // Without memory for a row, nobody knows it.
   }
 
   // Whether the contexts should go on with their own tables although there are many groups. All groups so far would have to
@@ -6824,7 +6824,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
   static constexpr uint64_t kUnknownRows = uint64_t{1} << 23;
   bool input_rows_known_ = false;
   std::optional<size_t> scan_key_;  // The only key of a grouping, as the scan knows it.
-  enum class Known : uint8_t { Nothing, No, Yes };
+  enum class Known : uint8_t { Nothing, Asked, No, Yes };
   std::atomic<Known> out_of_order_{Known::Nothing};  // See OutOfOrder.
   // Whether the set of a distinct aggregate knows all groups but those without a value, and nothing else needs them.
   bool sets_have_groups_ = false;
