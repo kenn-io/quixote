@@ -209,11 +209,15 @@ After that commit, only documents, examples, tests and the version may change, a
   see a loss of less than about a fifth in a single case, and not what happens with little memory or several files.
 - **A release that only repairs the last one** comes from a branch of its tag, such as `release/0.10.1`, so that nothing else has to be
   tested. No workflow starts there by itself: start all five with `gh workflow run NAME --ref BRANCH`, and call `github_release.sh` with
-  `QUIXOTE_RELEASE_BRANCH=<branch>`. Afterwards, bring its notes and its version to `main`.
+  `QUIXOTE_RELEASE_BRANCH=<branch>`. Such runs build without a cache, so a job of the sanitizers can reach its time limit before any test
+  has run. Start that job again with `gh run rerun RUN --failed`. Afterwards, bring its notes and its version to `main`.
 - **Measured before the tag?** The tag builds all packages anew. `publish_check.sh RUN COMMIT VERSION EARLIER_RUN` says whether they hold the
   same code as those of a run of `wheels.yml` at the same commit. The files themselves always differ, because they have times inside.
 - **What the changelog says about behavior:** `claims.py` prints what a release answers where something has changed. Run it with the last
   release and with the new wheel, and compare. Each line that differs has to be in the changelog. Add the cases of the new release first.
+- **The same question in other words:** `changed_queries.py OLD NEW TABLES` asks about twenty questions in several ways each, over tables of
+  TPC-H as they are, in random order, with gaps in the keys, with `DECIMAL` keys and with NULLs. It finds what is slower than in the last
+  release, and ways that do not agree. Run it before each freeze. With `--parallel 3` and 24 free processors it takes two to three minutes.
 - **Old numbers in the guide:** `check_site.py FOLDER --mentions <last version>` shows where the website still names the last release.
 - **If a job of the publish run fails,** read why. Only a fault of the machine may be answered with `gh run rerun RUN --failed`, once, and
   then step 4 again. The tag stays where it is. Repair anything else on `main` and release it as the next version.

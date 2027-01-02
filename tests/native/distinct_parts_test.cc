@@ -7,6 +7,7 @@
 #include <iostream>
 #include <optional>
 #include <random>
+#include <semaphore>
 #include <set>
 #include <string>
 #include <thread>
@@ -185,26 +186,99 @@ void RepeatsDoNotPileUp() {
   }
 }
 
-// Texts take more than their rows. If they ask for their memory, few rows may wait once their texts take a quarter of what is free: here one of
-// 4 MiB. The 4,000 different texts take almost one, and without that rule 32,000 rows could wait for a pass, with more than twice the limit.
+// The system can stop a thread in the middle of a pass. The others go on, and what comes for its partition must not hold the texts of all partitions.
+// Here the first context stops at the first memory that its pass asks for. The second one brings the other rows, among them 2,000 texts that the first
+// one did not have. An eighth of them are for that partition, or all.
+struct StoppedPass {
+  size_t rows, first;  // So many are from the first context.
+  size_t length = 200;
+  bool one_partition = false;
+  uint64_t limit = 16 << 20;
+  size_t left = SIZE_MAX;     // So many times the second context gets memory.
+  size_t largest = SIZE_MAX;  // And no more than that at once.
+};
+// Returns the most that was taken, or nothing if the second context got too little.
+std::optional<size_t> TakenBeside(const StoppedPass& test) {
+  const Input input{"repeats", Kind::Text, test.rows, [&](size_t i) {
+    const auto bytes = std::string(test.length, 'x') + std::to_string(i < test.first ? i % 1'000 : 1'000 + i * 7919 % 2'000);
+    return Row{{}, 0, bytes, HashText(bytes) >> (test.one_partition ? 3 : 0)};
+  }, 32, 8, 2};
+  class Stops final : public std::pmr::memory_resource {
+   public:
+    Counted counted;
+    const DistinctParts* parts = nullptr;  // Of these, the first pass stops.
+    std::binary_semaphore stopped{0}, goes_on{0};
+
+   private:
+    void* do_allocate(size_t bytes, size_t alignment) override {
+      if (parts && parts->AnyIsBusy()) {
+        parts = nullptr;
+        stopped.release();
+        goes_on.acquire();
+      }
+      return counted.allocate(bytes, alignment);
+    }
+    void do_deallocate(void* p, size_t bytes, size_t alignment) override { counted.deallocate(p, bytes, alignment); }
+    bool do_is_equal(const std::pmr::memory_resource& other) const noexcept override { return this == &other; }
+  };
+  Stops memory;
+  std::optional<size_t> most = 0;
+  {
+    DistinctParts parts(&memory, Budget(test.limit), input.kind, false, input.contexts, input.partitions, input.block_rows, kPassRows);
+    memory.parts = &parts;
+    std::thread first([&] {
+      for (size_t begin = 0; begin < test.first; begin += input.batch) Add(parts, input.kind, 0, Batch(input, begin));
+      memory.stopped.release();  // If no pass asked for memory, nobody waits for that.
+    });
+    memory.stopped.acquire();
+    const bool stopped = !memory.parts;
+    memory.counted.fail_at = test.left == SIZE_MAX ? SIZE_MAX : memory.counted.allocations + test.left;
+    memory.counted.largest = test.largest;
+    try {
+      for (size_t begin = test.first; begin < input.rows; begin += input.batch) {
+        Add(parts, input.kind, 1, Batch(input, begin));
+        most = std::max<size_t>(*most, memory.counted.live);
+      }
+    } catch (const EngineError&) {
+      most.reset();
+    }
+    memory.counted.fail_at = memory.counted.largest = SIZE_MAX;
+    memory.goes_on.release();
+    first.join();
+    CHECK(stopped);
+    if (most) {
+      for (size_t c = 0; c < input.contexts; ++c) parts.Flush(c);
+      Finish(input, parts);
+    }
+  }
+  CHECK(memory.counted.live == 0);
+  return most;
+}
+
+// Texts take more than their rows. So few rows may wait once their texts take a quarter of what is free: here one of 4 MiB. The 4,000 different
+// texts take almost one. With plenty of memory 32,000 rows can wait for a pass, and take more than twice that.
 void TextsDoNotPileUp() {
   const Input input{"repeats", Kind::Text, 80'000, [](size_t i) { const auto bytes = std::string(200, 'x') + std::to_string(i * 7919 % 4'000); return Row{{}, 0, bytes, HashText(bytes)}; }, 32, 8, 1};
   constexpr uint64_t limit = 4 << 20;
-  for (const bool asks : {true, false}) {
+  for (const bool little : {true, false}) {
     Counted memory;
-    DistinctParts parts(&memory, Budget(limit), input.kind, false, input.contexts, input.partitions, input.block_rows, 4'096);
-    GrowthRoom room(0);
-    if (asks) parts.AskForRoom(&room);
+    DistinctParts parts(&memory, Budget(little ? limit : 1 << 30), input.kind, false, input.contexts, input.partitions, input.block_rows, 4'096);
     size_t most = 0;
     for (size_t begin = 0; begin < input.rows; begin += input.batch) {
       Add(parts, input.kind, begin / input.batch % input.contexts, Batch(input, begin));
       most = std::max<size_t>(most, memory.live);
     }
-    CHECK(asks ? most < limit : most > 2 * limit);
+    CHECK(little ? most < limit : most > 2 * limit);
     for (size_t c = 0; c < input.contexts; ++c) parts.Flush(c);
-    parts.AskForRoom(nullptr);
     Finish(input, parts);
   }
+  // Beside a pass that is stopped, the texts of all rows are 12 MiB here, and the different ones a bit more than half a MiB.
+  CHECK(TakenBeside({.rows = 64'000, .first = 4'000}).value() < 6 << 20);
+  size_t failures = 0;
+  while (!TakenBeside({.rows = 12'000, .first = 4'000, .limit = 2 << 20, .left = failures + 1})) ++failures;
+  CHECK(failures > 30);
+  // Long texts stay in the common blocks, which have 1 MiB each. A copy for 32 rows would take more.
+  CHECK(TakenBeside({.rows = 1'200, .first = 600, .length = 40'000, .one_partition = true, .largest = 9 << 17}));
 }
 
 // The same for a long input with few different numbers. Far more rows come than may wait, so this needs one pass after the other.
