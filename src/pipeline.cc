@@ -293,6 +293,7 @@ struct GroupSpill {
     uint64_t begin = 0, rows = 0;
     Selection selection;
     uint64_t place = 0;  // Of the first row of the columns. See KernelScratch, which a flush replaces.
+    uint64_t new_read = 0;  // See GroupContext. The whole batch counts once its last rows are in the groups.
   };
   GroupSpill(std::pmr::memory_resource* resource, size_t contexts, uint64_t limit, const BoundPlan& plan,
              size_t distinct_operands = 0)
@@ -1180,9 +1181,12 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
   // So many rows of the input are behind this context, before any filter and also if nothing of them is left. An estimate of
   // what the filter leaves over needs this number: a scan can hand on what passed without the rows between. Rows that the
   // scan hides do not belong to the input, and input_rows_ does not count them either. See ScanWork::count_hidden.
-  void CountInput(std::size_t index, uint64_t rows) {
+  void CountInput(std::size_t index, uint64_t rows, bool skipped = false) {
     if (distinct_) distinct_->CountInput(index, rows);
     if (census_) groups_[index].read_rows += rows;
+    if (plan_->keys.empty()) return;
+    if (skipped) skipped_input_.fetch_add(rows, std::memory_order_relaxed);
+    else groups_[index].new_read += rows;
   }
 
   // From so many groups in a context on, the grouping makes partitions.
@@ -1196,22 +1200,22 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
                                 RadixGroupState::TableLimit(*plan_, contexts, LastCacheBytes(contexts), memory));
   }
 
-  // Whether this context should go on with its own table although there are many groups. All groups so far would have to move
-  // to the partitions, which takes longer than to merge the tables at the end, and only the rows that still come gain from
-  // it. After half of the input they are too few. And before that, a table of moderate size is as good if it makes
-  // one group of several rows: the keys of real data often come in clusters, and then each context meets others.
-  // `expected` is how many groups the table will have if the rest of the input is like the rows so far. Keys in random order
-  // give fewer. The tables may take a quarter of the free memory for them. If more rows came than were expected, nobody
-  // knows how many will. Call it with the lock.
-  bool TablePays(size_t index) const {
+  // Whether the contexts should go on with their own tables although there are many groups. All groups so far would have to
+  // move to the partitions, and only the rows that still come gain from it. Near the end of the input they are too few. How
+  // near is counted for all contexts together, since it is chance which of them asks and how much that one has grouped. Rows
+  // that the scan skips do not count: it can rule out most of a file before the first row is grouped. The tables may take a
+  // quarter of the free memory for more groups, if the rest of the input is like the rows so far. If nobody knows how many
+  // rows come, or more came than were expected, the end can be far away. Call it with the lock.
+  bool TablesPay() const {
+    constexpr double kNearTheEnd = 0.85;
     if (!input_rows_known_ || partition_limit_ <= RadixGroupState::kTightActivateGroups) return false;
-    uint64_t read = 0;  // By all contexts, since the last ones that read can take more than their share.
-    for (const auto& context : groups_) read += context.input_rows;
-    if (read > input_rows_) return false;
-    const auto groups = static_cast<double>(groups_[index].state->size()), rows = static_cast<double>(groups_[index].input_rows);
-    const double expected = groups * static_cast<double>(input_rows_) / static_cast<double>(read);
-    if (expected > 2 * groups && (rows < 2.5 * groups || expected > static_cast<double>(RadixGroupState::kActivateGroups))) return false;
-    return (expected - groups) * static_cast<double>(groups_.size() * GroupRowBytes()) <= static_cast<double>(GroupHeadroom()) / 4;
+    const auto skipped = skipped_input_.load(std::memory_order_relaxed);
+    if (grouped_input_ + skipped > input_rows_) return false;
+    const auto share = static_cast<double>(grouped_input_) / static_cast<double>(input_rows_ - skipped);
+    if (share < kNearTheEnd) return false;
+    uint64_t groups = 0;
+    for (const auto& context : groups_) groups += context.settled;
+    return static_cast<double>(groups * GroupRowBytes()) * (1 / share - 1) <= static_cast<double>(GroupHeadroom()) / 4;
   }
 
   // Adds the new groups of this context to the census. Returns whether there are so many that the partitions should not
@@ -1341,8 +1345,8 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     ScanWork scan_work;
     scan_work.filter_profile = output_->filter_op;
     scan_work.scan_profile = output_->scan_op;
-    // Not `distinct_`: another context can let go of that at the end, and this one does not hold the lock yet.
-    scan_work.count_hidden = output_->scan_op || has_distinct_ || census_;
+    // Not `distinct_` or `groups_`: another context can change these at the end, and this one does not hold the lock yet.
+    scan_work.count_hidden = output_->scan_op || has_distinct_ || !plan_->keys.empty();
     InvokeResult result;
     do {
       result = InvokeBatch<spillable>(query, index, remaining, scan_work);
@@ -1736,6 +1740,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       count = tail.rows;
       selection = tail.selection;
       local.scratch.place = tail.place;
+      if (tail.new_read) groups_[index].new_read = tail.new_read;
       remaining = 0;
     } else if (scan_) {
       if (!plan_->predicates.empty() || !runtime_filters_.empty()) {
@@ -1755,7 +1760,8 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       if (output_->scan_op) work_phase.emplace(output_->scan_op);
       auto next = held && held->ended ? ScanResult{ScanStatus::Finished, {}, 0}
                                       : NextScanned(query, index, remaining, scan_work);
-      if (next.status == ScanStatus::Ready || next.status == ScanStatus::Skipped) CountInput(index, next.rows - next.hidden);
+      if (next.status == ScanStatus::Ready || next.status == ScanStatus::Skipped)
+        CountInput(index, next.rows - next.hidden, next.status == ScanStatus::Skipped);
       if (work_phase) {
         if (next.status == ScanStatus::Ready) work_phase->SwitchWork(*output_->op);
         else work_phase.reset();
@@ -1900,6 +1906,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
           tail = {columns, begin + n, count - n, {}, local.scratch.place};
           count = n;
         }
+        if (!plan_->keys.empty()) tail.new_read = std::exchange(groups_[index].new_read, 0);
         remaining = 0;
       }
     }
@@ -2095,6 +2102,10 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     {
       StateLock lock(*this);
       if (spillable && collects_numbers_) spill_->collected[index] = collected;
+      if (!groups_.empty() && groups_[index].state) {
+        groups_[index].settled = static_cast<uint32_t>(groups_[index].state->size());
+        grouped_input_ += std::exchange(groups_[index].new_read, 0);
+      }
       // A context may append groups only once the parallel merge is certain:
       // it then costs no merge that would not run anyway. That merge runs
       // when the contexts other than the largest hold 32,768 groups, and
@@ -2103,7 +2114,6 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       if (!radix_active_.load(std::memory_order_relaxed) && !groups_.empty() &&
           groups_[index].state && groups_[index].state->MayAppend() &&
           !group_merge_certain_.load(std::memory_order_relaxed)) {
-        groups_[index].settled = static_cast<uint32_t>(groups_[index].state->size());
         uint64_t total = 0, largest = 0;
         for (const auto& context : groups_) {
           total += context.settled;
@@ -2166,7 +2176,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
         if (const size_t set = PartitionedGroupingActivationGroups().load(std::memory_order_relaxed))
           threshold = set;
         if (!g.compact_sums() && g.KeyRanges().empty() && g.OrderedKeys().empty() &&
-            (many_groups || (batches >= 2 && g.size() > threshold) || g.size() > threshold * 2) && !TablePays(index) &&
+            (many_groups || (batches >= 2 && g.size() > threshold) || g.size() > threshold * 2) && !TablesPay() &&
             std::ranges::none_of(groups_, [](const GroupContext& context) { return context.bitmap; })) {
           const auto headroom = GroupHeadroom();
           // If almost every row starts a group, the initial table buys
@@ -6528,6 +6538,9 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
   // Whether the set of a distinct aggregate knows all groups but those without a value, and nothing else needs them.
   bool sets_have_groups_ = false;
   size_t partition_limit_ = RadixGroupState::kActivateGroups;  // See PartitionLimit.
+  // So many of the input_rows_ are in the groups of all contexts, or a filter has dropped them. And so many the scan has skipped.
+  uint64_t grouped_input_ = 0;
+  std::atomic<uint64_t> skipped_input_{0};
   bool passes_on_ = false;  // See PassesAllOn.
   std::optional<GroupCensus> census_;  // If the partitions can start early.
   GroupPruning pruning_;
