@@ -1,0 +1,55 @@
+# The different numbers for each of a few keys that are texts, or made of several columns. A key and a number can both be missing.
+
+statement ok
+CREATE TABLE calls AS SELECT range AS i, CASE WHEN range % 17 > 0 THEN 'phone ' || range % 17 % 5 END AS phone, range % 2 = 0 AS own, CASE WHEN range % 7 > 0 THEN range * 31 % 211 * 1000000007 END AS person, range % 13 / 4.0 AS length FROM range(3000)
+
+query
+SELECT phone, count(DISTINCT person) AS persons FROM calls GROUP BY phone ORDER BY phone
+----
+phone utf8  persons int64
+phone 0     208
+phone 1     211
+phone 2     207
+phone 3     208
+phone 4     208
+NULL        151
+
+query
+SELECT phone, own, count(DISTINCT person) AS persons FROM calls WHERE i % 3 > 0 GROUP BY phone, own ORDER BY persons DESC, phone, own LIMIT 4
+----
+phone utf8  own boolean  persons int64
+phone 1     false        168
+phone 1     true         167
+phone 2     false        134
+phone 3     false        134
+
+# A row without a number counts as one more here.
+query
+SELECT phone, count(*) AS n FROM (SELECT DISTINCT phone, person FROM calls WHERE i < 400) AS q GROUP BY phone ORDER BY phone
+----
+phone utf8  n int64
+phone 0     54
+phone 1     65
+phone 2     54
+phone 3     54
+phone 4     53
+NULL        21
+
+# Numbers with a point, where the two zeros are one value, and a key that is computed.
+query
+SELECT upper(phone) AS p, count(DISTINCT CASE WHEN i % 5 = 0 THEN -0.0 ELSE length END) AS n FROM calls GROUP BY p ORDER BY p DESC LIMIT 3
+----
+p utf8   n int64
+PHONE 4  13
+PHONE 3  13
+PHONE 2  13
+
+# All numbers are missing for one key.
+query
+SELECT phone, count(DISTINCT CASE WHEN phone <> 'phone 1' THEN person END) AS persons FROM calls GROUP BY phone ORDER BY phone LIMIT 3
+----
+phone utf8  persons int64
+phone 0     208
+phone 1     0
+phone 2     207
+

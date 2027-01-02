@@ -51,7 +51,7 @@ const Table& Rows() {
         "(r % 23 * 100000000000003)::DECIMAL(30, 2) AS wide, CASE r % 7 WHEN 0 THEN 'NaN'::DOUBLE WHEN 1 THEN -0.0::DOUBLE WHEN 2 THEN 0.0::DOUBLE ELSE r % 7 / 4.0 END AS point, "
         "DATE '2026-01-01' + (r % 31)::INTEGER AS day, r % 2 = 0 AS flag, "
         "CASE WHEN x % 11 > 0 THEN x * 1000000007 END AS v_large, (x - 2500)::INTEGER AS v_small, CASE x % 9 WHEN 0 THEN 'NaN'::DOUBLE WHEN 1 THEN -0.0::DOUBLE WHEN 2 THEN 0.0::DOUBLE ELSE x / 8.0 END AS v_point, "
-        "DATE '2000-01-01' + x::INTEGER AS v_day, TIMESTAMP '2026-01-01' + INTERVAL 1 SECOND * x AS v_time, (x / 100.0)::DECIMAL(12, 2) AS v_decimal, NULL::BIGINT AS v_none, 'value ' || x AS v_text "
+        "DATE '2000-01-01' + x::INTEGER AS v_day, TIMESTAMP '2026-01-01' + INTERVAL 1 SECOND * x AS v_time, (x / 100.0)::DECIMAL(12, 2) AS v_decimal, NULL::BIGINT AS v_none, r // 4 * 1000003 AS v_runs, 'value ' || x AS v_text "
         "FROM (SELECT range AS r, range * 7919 % 5003 AS x FROM range(" + std::to_string(kRows) + ")) AS q").Collect());
   }();
   return rows;
@@ -110,7 +110,7 @@ void EveryKindOfKeyAndValue() {
   for (const std::string keys : {"text", "long_text", "wide", "text, flag", "number, flag", "day", "long_text, flag", "flag, point, wide IS NULL", "point"})
     for (const auto from : kAll)
       if (!Compare(count(keys, "v_large"), from)) throw std::runtime_error("no sets: " + keys + ", from " + std::to_string(int(from)));
-  for (const std::string x : {"v_small", "v_point", "v_day", "v_time", "v_decimal", "v_large % 1000 * 3", "CASE WHEN r % 3 > 0 THEN v_large END"})
+  for (const std::string x : {"v_small", "v_point", "v_day", "v_time", "v_decimal", "v_runs", "v_large % 1000 * 3", "CASE WHEN r % 3 > 0 THEN v_large END"})
     if (!Compare(count("text", x))) throw std::runtime_error("no sets: " + x);
   CHECK(Compare(count("text, flag", "v_large") + " ORDER BY n DESC, text, flag LIMIT 7"));
   CHECK(!Compare(count("text, number", "v_large")));  // There are too many of these.
@@ -124,13 +124,13 @@ void EveryKindOfKeyAndValue() {
   Compare("SELECT text, count(DISTINCT v_large) AS n, count(DISTINCT v_small) AS m FROM rows GROUP BY text");
 }
 
-// The first rows have few keys, and then each has one of its own. Then there are so many that all contexts add to the same counts, and
-// that they go out in several batches.
+// The first rows have few keys. Later there are more: one new key in each batch, some hundred at once, or so many that all contexts add to
+// the same counts, and that they go out in several batches.
 void ManyKeysAfterAll() {
   const Small small;
   Session maker(MakeTestRuntime({2, 1, uint64_t{1} << 30}), 512 << 20);
-  for (const int64_t later : {700, 50'000}) {
-    const auto rows = InBatchesOf(kBatchRows, maker.Sql("SELECT 'key ' || CASE WHEN r < 6000 THEN r % 7 ELSE r % " + std::to_string(later) + " END AS text, r * 7919 % 20011 AS v FROM (SELECT range AS r FROM range(56000)) AS q").Collect());
+  for (const std::string later : {"CASE WHEN r % 300 = 11 THEN r // 300 ELSE r % 5 END", "r % 700", "r % 50000"}) {
+    const auto rows = InBatchesOf(kBatchRows, maker.Sql("SELECT 'key ' || CASE WHEN r < 6000 THEN r % 7 ELSE " + later + " END AS text, r * 7919 % 20011 AS v FROM (SELECT range AS r FROM range(56000)) AS q").Collect());
     CHECK(Compare("SELECT text, count(DISTINCT v) AS n FROM rows GROUP BY text", From::Table, rows));
   }
 }
@@ -155,7 +155,7 @@ void WhenItIsUsed() {
   };
   const auto few = [&](const auto& key, uint64_t rows) {
     const auto a = sample(key, 0), b = sample(key, 50'000);
-    return PairCounts::CanBeFew(a, kPairs, rows) && PairCounts::CanBeFew(b, kPairs, rows) && PairCounts::SameKeys(a, b);
+    return PairCounts::AreFew(a.keys, kPairs, rows) && PairCounts::AreFew(b.keys, kPairs, rows) && PairCounts::AreFew(PairCounts::KeysOfBoth(a, b), kPairs, rows);
   };
   const auto one_of = [](int64_t keys) { return [keys](int64_t, int64_t random) { return random % keys; }; };
   CHECK(few(one_of(1), 10'000'000) && few(one_of(100), 10'000'000) && few(one_of(8'000), 10'000'000) && !few(one_of(40'000), 10'000'000) && !few(one_of(10'000'000), 1'000'000'000));
@@ -171,6 +171,33 @@ void WhenItIsUsed() {
 
 const std::vector<std::string> kQueries{"SELECT text, count(DISTINCT v_large) AS n FROM rows GROUP BY text", "SELECT long_text, flag, count(DISTINCT v_small) AS n FROM rows WHERE r % 7 > 0 GROUP BY long_text, flag ORDER BY n DESC LIMIT 5",
                                         "SELECT a.text, n, m FROM (SELECT text, count(DISTINCT v_large) AS n FROM rows GROUP BY text) AS a JOIN (SELECT text, count(DISTINCT v_day) AS m FROM rows GROUP BY text) AS b ON a.text = b.text"};
+
+// With little memory most contexts wait for a place among those that make a table of pairs. Once sets take the pairs, nobody needs one. So
+// all of them have to get up then.
+void AllJoinInOnceThereAreSets() {
+  const Small small;
+  ReadAheadSettings().step_rows = 2 * kBatchRows;  // The more rows a step has, the more memory counts as little.
+  size_t waited = 0;
+  for (uint64_t limit = 1200 << 10; limit < 2400 << 10; limit += 50 << 10)
+    for (uint64_t seed = 0; seed < 4; ++seed) {
+      const auto [runtime, order] = ChosenOrder::Make({5, 1, uint64_t{1} << 30}, ChosenOrder::Calls::AreSteps);
+      order->Seed(seed);
+      Session session(runtime, limit);
+      session.RegisterTable("rows", Rows());
+      PrepareMergeHooks().places = PrepareMergeHooks().joined = 0;
+      auto query = QueryAccess::StartCollect(session.Sql("SELECT text, flag, count(DISTINCT v_large) AS n FROM rows GROUP BY text, flag"), {.profile = true});
+      order->RunAll();
+      try {
+        if (!CountsPairs(query.Finish()) || !PrepareMergeHooks().places) continue;
+      } catch (const EngineError& error) {
+        CHECK(error.code() == ErrorCode::ResourceLimit);
+        continue;
+      }
+      ++waited;
+      if (PrepareMergeHooks().joined != 5) throw std::runtime_error(std::to_string(PrepareMergeHooks().joined) + " contexts joined in with " + std::to_string(limit >> 10) + " KiB, seed " + std::to_string(seed));
+    }
+  CHECK(waited > 3);
+}
 
 // Whenever all threads sleep, one more wake must find nothing to do. With little memory most contexts wait for a place first.
 void NobodyIsForgotten() {
@@ -269,6 +296,7 @@ int main() try {
   RUN(EveryKindOfKeyAndValue());
   RUN(ManyKeysAfterAll());
   RUN(WhenItIsUsed());
+  RUN(AllJoinInOnceThereAreSets());
   RUN(NobodyIsForgotten());
   RUN(AnEndInTheMiddle());
   RUN(RealThreads());

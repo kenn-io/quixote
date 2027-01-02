@@ -424,6 +424,17 @@ its pairs for good, and the second step passes the counts on. Else the whole pai
 partition, its rows wait until the input ends if there is memory for them, and the second step
 adds up what the partitions have counted for each key.
 
+Few keys that are texts or several columns need no second look at each pair, if `x` is a
+number. Once a context has more than 8,192 pairs, it looks at how many keys they have. If
+they are few, each key gets a number (`PairCounts`), and the pairs of that number and `x`
+go to the same sets as in one step. A context finds the number of a key in a small table of
+its own, and asks for one only if the key is new there. Rows with the same key often lie
+together, as those of a user do, so a context can see few keys at first and millions later.
+So two contexts compare the keys that they have met at different places. If one has met most
+of those of the other, the keys are few. If they have hardly any in common, nobody knows, and
+the pairs become groups as before. That is also so with a directory for the disk, because
+these sets do not write themselves out.
+
 If the keys choose, a key with very many pairs would keep one context busy while the others
 wait. Its partition is crowded: from then on its rows go to further partitions, which all
 columns of the pair choose. Then a pair can be in both. So at the end all contexts look up the
