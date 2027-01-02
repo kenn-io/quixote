@@ -1207,6 +1207,66 @@ void KeepRowsWhere(PlannerState& st, Relation& rel, const std::vector<ExprAst>& 
   if (!bound.empty()) rel.query = detail::QueryAccess::Filter(rel.query, std::move(bound));
 }
 
+// Whether a query forms groups, or makes its rows distinct.
+bool FormsGroups(const Query& query) {
+  for (const auto* plan = detail::QueryAccess::Data(query).plan.get(); plan; plan = plan->upstream.get())
+    if (plan->aggregate || plan->distinct != detail::BoundPlan::Distinct::None) return true;
+  return false;
+}
+
+// A condition on a column of one input also holds for every column that the joins make equal to it. Adds it to `further` for those that come out
+// of groups: below them it drops rows before they are grouped. Otherwise it depends on the order of the joins whether the groups learn of it. A
+// scan does not need it, as the join tells it which keys there are.
+void PassConditionsToGroups(const std::vector<ExprAst>& conditions, const std::vector<MultiLeafPred>& joined, const std::vector<Relation>& leaves,
+                            std::vector<std::vector<ExprAst>>& further) {
+  std::vector<bool> groups;
+  for (const auto& leaf : leaves) groups.push_back(FormsGroups(leaf.query));
+  if (std::ranges::find(groups, true) == groups.end()) return;
+  struct Column { size_t leaf; const ColumnRef* ref; };
+  std::vector<std::pair<Column, Column>> equal;
+  for (const auto& p : joined) {
+    if (p.synthetic_key_only || p.ast.kind != ExprKind::Binary || p.ast.text != "=" || p.lhs_deps.size() != 1 || p.rhs_deps.size() != 1) continue;
+    const size_t left = *p.lhs_deps.begin(), right = *p.rhs_deps.begin();
+    const auto *a = PlainColumn(leaves[left].columns, p.ast.args[0]), *b = PlainColumn(leaves[right].columns, p.ast.args[1]);
+    // As in ExecuteInnerJoinPair: other values can be equal without being the same. And a condition has to mean the same for both columns. A NULL
+    // without a type only looks like an INTEGER, and `//` tells a declared DECIMAL from a whole number that needs as many digits.
+    if (!a || !b || a->type != b->type || a->type.is_floating() || a->type.is_nested()) continue;
+    if (a->untyped_null || b->untyped_null || IsWhole(a->type, a->whole) != IsWhole(b->type, b->whole)) continue;
+    equal.push_back({{left, a}, {right, b}});
+  }
+  for (const auto& condition : conditions) {
+    std::set<size_t> deps;
+    if (ContainsSubquery(condition)) continue;
+    CollectLeafDeps(condition, leaves, deps);
+    if (deps.size() != 1) continue;
+    const size_t leaf = *deps.begin();
+    const ColumnRef* read = nullptr;
+    bool one = true;
+    ForEachColumn(condition, [&](const ExprAst& c) {
+      const auto* column = PlainColumn(leaves[leaf].columns, c);
+      one = one && column && (!read || read == column);
+      read = column;
+    });
+    if (!one || !read) continue;
+    std::vector<Column> same{{leaf, read}};
+    for (size_t i = 0; i < same.size(); ++i)
+      for (const auto& [a, b] : equal)
+        for (const auto& [from, to] : {std::pair(a, b), std::pair(b, a)})
+          if (from.ref == same[i].ref && std::ranges::find(same, to.ref, &Column::ref) == same.end()) same.push_back(to);
+    for (const auto& [other, column] : std::span(same).subspan(1)) {
+      if (!groups[other]) continue;
+      auto passed = condition;
+      ForEachColumn(passed, [&](ExprAst& c) {
+        c.qualifier = column->qualifier;
+        c.text = column->name;
+        c.physical = column->physical;
+      });
+      const auto known = [&](const ExprAst& c) { return AstStructurallyEqual(c, passed, &leaves[other].columns); };
+      if (std::ranges::none_of(conditions, known) && std::ranges::none_of(further[other], known)) further[other].push_back(std::move(passed));
+    }
+  }
+}
+
 // Plan a contiguous inner/comma join region with single-table pushdown, OR factor
 // extraction, selective uncorrelated IN pushdown, and cost-based DPccp join ordering.
 Relation PlanInnerRegion(PlannerState& st, std::vector<Relation> leaves,
@@ -1279,21 +1339,23 @@ Relation PlanInnerRegion(PlannerState& st, std::vector<Relation> leaves,
   // disjunction and all other join conditions) is guaranteed non-throwing and the target
   // leaf has no potentially throwing computations that the new filter would run ahead of.
   if (!st.inferred_params && !has_throwing_multi) {
-    std::vector<std::vector<ExprAst>> factors(leaves.size());
+    std::vector<std::vector<ExprAst>> factors(leaves.size()), further(leaves.size());
+    PassConditionsToGroups(preds, multi, leaves, further);
     for (const auto& pi : multi) {
       if (pi.synthetic_key_only || pi.ast.kind != ExprKind::Binary || pi.ast.text != "or") continue;
       auto leaf_filters = ExtractOrLeafFilters(st, pi.ast, leaves);
-      for (size_t i = 0; i < leaves.size(); ++i) {
-        for (auto& f : leaf_filters[i].filters) {
-          auto pb = CoerceTo(st, BindExpr(st, f, leaves[i].columns, nullptr, nullptr, Type::Boolean),
-                             Type::Boolean, f.pos);
-          if (!IsNonThrowingBound(leaves[i].columns, pb.expr)) continue;
-          // It is tested on the pairs of the join again. On all rows of the table, a text for each row costs more
-          // than the join if the filter keeps most of them.
-          if (ComputesText(leaves[i].columns, pb.expr)) continue;
-          f.follows = true;
-          factors[i].push_back(std::move(f));
-        }
+      for (size_t i = 0; i < leaves.size(); ++i) std::ranges::move(leaf_filters[i].filters, std::back_inserter(further[i]));
+    }
+    for (size_t i = 0; i < leaves.size(); ++i) {
+      for (auto& f : further[i]) {
+        auto pb = CoerceTo(st, BindExpr(st, f, leaves[i].columns, nullptr, nullptr, Type::Boolean),
+                           Type::Boolean, f.pos);
+        if (!IsNonThrowingBound(leaves[i].columns, pb.expr)) continue;
+        // It is tested on the pairs of the join again. On all rows of the table, a text for each row costs more
+        // than the join if the filter keeps most of them.
+        if (ComputesText(leaves[i].columns, pb.expr)) continue;
+        f.follows = true;
+        factors[i].push_back(std::move(f));
       }
     }
     for (size_t i = 0; i < leaves.size(); ++i) {
