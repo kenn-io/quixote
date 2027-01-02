@@ -168,6 +168,11 @@ Each row is from one pull request. "Before" is the code right before it, which h
 
 ### What can disappoint { #disappoint-0100 }
 
+- **`count(DISTINCT x)` of texts can take three to five times as long as in 0.9.0 with two to four threads, if there is a directory for temporary files.**
+  It then writes to disk as soon as it has about a quarter of its memory limit, also if all values would fit. 10 million rows with 2 million different
+  texts of 60 bytes, 2 threads and a limit of 512 MiB: 4.6 and not 1.5 seconds. On a machine with 2 threads and 4 GB, the default limit is small enough for
+  that. A higher `query_memory_limit` avoids it: with 1 GiB, the same count takes 0.9 seconds. Without such a directory, as by default, it does not happen.
+  If the values really do not fit, a count of values that repeat often takes two to three times as long. The next release will repair both (#1772, #1798).
 - **A copy of a Parquet file holds more memory** where it is faster now: with 32 threads and a limit of 2 to 4 GiB, 234 and not 27 MiB for three short
   columns, and up to about 1 GiB for 1 GiB of texts (#1667).
 - **A sort or join of a table in very many small pieces** copies them into larger ones, and can hold up to twice the memory for it. It does so only if the
@@ -187,9 +192,6 @@ Each row is from one pull request. "Before" is the code right before it, which h
   gets 13 to 26 % faster for that. With 4, one of two examples takes 5.7 and not 5.2 ms (#1675).
 - **`count(DISTINCT x)` by a key with one group for 64 rows** takes longer with 64 threads if all pairs are different: 182 and not 111 ms for 20 million
   rows (#1678).
-- **`count(DISTINCT x)` of values that repeat often** takes two to three times as long if the different ones do not fit into the memory of the query and it
-  goes to disk. With 200,000 different texts of 100 bytes in 3 million rows, 4 threads and a limit of 16 MiB, an example takes 6.4 and not 2.3 seconds.
-  From 48 MiB on, it is not slower, so a higher `query_memory_limit` avoids it (#1678, #1772).
 - **Groupings by text with several threads and little memory** can write to the directory for temporary files although all would fit, as in 0.9.0. With
   1,000 texts, 3 million rows, 16 threads and a limit of 24 MiB, that takes 0.56 seconds, and 0.06 in 0.8.0. More memory avoids it (#1659).
 - **A sort that also computes a text from a category,** as in `SELECT upper(d), i FROM t ORDER BY i` over a registered table, takes about 1.5 times as long
