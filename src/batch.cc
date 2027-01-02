@@ -412,6 +412,33 @@ std::shared_ptr<const NestedColumns> NestedColumns::MakeDictionary(const std::sh
   return dictionary;
 }
 
+bool EntriesAreValid(const NestedColumns& dict) noexcept {
+  auto* id = dict.dictionary_identity.get();
+  if (id && id->offsets_valid.load(std::memory_order_acquire)) return true;
+  if (dict.columns.empty()) return false;
+  const auto& texts = dict.columns.front();
+  const uint64_t entries = dict.length;
+  if (!entries) return true;  // It may come without any offset.
+  const uint8_t width = texts.offset_width;
+  if (width != 4 && width != 8) return false;
+  const uint64_t base = texts.offset;
+  if (texts.offsets.size() < (base + entries + 1) * width) return false;
+  const auto* raw = texts.offsets.data();
+  auto check = [&]<class Offset>() -> bool {
+    Offset prev = LoadOffset<Offset>(raw, base);
+    if (prev < 0) return false;
+    for (uint64_t i = 0; i < entries; ++i) {
+      const Offset next = LoadOffset<Offset>(raw, base + i + 1);
+      if (next < prev) return false;
+      prev = next;
+    }
+    return static_cast<uint64_t>(prev) <= texts.values.size();
+  };
+  const bool valid = width == 8 ? check.template operator()<int64_t>() : check.template operator()<int32_t>();
+  if (valid && id) id->offsets_valid.store(true, std::memory_order_release);
+  return valid;
+}
+
 std::pair<uint32_t, uint32_t> DictionaryEmptyInfo(const NestedColumns& dict) {
   auto* id = dict.dictionary_identity.get();
   if (!id || !id->offsets_valid.load(std::memory_order_acquire)) return {2, 0};

@@ -706,6 +706,14 @@ one more column. That is decided when the rows of a statement are all there.
 Until then the numbers are memory that the query gives up before anything fails
 (`BudgetState::AddSpare`). A sort writes texts only, because its rows mix dictionaries.
 
+A sort in memory compares such texts as numbers (`TextRanks`). It puts the entries of all
+dictionaries in one order first and gives each its rank among the different texts there.
+So ranks of two dictionaries can be compared, and the order of the rows is that of the
+texts. It does so if all rows of a key come with a dictionary, if there are 16 rows or
+more for each entry, and if there is memory for it. Ranks never leave the sort: runs on
+disk have texts. No row may have asked for an entry before, and one of the application can
+lead out of its texts. So `EntriesAreValid` looks at all entries of a dictionary first.
+
 A scan can compute a function of a text once for each entry of its dictionary
 (`ReadEntryValues`). A query that groups by `upper(t)` then asks the scan for one more
 column. It has the numbers of `t` and a dictionary of its own, or plain values for a
