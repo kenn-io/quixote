@@ -189,12 +189,19 @@ bool SourceReplay::Stopped() const {
   return std::ranges::all_of(readers_, [](const Reader& r) { return r.output->stopped.load(); });
 }
 
-void SourceReplay::Cancel(BatchSource& source) {
-  if (claimed_ && !cancelled_.exchange(true)) source.RequestCancel();
+void SourceReplay::Cancel(Input& input) {
+  std::shared_ptr<PollLease> lease;
+  {
+    std::lock_guard lock(mutex_);
+    lease = poll_lease_;
+  }
+  RetirePollLease(lease);
+  if (claimed_ && !cancelled_.exchange(true)) input.CancelSource();
 }
 
-void SourceReplay::StopReader(BatchSource& source) {
-  if (Stopped()) Cancel(source);
+void SourceReplay::StopReader(Input& input) {
+  const bool stopped = Stopped();
+  if (stopped) Cancel(input);
   std::optional<Batch> pending;  // Freed after the lock, because that can run host code.
   std::lock_guard lock(mutex_);
   if (batches_) DropConsumed();
@@ -214,7 +221,8 @@ void SourceReplay::DropConsumed() {
   }
 }
 
-bool SourceReplay::Pull(QueryState& query, const std::shared_ptr<Input>& input, std::optional<Batch>& batch) {
+bool SourceReplay::Pull(QueryState& query, const std::shared_ptr<Input>& input, std::optional<Batch>& batch,
+                        std::shared_ptr<PollLease>& poll_to_run) {
   std::unique_lock lock(mutex_);
   auto& reader = readers_[input->replay_reader];
   if (reader.output->stopped) return false;
@@ -255,6 +263,14 @@ bool SourceReplay::Pull(QueryState& query, const std::shared_ptr<Input>& input, 
     return true;
   }
   if (eof_) return true;
+  if (input->poll_source) {
+    if (reading_) return false;
+    if (poll_lease_ && poll_lease_->state.load(std::memory_order_acquire) != PollLease::kWoken) return false;
+    reading_ = true;
+    poll_lease_ = std::make_shared<PollLease>(query.WeakSelf());
+    poll_to_run = poll_lease_;
+    return false;
+  }
   if (std::exchange(reading_, true)) return false;
   lock.unlock();
   query.StartHostCall([this, input, &query] {
@@ -280,6 +296,120 @@ bool SourceReplay::Pull(QueryState& query, const std::shared_ptr<Input>& input, 
     query.Wake();
   });
   return false;
+}
+
+InvokeResult SourceReplay::RunPoll(QueryState& query, const std::shared_ptr<Input>& input,
+                                   std::shared_ptr<PollLease> lease) {
+  BatchPoll polled = BatchEnd{};
+  try {
+    polled = input->poll_source->PollNext(PollLease::MakeWake(lease));
+  } catch (const EngineError& error) {
+    lease->state.store(PollLease::kDone, std::memory_order_release);
+    const bool stopped = Stopped();
+    {
+      std::lock_guard guard(mutex_);
+      poll_lease_.reset();
+      reading_ = false;
+      if (error.code() == ErrorCode::Cancelled && stopped) eof_ = true;
+    }
+    if (error.code() == ErrorCode::Cancelled && stopped) {
+      query.Wake();
+      return InvokeResult::Ready;
+    }
+    throw;
+  } catch (...) {
+    lease->state.store(PollLease::kDone, std::memory_order_release);
+    std::lock_guard guard(mutex_);
+    poll_lease_.reset();
+    reading_ = false;
+    throw;
+  }
+
+  if (auto* batch = std::get_if<Batch>(&polled)) {
+    lease->state.store(PollLease::kDone, std::memory_order_release);
+    if (batch->schema() != input->schema) {
+      {
+        std::lock_guard guard(mutex_);
+        poll_lease_.reset();
+        reading_ = false;
+      }
+      throw EngineError(ErrorCode::Type, "source batch schema changed");
+    }
+    std::optional<Batch> next;
+    try {
+      if (batch->num_rows() > 0) next = ImportBatch(query.budget(), resource_.get(), *batch);
+    } catch (...) {
+      std::lock_guard guard(mutex_);
+      poll_lease_.reset();
+      reading_ = false;
+      throw;
+    }
+    {
+      std::lock_guard guard(mutex_);
+      if (!Stopped() && next) {
+        pending_ = std::move(next);
+        next.reset();
+      }
+      poll_lease_.reset();
+      reading_ = false;
+    }
+    query.Wake();
+    return InvokeResult::Ready;
+  }
+
+  if (std::holds_alternative<BatchEnd>(polled)) {
+    lease->state.store(PollLease::kDone, std::memory_order_release);
+    {
+      std::lock_guard guard(mutex_);
+      eof_ = true;
+      poll_lease_.reset();
+      reading_ = false;
+    }
+    query.Wake();
+    return InvokeResult::Ready;
+  }
+
+  // BatchPending{}.
+  if (!query.BeginExternalWait()) {
+    lease->state.store(PollLease::kDone, std::memory_order_release);
+    std::lock_guard guard(mutex_);
+    poll_lease_.reset();
+    reading_ = false;
+    return InvokeResult::Waiting;
+  }
+  uint8_t expected = PollLease::kInPoll;
+  if (lease->state.compare_exchange_strong(expected, PollLease::kWaiting, std::memory_order_acq_rel,
+                                           std::memory_order_acquire)) {
+    std::shared_ptr<PollLease> to_retire;
+    {
+      std::lock_guard guard(mutex_);
+      reading_ = false;
+      if (Stopped()) to_retire = std::move(poll_lease_);
+    }
+    if (to_retire) RetirePollLease(to_retire);
+    return InvokeResult::Waiting;
+  }
+  query.EndExternalWait();
+  if (expected == PollLease::kWokenEarly) {
+    lease->state.store(PollLease::kDone, std::memory_order_release);
+    {
+      std::lock_guard guard(mutex_);
+      poll_lease_.reset();
+      reading_ = false;
+    }
+    query.Wake();
+    return InvokeResult::Ready;
+  }
+  lease->state.store(PollLease::kDone, std::memory_order_release);
+  {
+    std::lock_guard guard(mutex_);
+    poll_lease_.reset();
+    reading_ = false;
+  }
+  if (expected == PollLease::kAbandonedEarly) {
+    throw EngineError(ErrorCode::Invalid, "poll source returned pending without keeping or waking SourceWake");
+  }
+  return InvokeResult::Waiting;
 }
 
 namespace {
@@ -423,7 +553,7 @@ bool EvaluatesOnce(const QueryData& node) {
     const auto& plan = *node.input->iterate;
     return AnyChangingPart(*plan.step, plan.kept, EvaluatesOnce);
   }
-  if (!node.left) return node.input->source || node.input->open;
+  if (!node.left) return node.input->HasSource() || node.input->open;
   return !node.right && OrderDependentStages(*node.plan) > OrderDependentStages(*node.left->plan);
 }
 

@@ -1,0 +1,796 @@
+// SPDX-License-Identifier: MIT
+// Trial tests for PollBatchSource (#1626):
+// - issue sum example (2, 3, pause, 7 -> 12) via C++ API and SQL
+// - 1,000 idle waiting queries take zero extra threads
+// - cancel while idle, LIMIT stopping a parked source, abandoned SourceWake failing on engine thread
+// - deterministic ChosenOrder state-machine sweep (all transitions + QueuePublishLocked + SourceReplay)
+// - concurrent wake/cancel/abandon stress for TSan
+#include <atomic>
+#include <condition_variable>
+#include <cstdint>
+#include <deque>
+#include <fstream>
+#include <iostream>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "batch.h"
+#include "chosen_order.h"
+#include "quixote/batch.h"
+#include "quixote/error.h"
+#include "quixote/expression.h"
+#include "quixote/query.h"
+#include "quixote/runtime.h"
+#include "quixote/sql.h"
+#include "runtime_factory.h"
+
+using namespace quixote;
+
+namespace {
+
+int g_failures = 0;
+
+void Check(bool ok, const char* expr, int line, const std::string& detail = {}) {
+  if (ok) return;
+  ++g_failures;
+  std::cerr << "FAIL line " << line << ": " << expr;
+  if (!detail.empty()) std::cerr << " (" << detail << ")";
+  std::cerr << "\n";
+}
+
+#define CHECK(expr) Check(static_cast<bool>(expr), #expr, __LINE__)
+#define CHECK_MSG(expr, msg) Check(static_cast<bool>(expr), #expr, __LINE__, (msg))
+
+Schema Int64Schema(std::string name = "x") {
+  return Schema{{{std::move(name), Type::Int64, false, {}}}, {}};
+}
+
+Batch MakeInt64Batch(const Session& session, const std::vector<int64_t>& values, std::string col = "x") {
+  if (values.empty()) {
+    const auto tbl = session.Sql("SELECT CAST(1 AS BIGINT) AS " + col + " WHERE false").Collect();
+    return detail::MakeBatch(detail::RuntimeAccess::Bind(session).runtime ? nullptr : nullptr,
+                             Int64Schema(col), 0, {});
+  }
+  std::string sql = "SELECT CAST(v AS BIGINT) AS " + col + " FROM (VALUES ";
+  for (size_t i = 0; i < values.size(); ++i) {
+    if (i) sql += ", ";
+    sql += "(" + std::to_string(values[i]) + ")";
+  }
+  sql += ") AS t(v)";
+  const auto tbl = session.Sql(sql).Collect();
+  return tbl.batches().front();
+}
+
+Batch MakeEmptyInt64Batch(const Session& session, std::string col = "x") {
+  auto b = MakeInt64Batch(session, {1}, col);
+  auto cols = detail::Columns(b);
+  auto rt = detail::RuntimeAccess::Bind(session);
+  auto budget = std::make_shared<detail::QueryBudget>(detail::RuntimeAccess::Ledger(rt), 64 * 1024);
+  return detail::MakeBatch(budget, Int64Schema(std::move(col)), 0, cols);
+}
+
+int64_t SingleInt64(const Table& table) {
+  if (table.num_rows() != 1 || table.batches().empty()) throw std::runtime_error("expected 1 row");
+  const auto cols = detail::Columns(table.batches().front());
+  return reinterpret_cast<const int64_t*>(cols[0].values.data())[cols[0].offset];
+}
+
+int64_t SingleInt64FromStream(ResultStream& stream) {
+  int64_t total = 0;
+  uint64_t rows = 0;
+  while (auto batch = stream.Next()) {
+    const auto cols = detail::Columns(*batch);
+    const auto* data = reinterpret_cast<const int64_t*>(cols[0].values.data()) + cols[0].offset;
+    for (uint64_t i = 0; i < batch->num_rows(); ++i) total += data[i];
+    rows += batch->num_rows();
+  }
+  CHECK(rows == 1);
+  return total;
+}
+
+int ReadProcessThreadCount() {
+#if defined(__linux__)
+  std::ifstream in("/proc/self/status");
+  std::string line;
+  while (std::getline(in, line)) {
+    if (line.rfind("Threads:", 0) == 0) {
+      return std::stoi(line.substr(8));
+    }
+  }
+#endif
+  return -1;
+}
+
+// Scripted PollBatchSource whose steps are pushed by the test and paused whenever the queue is empty.
+class ScriptedPollSource final : public PollBatchSource {
+ public:
+  explicit ScriptedPollSource(Schema schema) : schema_(std::move(schema)) {}
+
+  const Schema& schema() const override { return schema_; }
+
+  void PushBatch(Batch batch) {
+    SourceWake wake;
+    {
+      std::lock_guard lock(mu_);
+      queue_.push_back(std::move(batch));
+      wake = std::move(wake_);
+    }
+    wake.Wake();
+  }
+
+  void PushEnd() {
+    SourceWake wake;
+    {
+      std::lock_guard lock(mu_);
+      ended_ = true;
+      wake = std::move(wake_);
+    }
+    wake.Wake();
+  }
+
+  void PushError(std::string msg) {
+    SourceWake wake;
+    {
+      std::lock_guard lock(mu_);
+      error_msg_ = std::move(msg);
+      wake = std::move(wake_);
+    }
+    wake.Wake();
+  }
+
+  // Waits until PollNext has parked and stored a SourceWake.
+  void WaitUntilParked() {
+    std::unique_lock lock(mu_);
+    cv_.wait(lock, [&] { return static_cast<bool>(wake_) || cancelled_; });
+  }
+
+  SourceWake TakeWake() {
+    std::lock_guard lock(mu_);
+    return std::move(wake_);
+  }
+
+  bool HasWake() {
+    std::lock_guard lock(mu_);
+    return static_cast<bool>(wake_);
+  }
+
+  bool Cancelled() const { return cancelled_.load(std::memory_order_acquire); }
+  std::thread::id CancelThread() const {
+    std::lock_guard lock(mu_);
+    return cancel_thread_;
+  }
+  int PollCount() const { return polls_.load(std::memory_order_relaxed); }
+
+  // Optional behavior overrides for state-machine tests.
+  bool wake_synchronously_on_first_pending = false;
+  bool drop_wake_synchronously_on_pending = false;
+  bool drop_wake_on_cancel = false;
+  bool save_wake_on_batch = false;
+
+  BatchPoll PollNext(SourceWake wake) override {
+    polls_.fetch_add(1, std::memory_order_relaxed);
+    std::lock_guard lock(mu_);
+    if (error_msg_) {
+      auto msg = *error_msg_;
+      error_msg_.reset();
+      throw EngineError(ErrorCode::IO, msg);
+    }
+    if (!queue_.empty()) {
+      auto batch = std::move(queue_.front());
+      queue_.pop_front();
+      if (save_wake_on_batch) saved_done_wakes_.push_back(std::move(wake));
+      return batch;
+    }
+    if (ended_) {
+      if (save_wake_on_batch) saved_done_wakes_.push_back(std::move(wake));
+      return BatchEnd{};
+    }
+    if (drop_wake_synchronously_on_pending) {
+      SourceWake dropped(std::move(wake));
+      return BatchPending{};
+    }
+    if (wake_synchronously_on_first_pending) {
+      wake_synchronously_on_first_pending = false;
+      wake.Wake();
+      return BatchPending{};
+    }
+    wake_ = std::move(wake);
+    cv_.notify_all();
+    return BatchPending{};
+  }
+
+  void RequestCancel() noexcept override {
+    SourceWake dropped;
+    {
+      std::lock_guard lock(mu_);
+      cancel_thread_ = std::this_thread::get_id();
+      cancelled_.store(true, std::memory_order_release);
+      if (drop_wake_on_cancel) dropped = std::move(wake_);
+      cv_.notify_all();
+    }
+    // dropped runs ~SourceWake() outside mu_.
+  }
+
+  void FireSavedDoneWakes() {
+    std::vector<SourceWake> wakes;
+    {
+      std::lock_guard lock(mu_);
+      wakes.swap(saved_done_wakes_);
+    }
+    for (auto& w : wakes) w.Wake();
+  }
+
+ private:
+  Schema schema_;
+  mutable std::mutex mu_;
+  std::condition_variable cv_;
+  std::deque<Batch> queue_;
+  std::optional<std::string> error_msg_;
+  bool ended_ = false;
+  SourceWake wake_;
+  std::vector<SourceWake> saved_done_wakes_;
+  std::atomic<bool> cancelled_{false};
+  std::atomic<int> polls_{0};
+  std::thread::id cancel_thread_{};
+};
+
+// 1. Issue #1626 sum example: yields [2, 3], pauses (BatchPending), resumes with [7], EOF -> sum = 12.
+void TestIssueSumExample() {
+  auto rt = MakeTestRuntime({4, 1, 64ULL << 20});
+  Session session(rt, 16ULL << 20);
+  {
+    const auto b1 = MakeInt64Batch(session, {2, 3});
+    const auto b_empty = MakeEmptyInt64Batch(session);
+    const auto b2 = MakeInt64Batch(session, {7});
+
+    // C++ Query API path (with an empty batch in the middle too).
+    {
+      auto src = std::make_shared<ScriptedPollSource>(Int64Schema());
+      src->PushBatch(b1);
+      src->PushBatch(b_empty);
+      auto stream = session.FromPollSource(src).GroupBy({}, {Col("x").Sum()}).Stream();
+      src->WaitUntilParked();
+      CHECK(!stream.WaitFor(std::chrono::milliseconds(0)));
+      src->PushBatch(b2);
+      src->PushEnd();
+      CHECK(SingleInt64FromStream(stream) == 12);
+    }
+
+    // SQL path: RegisterQuery + SELECT sum(x) FROM s.
+    {
+      auto src = std::make_shared<ScriptedPollSource>(Int64Schema());
+      src->PushBatch(b1);
+      session.RegisterQuery("poll_nums", session.FromPollSource(src));
+      auto stream = session.Sql("SELECT sum(x) FROM poll_nums").Stream();
+      src->WaitUntilParked();
+      src->PushBatch(b2);
+      src->PushEnd();
+      CHECK(SingleInt64FromStream(stream) == 12);
+      CHECK(session.Unregister("poll_nums"));
+    }
+  }
+
+  // One-shot reuse check.
+  {
+    auto src = std::make_shared<ScriptedPollSource>(Int64Schema());
+    src->PushEnd();
+    auto q = session.FromPollSource(src);
+    CHECK(q.Collect().num_rows() == 0);
+    bool rejected = false;
+    try {
+      (void)q.Collect();
+    } catch (const EngineError& e) {
+      rejected = e.code() == ErrorCode::Invalid;
+    }
+    CHECK(rejected);
+  }
+
+  // Schema mismatch & PollNext exception propagation.
+  {
+    auto src = std::make_shared<ScriptedPollSource>(Int64Schema("x"));
+    src->PushBatch(MakeInt64Batch(session, {1}, "wrong_name"));
+    bool type_err = false;
+    try {
+      (void)session.FromPollSource(src).Collect();
+    } catch (const EngineError& e) {
+      type_err = e.code() == ErrorCode::Type;
+    }
+    CHECK(type_err);
+  }
+  {
+    auto src = std::make_shared<ScriptedPollSource>(Int64Schema());
+    src->PushError("upstream socket reset");
+    bool io_err = false;
+    try {
+      (void)session.FromPollSource(src).Collect();
+    } catch (const EngineError& e) {
+      io_err = e.code() == ErrorCode::IO && std::string(e.what()).find("upstream socket reset") != std::string::npos;
+    }
+    CHECK(io_err);
+  }
+  CHECK(rt->stats().held_bytes == 0);
+}
+
+// 2. 1,000 queries waiting concurrently on idle PollBatchSources take zero extra threads.
+void TestThousandIdleWaitingQueries() {
+  constexpr size_t kQueries = 1000;
+  auto rt = Runtime::Make({4, 1, 512ULL << 20});
+  Session session(rt, 128 * 1024);
+
+  // Warm up thread pools first.
+  CHECK(session.Sql("SELECT 1").Collect().num_rows() == 1);
+  const int threads_before = ReadProcessThreadCount();
+
+  std::mutex parked_mu;
+  std::condition_variable parked_cv;
+  size_t parked_count = 0;
+
+  struct CountingIdleSource final : public PollBatchSource {
+    Schema schema_;
+    int64_t value_;
+    std::mutex* parked_mu_;
+    std::condition_variable* parked_cv_;
+    size_t* parked_count_;
+    std::mutex mu_;
+    SourceWake wake_;
+    std::optional<Batch> batch_;
+    bool sent_ = false;
+    bool counted_ = false;
+
+    CountingIdleSource(Schema s, int64_t v, std::mutex* pm, std::condition_variable* pcv, size_t* pc)
+        : schema_(std::move(s)), value_(v), parked_mu_(pm), parked_cv_(pcv), parked_count_(pc) {}
+
+    const Schema& schema() const override { return schema_; }
+
+    void Deliver(Batch b) {
+      SourceWake w;
+      {
+        std::lock_guard lock(mu_);
+        batch_ = std::move(b);
+        w = std::move(wake_);
+      }
+      w.Wake();
+    }
+
+    BatchPoll PollNext(SourceWake wake) override {
+      std::lock_guard lock(mu_);
+      if (batch_) {
+        auto out = std::move(*batch_);
+        batch_.reset();
+        sent_ = true;
+        return out;
+      }
+      if (sent_) return BatchEnd{};
+      wake_ = std::move(wake);
+      if (!counted_) {
+        counted_ = true;
+        std::lock_guard plock(*parked_mu_);
+        if (++(*parked_count_) == kQueries) parked_cv_->notify_all();
+      }
+      return BatchPending{};
+    }
+
+    void RequestCancel() noexcept override {}
+  };
+
+  const Schema schema = Int64Schema();
+  std::vector<std::shared_ptr<CountingIdleSource>> sources;
+  std::vector<ResultStream> streams;
+  sources.reserve(kQueries);
+  streams.reserve(kQueries);
+
+  ExecutionOptions opts;
+  opts.memory_limit = 128 * 1024;
+  opts.max_contexts = 1;
+
+  for (size_t i = 0; i < kQueries; ++i) {
+    auto src = std::make_shared<CountingIdleSource>(schema, static_cast<int64_t>(i + 1),
+                                                    &parked_mu, &parked_cv, &parked_count);
+    sources.push_back(src);
+    streams.push_back(session.FromPollSource(src).GroupBy({}, {Col("x").Sum()}).Stream(opts));
+  }
+
+  {
+    std::unique_lock lock(parked_mu);
+    parked_cv.wait(lock, [&] { return parked_count == kQueries; });
+  }
+  const int threads_while_parked = ReadProcessThreadCount();
+  std::cout << "1,000 idle PollBatchSource queries: threads_before=" << threads_before
+            << " threads_while_parked=" << threads_while_parked << "\n";
+  if (threads_before > 0 && threads_while_parked > 0) {
+    // No thread-per-query growth: thread count stays at the fixed pool size.
+    CHECK_MSG(threads_while_parked <= threads_before + 2,
+              "before=" + std::to_string(threads_before) + " parked=" + std::to_string(threads_while_parked));
+  }
+
+  // Wake all 1,000 in reverse order and check every single result.
+  for (size_t i = kQueries; i-- > 0;) {
+    sources[i]->Deliver(MakeInt64Batch(session, {static_cast<int64_t>(i + 1)}));
+  }
+  for (size_t i = 0; i < kQueries; ++i) {
+    CHECK(SingleInt64FromStream(streams[i]) == static_cast<int64_t>(i + 1));
+  }
+  streams.clear();
+  CHECK(rt->stats().held_bytes == 0);
+}
+
+// 3. Cancel while idle, LIMIT stopping a parked source, and abandoned SourceWake failing on an engine thread.
+void TestCancelLimitAndAbandon() {
+  auto rt = MakeTestRuntime({4, 1, 64ULL << 20});
+  Session session(rt, 16ULL << 20);
+
+  // 3a: Session::Cancel() while idle (host never calls Wake(), then calls Wake() after cancel).
+  {
+    auto src = std::make_shared<ScriptedPollSource>(Int64Schema());
+    auto stream = session.FromPollSource(src).GroupBy({}, {Col("x").Sum()}).Stream();
+    src->WaitUntilParked();
+    session.Cancel();
+    bool cancelled = false;
+    try {
+      (void)stream.Next();
+    } catch (const EngineError& e) {
+      cancelled = e.code() == ErrorCode::Cancelled;
+    }
+    CHECK(cancelled);
+    CHECK(src->Cancelled());
+    // Waking or dropping SourceWake after cancellation must be a safe no-op.
+    auto stale = src->TakeWake();
+    stale.Wake();
+  }
+
+  // 3b: Dropping ResultStream while parked in BatchPending{}.
+  {
+    auto src = std::make_shared<ScriptedPollSource>(Int64Schema());
+    {
+      auto stream = session.FromPollSource(src).Stream();
+      src->WaitUntilParked();
+    }
+    CHECK(src->Cancelled());
+  }
+
+  // 3c: LIMIT 1 stops a PollBatchSource whose RequestCancel drops SourceWake without Wake().
+  {
+    auto src = std::make_shared<ScriptedPollSource>(Int64Schema());
+    src->drop_wake_on_cancel = true;
+    src->PushBatch(MakeInt64Batch(session, {42}));
+    auto tbl = session.FromPollSource(src).Limit(1).Collect();
+    CHECK(tbl.num_rows() == 1);
+    CHECK(SingleInt64(tbl) == 42);
+    CHECK(src->Cancelled());
+  }
+  {
+    auto idle_src = std::make_shared<ScriptedPollSource>(Int64Schema());
+    idle_src->drop_wake_on_cancel = true;
+    auto fast_tbl = session.Sql("SELECT CAST(42 AS BIGINT) AS x").Collect();
+    auto q = session.FromTable(fast_tbl).UnionAll(session.FromPollSource(idle_src)).Limit(1);
+    auto tbl = q.Collect();
+    CHECK(tbl.num_rows() == 1);
+    CHECK(SingleInt64(tbl) == 42);
+  }
+
+  // 3d: Abandoned SourceWake while parked fails on an engine worker thread, NEVER on the host thread!
+  {
+    auto src = std::make_shared<ScriptedPollSource>(Int64Schema());
+    auto stream = session.FromPollSource(src).GroupBy({}, {Col("x").Sum()}).Stream();
+    src->WaitUntilParked();
+    std::thread::id host_drop_thread{};
+    std::thread host_dropper([&] {
+      host_drop_thread = std::this_thread::get_id();
+      auto abandoned = src->TakeWake();
+      // Destroy `abandoned` here on the host thread without calling Wake().
+    });
+    host_dropper.join();
+    bool invalid = false;
+    try {
+      (void)stream.Next();
+    } catch (const EngineError& e) {
+      invalid = e.code() == ErrorCode::Invalid &&
+                std::string(e.what()).find("SourceWake") != std::string::npos;
+    }
+    CHECK(invalid);
+    CHECK(src->Cancelled());
+    CHECK_MSG(src->CancelThread() != host_drop_thread,
+              "RequestCancel ran on the host thread that dropped SourceWake");
+  }
+  CHECK(rt->stats().held_bytes == 0);
+}
+
+int64_t SingleInt64FromChosenStream(ChosenOrder& order, ResultStream& stream) {
+  std::optional<int64_t> answer;
+  for (;;) {
+    order.RunAll();
+    if (!stream.WaitFor(std::chrono::milliseconds(0))) {
+      CHECK_MSG(false, "ChosenOrder stream neither produced a batch nor finished after RunAll()");
+      return -1;
+    }
+    auto batch = stream.Next();
+    if (!batch) break;
+    if (batch->num_rows() == 0) continue;
+    CHECK(!answer.has_value());
+    CHECK(batch->num_rows() == 1);
+    const auto cols = detail::Columns(*batch);
+    const auto* data = reinterpret_cast<const int64_t*>(cols[0].values.data()) + cols[0].offset;
+    answer = data[0];
+  }
+  CHECK(answer.has_value());
+  return answer.value_or(-1);
+}
+
+// 4. Deterministic ChosenOrder state-machine sweep covering every transition, QueuePublishLocked, and SourceReplay.
+void TestChosenOrderStateMachine() {
+  auto [rt, order] = ChosenOrder::Make({4, 1, 256ULL << 20}, ChosenOrder::Calls::AreSteps);
+  Session session(rt, 64ULL << 20);
+
+  auto make_batch = [&](const std::vector<int64_t>& vals) {
+    order->RunByItself(*rt);
+    auto b = MakeInt64Batch(session, vals);
+    order->Rest();
+    return b;
+  };
+  // Build test batches on a normal runtime so ChosenOrder stays purely manual.
+  auto helper_rt = MakeTestRuntime({1, 1, 32ULL << 20});
+  Session helper(helper_rt, 16ULL << 20);
+  const auto b1 = MakeInt64Batch(helper, {2, 3});
+  const auto b2 = MakeInt64Batch(helper, {7});
+  (void)make_batch;
+
+  // Point A: kInPoll -> kWokenEarly (Wake() called synchronously before PollNext returns BatchPending).
+  for (uint64_t seed = 0; seed < 10; ++seed) {
+    order->Seed(seed);
+    auto src = std::make_shared<ScriptedPollSource>(Int64Schema());
+    src->wake_synchronously_on_first_pending = true;
+    auto stream = session.FromPollSource(src).GroupBy({}, {Col("x").Sum()}).Stream();
+    // Run a few steps so the first PollNext fires (waking early) and re-polls to park on the second Pending.
+    order->RunAll();
+    CHECK(!stream.WaitFor(std::chrono::milliseconds(0)));
+    CHECK(src->PollCount() >= 2);
+    CHECK(src->HasWake());
+    src->PushBatch(b1);
+    order->RunAll();
+    CHECK(!stream.WaitFor(std::chrono::milliseconds(0)));
+    src->PushBatch(b2);
+    src->PushEnd();
+    CHECK(SingleInt64FromChosenStream(*order, stream) == 12);
+    order->RunAll();
+  }
+
+  // Point B: kInPoll -> kAbandonedEarly (SourceWake dropped before PollNext returns BatchPending).
+  {
+    order->Seed(42);
+    auto src = std::make_shared<ScriptedPollSource>(Int64Schema());
+    src->drop_wake_synchronously_on_pending = true;
+    auto stream = session.FromPollSource(src).Stream();
+    order->RunAll();
+    bool invalid = false;
+    try {
+      (void)stream.Next();
+    } catch (const EngineError& e) {
+      invalid = e.code() == ErrorCode::Invalid;
+    }
+    CHECK(invalid);
+    order->RunAll();
+  }
+
+  // Point C: kDone no-op (host keeps SourceWake after returning Batch / BatchEnd, then wakes/drops it).
+  {
+    order->Seed(7);
+    auto src = std::make_shared<ScriptedPollSource>(Int64Schema());
+    src->save_wake_on_batch = true;
+    src->PushBatch(b1);
+    src->PushBatch(b2);
+    src->PushEnd();
+    auto stream = session.FromPollSource(src).GroupBy({}, {Col("x").Sum()}).Stream();
+    CHECK(SingleInt64FromChosenStream(*order, stream) == 12);
+    order->RunAll();
+    src->FireSavedDoneWakes();
+    order->RunAll();
+  }
+
+  // Point D: Parked kWaiting -> OneMoreWake -> kWoken (exercises QueuePublishLocked too via Collect/GroupBy).
+  for (uint64_t seed = 0; seed < 10; ++seed) {
+    order->Seed(100 + seed);
+    auto src = std::make_shared<ScriptedPollSource>(Int64Schema());
+    src->PushBatch(b1);
+    auto q = session.FromPollSource(src).GroupBy({}, {Col("x").Sum()});
+    const auto output = std::make_shared<detail::OutputState>();
+    auto plan = detail::PrepareQuery(detail::QueryAccess::Data(q), output, true, 4, 64ULL << 20);
+    const auto state = detail::RuntimeAccess::Start(
+        session,
+        [output, invoke = std::move(plan.invoke)](detail::QueryState& qs, size_t idx) mutable {
+          const auto result = output->table ? detail::InvokeResult::Finished : invoke(qs, idx);
+          if (output->table) qs.Wake();
+          return output->table ? detail::InvokeResult::Finished : result;
+        },
+        64ULL << 20,
+        [output, cancel = std::move(plan.cancel_sources)] {
+          if (cancel) cancel();
+          output->Fail();
+        },
+        4);
+    order->RunAll();
+    CHECK(!output->table.has_value());
+    CHECK(!state->WaitFor(std::chrono::milliseconds(0)));
+    CHECK(src->HasWake());
+    // Spurious wake while parked must find nothing to do and not publish prematurely.
+    order->OneMoreWake(*state);
+    CHECK(!output->table.has_value());
+    CHECK(!state->WaitFor(std::chrono::milliseconds(0)));
+    src->PushBatch(b2);
+    order->RunAll();
+    CHECK(!output->table.has_value());
+    CHECK(!state->WaitFor(std::chrono::milliseconds(0)));
+    order->OneMoreWake(*state);
+    src->PushEnd();
+    order->RunToEnd(*state);
+    CHECK(output->table.has_value());
+    if (output->table) CHECK(SingleInt64(*output->table) == 12);
+  }
+
+  // Point E: Step-by-step interleaved wake right when PollNext parks (before all sibling contexts sleep).
+  for (uint64_t seed = 0; seed < 20; ++seed) {
+    order->Seed(200 + seed);
+    auto src = std::make_shared<ScriptedPollSource>(Int64Schema());
+    auto stream = session.FromPollSource(src).GroupBy({}, {Col("x").Sum()}).Stream();
+    int stage = 0;
+    while (!stream.WaitFor(std::chrono::milliseconds(0))) {
+      if (order->RunSteps(1) == 0) {
+        CHECK_MSG(src->HasWake(), "stalled without a live SourceWake on seed " + std::to_string(seed));
+      }
+      if (src->HasWake()) {
+        if (stage == 0) {
+          src->PushBatch(b1);
+          stage = 1;
+        } else if (stage == 1) {
+          src->PushBatch(b2);
+          stage = 2;
+        } else if (stage == 2) {
+          src->PushEnd();
+          stage = 3;
+        }
+      }
+    }
+    CHECK(SingleInt64FromChosenStream(*order, stream) == 12);
+    order->RunAll();
+  }
+
+  // Point F: SourceReplay (shared PollBatchSource across 2 UNION ALL branches) with pauses.
+  for (uint64_t seed = 0; seed < 10; ++seed) {
+    order->Seed(300 + seed);
+    auto src = std::make_shared<ScriptedPollSource>(Int64Schema());
+    auto q = session.FromPollSource(src);
+    auto u = q.UnionAll(q).GroupBy({}, {Col("x").Sum()});
+    auto stream = u.Stream();
+    order->RunAll();
+    CHECK(!stream.WaitFor(std::chrono::milliseconds(0)));
+    CHECK(src->HasWake());
+    src->PushBatch(b1);
+    order->RunAll();
+    CHECK(!stream.WaitFor(std::chrono::milliseconds(0)));
+    src->PushBatch(b2);
+    src->PushEnd();
+    CHECK(SingleInt64FromChosenStream(*order, stream) == 24);
+    order->RunAll();
+  }
+
+  // Point G: kWaiting -> kAbandoned under ChosenOrder proves cleanup is deferred to an engine task, not run in ~SourceWake().
+  {
+    order->Seed(400);
+    auto src = std::make_shared<ScriptedPollSource>(Int64Schema());
+    auto stream = session.FromPollSource(src).Stream();
+    order->RunAll();
+    CHECK(src->HasWake());
+    {
+      auto dropped = src->TakeWake();
+    }
+    // ~SourceWake() must NOT have synchronously invoked RequestCancel() on this thread!
+    CHECK(!src->Cancelled());
+    // Running the queued engine cleanup task now invokes RequestCancel() and fails the query.
+    order->RunAll();
+    CHECK(src->Cancelled());
+    bool invalid = false;
+    try {
+      (void)stream.Next();
+    } catch (const EngineError& e) {
+      invalid = e.code() == ErrorCode::Invalid;
+    }
+    CHECK(invalid);
+  }
+}
+
+// 5. Concurrent multi-threaded wake / cancel / abandon / SourceReplay stress for TSan.
+void TestConcurrentStress() {
+  auto rt = MakeTestRuntime({4, 1, 128ULL << 20});
+  Session session(rt, 16ULL << 20);
+  {
+    const auto b1 = MakeInt64Batch(session, {2, 3});
+    const auto b2 = MakeInt64Batch(session, {7});
+
+    // 5a: Concurrent Wake() racing with PollNext returning BatchPending{}.
+    for (int iter = 0; iter < 32; ++iter) {
+      auto src = std::make_shared<ScriptedPollSource>(Int64Schema());
+      auto stream = session.FromPollSource(src).GroupBy({}, {Col("x").Sum()}).Stream();
+      std::thread feeder([&] {
+        src->PushBatch(b1);
+        src->PushBatch(b2);
+        src->PushEnd();
+      });
+      const int64_t ans = SingleInt64FromStream(stream);
+      feeder.join();
+      CHECK(ans == 12);
+    }
+
+    // 5b: Concurrent Cancel() racing with Wake() and PollNext.
+    for (int iter = 0; iter < 32; ++iter) {
+      auto src = std::make_shared<ScriptedPollSource>(Int64Schema());
+      auto stream = session.FromPollSource(src).GroupBy({}, {Col("x").Sum()}).Stream();
+      std::thread waker([&] {
+        src->PushBatch(b1);
+        src->PushBatch(b2);
+        src->PushEnd();
+      });
+      std::thread canceller([&] {
+        detail::QueryAccess::CancelHandle(stream)();
+      });
+      try {
+        while (stream.Next()) {}
+      } catch (const EngineError& e) {
+        CHECK(e.code() == ErrorCode::Cancelled);
+      }
+      waker.join();
+      canceller.join();
+    }
+
+    // 5c: Concurrent abandon (~SourceWake) racing with Cancel().
+    for (int iter = 0; iter < 32; ++iter) {
+      auto src = std::make_shared<ScriptedPollSource>(Int64Schema());
+      auto stream = session.FromPollSource(src).Stream();
+      src->WaitUntilParked();
+      std::thread abandoner([&] { auto w = src->TakeWake(); });
+      std::thread canceller([&] { detail::QueryAccess::CancelHandle(stream)(); });
+      try {
+        while (stream.Next()) {}
+      } catch (const EngineError& e) {
+        CHECK(e.code() == ErrorCode::Cancelled || e.code() == ErrorCode::Invalid);
+      }
+      abandoner.join();
+      canceller.join();
+    }
+
+    // 5d: Concurrent SourceReplay (2 UNION ALL readers over 1 PollBatchSource).
+    for (int iter = 0; iter < 16; ++iter) {
+      auto src = std::make_shared<ScriptedPollSource>(Int64Schema());
+      auto q = session.FromPollSource(src);
+      auto stream = q.UnionAll(q).GroupBy({}, {Col("x").Sum()}).Stream();
+      std::thread feeder([&] {
+        src->WaitUntilParked();
+        src->PushBatch(b1);
+        src->PushBatch(b2);
+        src->PushEnd();
+      });
+      CHECK(SingleInt64FromStream(stream) == 24);
+      feeder.join();
+    }
+  }
+  CHECK(rt->stats().held_bytes == 0);
+}
+
+}  // namespace
+
+int main() {
+  TestIssueSumExample();
+  TestThousandIdleWaitingQueries();
+  TestCancelLimitAndAbandon();
+  TestChosenOrderStateMachine();
+  TestConcurrentStress();
+  if (g_failures) {
+    std::cerr << g_failures << " failure(s)\n";
+    return 1;
+  }
+  std::cout << "poll_source_test: all checks passed\n";
+  return 0;
+}

@@ -9,6 +9,7 @@
 #include <optional>
 #include <string>
 #include <type_traits>
+#include <variant>
 #include <vector>
 #include "quixote/batch.h"
 #include "quixote/cancel_token.h"
@@ -17,13 +18,57 @@
 #include "quixote/value.h"
 
 namespace quixote {
-namespace detail { struct Input; struct CallPlan; }
+namespace detail { struct Input; struct CallPlan; struct PollLease; }
 class QUIXOTE_EXPORT BatchSource {
  public:
   BatchSource() = default;
   virtual ~BatchSource() = default;
   virtual const Schema& schema() const = 0;
   virtual std::optional<Batch> Next() = 0;
+  virtual void RequestCancel() noexcept = 0;
+ private:
+  friend struct detail::Input;
+  std::atomic<bool> used_{false};
+};
+
+// EXPERIMENTAL: move-only, one-shot wake token passed to PollBatchSource::PollNext().
+// Thread-safe: Wake() may be called from any thread, before or after PollNext() returns.
+// Dropping a live SourceWake without calling Wake() after PollNext() returned BatchPending{}
+// fails the query on an engine worker thread, never on the caller's thread.
+class QUIXOTE_EXPORT SourceWake {
+ public:
+  SourceWake() = default;
+  SourceWake(SourceWake&& other) noexcept;
+  SourceWake& operator=(SourceWake&& other) noexcept;
+  SourceWake(const SourceWake&) = delete;
+  SourceWake& operator=(const SourceWake&) = delete;
+  ~SourceWake();
+
+  void Wake() noexcept;
+  explicit operator bool() const noexcept;
+
+ private:
+  friend struct detail::PollLease;
+  explicit SourceWake(std::shared_ptr<detail::PollLease> lease) noexcept;
+  std::shared_ptr<detail::PollLease> lease_;
+};
+
+struct BatchPending {};
+struct BatchEnd {};
+using BatchPoll = std::variant<BatchPending, Batch, BatchEnd>;
+
+// EXPERIMENTAL: non-blocking, wake-driven batch source for Session::FromPollSource().
+// Unlike BatchSource (whose Next() runs on a dedicated waiting thread and may block),
+// PollNext() runs on an engine worker thread without holding any engine lock and must not
+// block. When no batch is ready yet, retain `wake` and return BatchPending{}; the query
+// parks without holding a thread until `wake.Wake()` is called. While waiting, the query
+// keeps its memory reservation.
+class QUIXOTE_EXPORT PollBatchSource {
+ public:
+  PollBatchSource() = default;
+  virtual ~PollBatchSource() = default;
+  virtual const Schema& schema() const = 0;
+  virtual BatchPoll PollNext(SourceWake wake) = 0;
   virtual void RequestCancel() noexcept = 0;
  private:
   friend struct detail::Input;

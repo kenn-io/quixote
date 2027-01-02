@@ -22,6 +22,7 @@ class Table;
 class Query;
 class Session;
 class BatchSource;
+class PollBatchSource;
 class AggregateFunction;
 class BindContext;
 class Catalog;
@@ -164,6 +165,9 @@ class QUIXOTE_EXPORT Session {
   uint64_t query_memory_limit() const noexcept;
   Query FromTable(Table table) const;
   Query FromSource(std::shared_ptr<BatchSource> source) const;
+  // EXPERIMENTAL: a non-blocking, wake-driven source. Parks without holding a thread while
+  // waiting on external readiness; the query keeps its memory reservation while idle.
+  Query FromPollSource(std::shared_ptr<PollBatchSource> source) const;
   // A table that can be read again and again. Each execution calls `open` at most
   // once, on a thread that may wait, and reads the new source it returns; planning never
   // calls it. Executions can call it at the same time. The query applies its own

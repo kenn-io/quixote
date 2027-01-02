@@ -197,6 +197,7 @@ struct RuntimeState : MemoryObserver {
   }
 
   void RegisterLocked(const std::shared_ptr<QueryState>& query) {
+    query->self_ = query;
     query->registry_position_ = queries.insert(queries.end(), query);
     if (ledger->pages) ledger->pages->QueryBegins();
   }
@@ -301,10 +302,10 @@ struct RuntimeState : MemoryObserver {
   }
 
   // Queues the last step of a query once nothing else of it runs or is ready to. Contexts that wait stay so, since
-  // only a task of the query could wake them.
+  // only a task of the query or an external PollBatchSource wake could wake them.
   void QueuePublishLocked(QueryState& query) noexcept {
     if (query.publisher_ == SIZE_MAX || query.phase_ != QueryState::Phase::Active || query.pending_ ||
-        query.cpu_ready_ || query.io_ready_) return;
+        query.external_waiting_ || query.cpu_ready_ || query.io_ready_) return;
     query.publisher_ = SIZE_MAX;
     ++query.io_ready_;
     RefreshIo(query);
@@ -1405,7 +1406,65 @@ void QueryState::WantMore() noexcept {
 }
 bool QueryState::IsLastTask() const noexcept {
   std::lock_guard lock(runtime_->mutex);
-  return phase_ == Phase::Active && pending_ == 1 && !cpu_ready_ && !io_ready_;
+  return phase_ == Phase::Active && pending_ == 1 && !external_waiting_ && !cpu_ready_ && !io_ready_;
+}
+
+bool QueryState::BeginExternalWait() noexcept {
+  if (IsForkedChild()) return false;
+  std::lock_guard lock(runtime_->mutex);
+  if (phase_ != Phase::Active) return false;
+  ++external_waiting_;
+  return true;
+}
+
+void QueryState::EndExternalWait() noexcept {
+  if (IsForkedChild()) return;
+  std::unique_lock lock(runtime_->mutex);
+  if (external_waiting_) --external_waiting_;
+  runtime_->QueuePublishLocked(*this);
+  runtime_->PumpTasksLocked(lock);
+}
+
+void QueryState::EndExternalWaitAndWake() noexcept {
+  if (IsForkedChild()) return;
+  {
+    std::unique_lock lock(runtime_->mutex);
+    if (external_waiting_) --external_waiting_;
+    wake_state_.fetch_add(2);
+    runtime_->WakeLocked(*this, SIZE_MAX, Whom::All);
+    runtime_->QueuePublishLocked(*this);
+    runtime_->PumpTasksLocked(lock);
+  }
+  if (after_wake) after_wake();
+}
+
+void QueryState::FailFromExternalWait(std::exception_ptr error) noexcept {
+  if (IsForkedChild()) return;
+  {
+    std::unique_lock lock(runtime_->mutex);
+    if (external_waiting_) --external_waiting_;
+    if (error) runtime_->FailLocked(*this, std::move(error));
+    runtime_->PumpTasksLocked(lock);
+  }
+  error = nullptr;  // Destroy after releasing runtime_->mutex.
+}
+
+SourceWake PollLease::MakeWake(std::shared_ptr<PollLease> lease) noexcept {
+  return SourceWake(std::move(lease));
+}
+
+void RetirePollLease(const std::shared_ptr<PollLease>& lease) noexcept {
+  if (!lease) return;
+  uint8_t s = lease->state.load(std::memory_order_acquire);
+  while (s != PollLease::kDone && s != PollLease::kWoken && s != PollLease::kAbandoned) {
+    if (lease->state.compare_exchange_weak(s, PollLease::kDone, std::memory_order_acq_rel,
+                                           std::memory_order_acquire)) {
+      if (s == PollLease::kWaiting) {
+        if (auto q = lease->query.lock()) q->EndExternalWait();
+      }
+      return;
+    }
+  }
 }
 uint32_t QueryState::BegunIO(std::size_t index) const { return (*contexts_)[index].begun_io; }
 
@@ -1708,6 +1767,64 @@ void QueryState::ShareHostCall(std::size_t helpers, const std::function<void()>&
 }  // namespace quixote::detail
 
 namespace quixote {
+
+SourceWake::SourceWake(std::shared_ptr<detail::PollLease> lease) noexcept : lease_(std::move(lease)) {}
+SourceWake::SourceWake(SourceWake&& other) noexcept = default;
+SourceWake& SourceWake::operator=(SourceWake&& other) noexcept {
+  if (this == &other) return *this;
+  SourceWake old(std::move(lease_));
+  lease_ = std::move(other.lease_);
+  return *this;
+}
+SourceWake::operator bool() const noexcept { return lease_ != nullptr; }
+
+void SourceWake::Wake() noexcept {
+  auto lease = std::move(lease_);
+  if (!lease) return;
+  uint8_t s = lease->state.load(std::memory_order_acquire);
+  for (;;) {
+    if (s == detail::PollLease::kInPoll) {
+      if (lease->state.compare_exchange_weak(s, detail::PollLease::kWokenEarly,
+                                             std::memory_order_acq_rel, std::memory_order_acquire)) {
+        return;
+      }
+    } else if (s == detail::PollLease::kWaiting) {
+      if (lease->state.compare_exchange_weak(s, detail::PollLease::kWoken,
+                                             std::memory_order_acq_rel, std::memory_order_acquire)) {
+        if (auto q = lease->query.lock()) q->EndExternalWaitAndWake();
+        return;
+      }
+    } else {
+      return;
+    }
+  }
+}
+
+SourceWake::~SourceWake() {
+  auto lease = std::move(lease_);
+  if (!lease) return;
+  uint8_t s = lease->state.load(std::memory_order_acquire);
+  for (;;) {
+    if (s == detail::PollLease::kInPoll) {
+      if (lease->state.compare_exchange_weak(s, detail::PollLease::kAbandonedEarly,
+                                             std::memory_order_acq_rel, std::memory_order_acquire)) {
+        return;
+      }
+    } else if (s == detail::PollLease::kWaiting) {
+      if (lease->state.compare_exchange_weak(s, detail::PollLease::kAbandoned,
+                                             std::memory_order_acq_rel, std::memory_order_acquire)) {
+        if (auto q = lease->query.lock()) {
+          q->FailFromExternalWait(std::make_exception_ptr(
+              EngineError(ErrorCode::Invalid, "poll source dropped SourceWake without waking")));
+        }
+        return;
+      }
+    } else {
+      return;
+    }
+  }
+}
+
 Runtime::Runtime(std::shared_ptr<detail::RuntimeState> state) : state_(std::move(state)) {}
 Runtime::~Runtime() {
   if (state_->MayWait()) Close();

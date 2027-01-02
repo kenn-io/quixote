@@ -11,13 +11,15 @@ struct SetPlan {
   SetKind kind;
 };
 
-// Independent cursors over one physical BatchSource in this execution.
+// Independent cursors over one physical BatchSource or PollBatchSource in this execution.
 struct SourceReplay {
   size_t AddReader(std::shared_ptr<OutputState> output);
   void Claim(Input& input, const std::shared_ptr<QueryBudget>& budget);
-  bool Pull(QueryState& query, const std::shared_ptr<Input>& input, std::optional<Batch>& batch);
-  void Cancel(BatchSource& source);
-  void StopReader(BatchSource& source);
+  bool Pull(QueryState& query, const std::shared_ptr<Input>& input, std::optional<Batch>& batch,
+            std::shared_ptr<PollLease>& poll_to_run);
+  InvokeResult RunPoll(QueryState& query, const std::shared_ptr<Input>& input, std::shared_ptr<PollLease> lease);
+  void Cancel(Input& input);
+  void StopReader(Input& input);
 
  private:
   struct Reader {
@@ -32,6 +34,7 @@ struct SourceReplay {
   std::shared_ptr<BudgetResource> resource_;
   std::optional<std::pmr::deque<Batch>> batches_;
   std::optional<Batch> pending_;
+  std::shared_ptr<PollLease> poll_lease_;
   uint64_t offset_ = 0;
   size_t begin_ = 0;
   bool reading_ = false, eof_ = false;
