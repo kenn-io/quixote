@@ -508,7 +508,11 @@ void JoinedPiecesNeedNoMoreMemory(const std::filesystem::path& disk) {
     const auto a = tables.Sql(left).Collect(), b = tables.Sql(right).Collect();
     const auto least = [&, &left = a, &right = b](bool alone) {
       const MakeQuery make = [&](Session& session) {
-        return session.FromTable(left).Join(session.FromTable(right), {"k"}, {"k"}, JoinType::Left).GroupBy({Lit(int64_t{1}).Alias("one")}, {CountRows()});
+        // Nobody fills a column that is not read.
+        std::vector<Expr> reads{CountRows()};
+        for (const auto& field : right.schema().fields)
+          if (field.name != "k") reads.push_back(Col(field.name).Count().Alias(field.name));
+        return session.FromTable(left).Join(session.FromTable(right), {"k"}, {"k"}, JoinType::Left).GroupBy({Lit(int64_t{1}).Alias("one")}, reads);
       };
       join_replay_steps.always = true, join_replay_steps.refuses = alone ? +[] { return true; } : nullptr;
       uint64_t less = 64 << 10, enough = 16 << 20;
