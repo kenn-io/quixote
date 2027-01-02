@@ -64,6 +64,9 @@ struct ColumnRef {
   // A second name for the column before it. Queries can use it like any other, but no star
   // shows it and no NATURAL JOIN joins on it.
   bool second_name = false;
+  // For one with `untyped_null`: nobody has to compute it. Otherwise it is a CASE or the like, whose condition can fail, and what
+  // gives it a type still has to read it. See BareNullOf.
+  bool plain_null = false;
   // For a column whose type Quixote does not have: that type, and the error for a query that needs it. A name stands for it
   // like for any other column. In the query it is an Op::Unreadable, which fails when the query runs, if a check is missing.
   std::shared_ptr<const detail::UnreadColumn> unreadable;
@@ -186,6 +189,7 @@ struct BoundVal {
   // bits is a DECIMAL(p, 0) too, and `//` has to tell them apart: that of a declared DECIMAL is a DOUBLE, as in DuckDB.
   // For a list, a map or a struct it says the same of what is in it.
   bool whole = false;
+  bool null_column = false;  // An untyped NULL that is a column. See KeepColumnType.
 };
 
 // Whether `//` takes a value of the type for a whole number, if it takes one, and so what is in a list, a map or a struct.
@@ -197,6 +201,7 @@ struct CteEntry {
   Query query;
   std::vector<std::string> output_names;  // display column names
   std::vector<bool> untyped_nulls;        // bare NULL columns (see ColumnRef::untyped_null)
+  std::vector<bool> plain_nulls;          // see ColumnRef::plain_null
   std::vector<bool> whole;                // see ColumnRef::whole
   std::vector<std::vector<size_t>> untyped_param_lists;
 };
@@ -670,6 +675,8 @@ BoundVal DefaultUntypedNull(PlannerState& st, BoundVal val, Type fallback);
 // Retypes untyped-null result leaves inside compound conditionals while preserving
 // any conditions/operands (e.g. CASE WHEN 1 % 0 = 0 THEN NULL ELSE NULL END).
 Expr RewriteUntypedNullExpr(Expr expr, Type target);
+// A column with `untyped_null` as an expression without a type. It reads the column, unless nobody has to compute that.
+Expr BareNullOf(const ColumnRef& column);
 bool IsPureUntypedNullExpr(const Expr& expr);
 // Joins the terms of a long AND, OR or concatenation into a tree of little depth.
 Expr FoldBalanced(std::vector<Expr> terms, Expr (Expr::*join)(Expr) const);
