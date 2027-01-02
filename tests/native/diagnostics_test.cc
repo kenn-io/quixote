@@ -632,6 +632,43 @@ void TestQueriesInvalidUtf8TagAndBudgetedProjection() {
   big_reader.join();
 }
 
+void TestQueriesSessionScopedTightBudgetIgnoresUnrelatedQueued() {
+  RuntimeOptions opts;
+  opts.cpu_threads = 2;
+  opts.io_threads = 1;
+  opts.memory_limit = 16ULL << 20;
+  opts.kept_memory_limit = 0;
+  auto rt = Runtime::Make(opts);
+  Session holder(rt, 16ULL << 20);
+  Session other(rt, 8ULL << 20);
+  Session observer(rt, 4ULL << 20);  // Session-restricted (default).
+
+  const Batch sample = SampleBatch(holder, "SELECT CAST(1 AS BIGINT) AS v");
+  std::latch entered{1}, release{1};
+  auto blocker = holder.FromSource(std::make_shared<GatedSource>(sample, entered, release))
+                     .Stream({.memory_limit = 15ULL << 20, .tag = "blocker"});
+  std::thread holder_thread([&] { while (blocker.Next()) {} });
+  entered.wait();
+
+  // Queue many unrelated executions on another session so reserving for all queries
+  // would exceed the observer's 128 KiB budget even though it only sees itself.
+  std::vector<ResultStream> queued;
+  queued.reserve(2500);
+  for (int i = 0; i < 2500; ++i) {
+    queued.push_back(other.Sql("SELECT 1").Stream({.memory_limit = 4ULL << 20}));
+  }
+
+  const auto tbl = observer.Sql("SELECT count(*) FROM quixote_queries()")
+                       .Collect({.memory_limit = 128ULL << 10});
+  CHECK(FormatRows(tbl) == std::vector<std::string>{"1"});
+
+  other.Cancel();
+  for (auto& s : queued) s.Close();
+  queued.clear();
+  release.count_down();
+  holder_thread.join();
+}
+
 }  // namespace
 
 int main() {
@@ -642,4 +679,5 @@ int main() {
   RUN(TestQueriesSessionIsolationViewsAndRevocation());
   RUN(TestQueriesQueuedAndStoppingStates());
   RUN(TestQueriesInvalidUtf8TagAndBudgetedProjection());
+  RUN(TestQueriesSessionScopedTightBudgetIgnoresUnrelatedQueued());
 }

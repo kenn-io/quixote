@@ -1560,24 +1560,29 @@ struct RuntimeState : MemoryObserver {
                           bool include_tag) const {
     out.clear();
     if (IsForkedChild()) return;
+    const auto matches = [&](const std::shared_ptr<QueryState>& query) {
+      return query->visible_ && query->execution_id_ != 0 &&
+             query->phase_ != QueryState::Phase::Done &&
+             (!session_id || query->session_id_ == *session_id);
+    };
     // Grow budgeted snapshot storage strictly outside scheduler and ledger locks.
     std::size_t capacity = 16;
     for (;;) {
       out.reserve(capacity);
-      std::size_t needed = 0;
       {
         std::lock_guard lock(mutex);
         std::lock_guard ledger_lock(ledger->mutex);
-        needed = queries.size();
+        std::size_t needed = 0;
+        for (const auto& query : queries) {
+          if (matches(query)) ++needed;
+        }
         if (needed > out.capacity()) {
           capacity = std::max(needed, capacity * 2);
           continue;
         }
         const auto now = std::chrono::steady_clock::now();
         for (const auto& query : queries) {
-          if (!query->visible_ || query->execution_id_ == 0) continue;
-          if (query->phase_ == QueryState::Phase::Done) continue;
-          if (session_id && query->session_id_ != *session_id) continue;
+          if (!matches(query)) continue;
           ExecutionSnapshotRow row;
           row.execution_id = query->execution_id_;
           row.session_id = query->session_id_;
