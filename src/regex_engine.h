@@ -25,6 +25,10 @@ std::shared_ptr<const RegexProgram> CompileRegex(std::string_view pattern,
 struct PlainPattern { std::string text; bool begin = false, end = false; };
 std::optional<PlainPattern> AsPlainText(const RegexProgram& program);
 
+// What every text with a match begins with, such as "ab" for ^abc*. It can be empty. `whole`: a match is this text and nothing else.
+struct MatchBeginning { std::string text; bool whole = false; };
+const MatchBeginning& BeginningOf(const RegexProgram& program);
+
 // When available, every result is a slice of the input, even for global replacement.
 using RegexViewRewrite = std::string_view (*)(const RegexProgram&, std::string_view);
 RegexViewRewrite BorrowedRewrite(const RegexProgram& program);
