@@ -3214,7 +3214,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     if (!plan_->predicates.empty() || filtered_) return FixedRowBytes();
     return MadeRowBytes();
   }
-  uint64_t ProjectBudget(uint64_t row_bytes) const {
+  uint64_t ProjectUsable(uint64_t row_bytes) const {
     const uint64_t limit = budget_->state()->limit;
     uint64_t overhead = output_->sink_bytes;
     if (output_->retained_rows) {
@@ -3222,10 +3222,11 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       overhead = overhead > limit - retained ? limit : overhead + retained;
     }
     const uint64_t usable = limit > overhead ? limit - overhead : 0;
-    return std::max(usable, limit / 4) / 4;
+    return std::max(usable, limit / 4);
   }
   // Caps concurrent projection contexts for wide non-Parquet inputs instead of shrinking narrow steps.
-  // Only shrinks the step when even one full batch of newly allocated columns exceeds the stage budget.
+  // Allows half of usable memory across live + output/caller batches; only shrinks the step when one full
+  // batch still exceeds a quarter of usable memory.
   void BeginProjectCap() {
     may_project_ = contexts_;
     project_step_ = UINT64_MAX;
@@ -3233,11 +3234,13 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     const uint64_t row_bytes = NewRowBytes();
     if (!row_bytes) return;
     const uint64_t step = std::max<uint64_t>(1, ReadAheadSettings().step_rows.load(std::memory_order_relaxed));
-    const uint64_t budget = ProjectBudget(row_bytes);
+    const uint64_t usable = ProjectUsable(row_bytes);
+    const uint64_t step_budget = usable / 4;
     const uint64_t step_bytes = row_bytes > UINT64_MAX / step ? UINT64_MAX : step * row_bytes;
-    may_project_ = std::clamp<size_t>(budget / std::max<uint64_t>(step_bytes, 1), 1, contexts_);
-    if (may_project_ == 1 && step_bytes > budget && !KeepsRows())
-      project_step_ = std::clamp<uint64_t>(budget / row_bytes, 1, step);
+    const uint64_t fits = (usable / 2) / std::max<uint64_t>(step_bytes, 1);
+    may_project_ = std::clamp<size_t>(fits > 2 ? fits - 2 : 1, 1, contexts_);
+    if (may_project_ == 1 && step_bytes > step_budget && !KeepsRows())
+      project_step_ = std::clamp<uint64_t>(step_budget / row_bytes, 1, step);
     if (may_project_ < contexts_ || project_step_ != UINT64_MAX) {
       direct_unordered_ = false;
       gathered_.reset();
