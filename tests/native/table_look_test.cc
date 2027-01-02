@@ -147,13 +147,22 @@ void NumbersInOrder(const std::shared_ptr<Runtime>& runtime) {
            {"i", true}, {"i - 12345", true}, {"i::INTEGER", true}, {"DATE '1990-01-01' + i::INTEGER", true},
            // The planner does not look at these two rows.
            {"CASE i WHEN 39970 THEN 39971 WHEN 39971 THEN 39970 ELSE i END", true},
+           // But at these, among the first ones.
+           {"CASE i WHEN 5 THEN 6 WHEN 6 THEN 5 ELSE i END", false}, {"CASE i WHEN 5 THEN 4 ELSE i END", false}, {"CASE WHEN i <> 5 THEN i END", false},
            {"i * 7 % 40000", false}, {"39999 - i", false}, {"i + i // 50", false}, {"i // 2", false}, {"CASE WHEN i > 0 THEN i END", false}, {"CASE WHEN i < 39999 THEN i END", false}}) {
     Run(session, {"CREATE OR REPLACE TABLE customers AS SELECT " + id + " AS id, country FROM numbers",
                   "CREATE OR REPLACE TABLE some AS SELECT " + id + " AS customer, year FROM numbers JOIN sales ON i = customer"});
     for (const std::string from : {"customers AS c JOIN some AS s", "some AS s JOIN customers AS c"})
       Check(session, {{.sql = "SELECT sum(country) AS n FROM " + from + " ON c.id = s.customer WHERE year = 1", .built = std::vector<uint64_t>{in_order ? 40000u : 200u}}});
   }
-  Check(session, {{.sql = "SELECT sum(country) AS n FROM many_sales, numbers WHERE year = 1 AND i = customer", .built = std::vector<uint64_t>{6000}}});
+  Check(session, {{.sql = "SELECT sum(country) AS n FROM many_sales, numbers WHERE year = 1 AND i = customer", .built = std::vector<uint64_t>{6000}},
+                  // Two tables are looked at without a condition too, if one has far more rows.
+                  {.sql = "SELECT sum(country) AS n FROM sales, numbers WHERE i = customer", .built = std::vector<uint64_t>{40000}},
+                  {.sql = "SELECT sum(country) AS n FROM sales, (SELECT i * 7 % 40000 AS i, country FROM numbers) AS n WHERE i = customer", .built = std::vector<uint64_t>{400}},
+                  {.sql = "SELECT sum(country) AS n FROM many_sales, numbers WHERE i = customer", .built = std::vector<uint64_t>{12000}}});
+  // A join has such a short way only for numbers of 32 and 64 bits.
+  Run(session, {"CREATE TABLE small_numbers AS SELECT i::SMALLINT AS i, country FROM numbers WHERE i < 30000", "CREATE TABLE small_sales AS SELECT (range * 7919 % 30000)::SMALLINT AS customer FROM range(400)"});
+  Check(session, {{.sql = "SELECT sum(country) AS n FROM small_sales, small_numbers WHERE i = customer", .built = std::vector<uint64_t>{400}}});
   // The planner looks at 16 rows at a time, which are in several batches here, and at some of them twice.
   Run(session, {"CREATE TABLE two_sales AS SELECT 77 + range AS customer, range AS year FROM range(2)"});
   std::vector<Batch> parts;

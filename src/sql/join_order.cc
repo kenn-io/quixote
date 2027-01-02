@@ -353,6 +353,8 @@ constexpr double kInOrderCost = 0.2;
 // 14 as long as 45. The planner does not know yet how many the query reads, and the other side can have many more rows than it expects. So it takes
 // the table for a wide one, and the order of the keys only counts if the other side has less than about a twentieth of its rows.
 constexpr double kFetchCost = 30.0;
+// Only then can the order of the keys decide.
+constexpr double kFarMoreRows = kFetchCost / (kArrayBuildCost - kInOrderCost);
 constexpr double kMaxArrayBytes = 4 << 20;
 constexpr double kResidualSel = 0.5;
 constexpr double kUnknownValues = 10.0;
@@ -781,7 +783,7 @@ Relation OrderAndExecuteInnerJoins(PlannerState& st,
     leaf_stats[i] = EstimateQueryStats(leaves[i].query, compared[i]);
     rows_of_all += leaf_stats[i].base_rows;
   }
-  // For two tables without a condition, their sizes tell enough.
+  // For two tables without a condition, their sizes tell enough, unless one is so much larger that it matters whether its keys are in order.
   const auto filtered = [](const QueryStats& leaf) { return leaf.rows < leaf.base_rows; };
   double largest = 0.0, second = 0.0;
   bool in_memory = false;
@@ -791,7 +793,7 @@ Relation OrderAndExecuteInnerJoins(PlannerState& st,
     largest = std::max(largest, leaf.base_rows);
   }
   const bool many_rows = rows_of_all >= static_cast<double>(RowsWorthALook().load(std::memory_order_relaxed));
-  if (n > 2 ? many_rows || (in_memory && largest * second >= kPairsWorthALook) : many_rows && std::ranges::any_of(leaf_stats, filtered)) {
+  if (n > 2 ? many_rows || (in_memory && largest * second >= kPairsWorthALook) : many_rows && (std::ranges::any_of(leaf_stats, filtered) || (in_memory && largest >= kFarMoreRows * second))) {
     for (size_t i = 0; i < n; ++i) leaf_stats[i] = EstimateQueryStats(leaves[i].query, compared[i], true);
   }
   // The number of values of a column, if somebody has counted them. Otherwise it is a guess, as for the key of a grouping.

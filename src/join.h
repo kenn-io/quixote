@@ -25,6 +25,9 @@ struct JoinBounds {
   std::vector<Key> keys;
 };
 
+// The keys for which a join has an index by the number alone, and none at all if they count up.
+inline bool IntegerKey(const Type& type) { return type == Type::Int32 || type == Type::Date32 || type == Type::Int64; }
+
 struct JoinChild {
   TreePtr<Input> input;
   std::shared_ptr<const BoundPlan> plan;

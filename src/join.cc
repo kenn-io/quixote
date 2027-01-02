@@ -574,10 +574,6 @@ struct KeyRange {
   void Include(int64_t value) { low = std::min(low, value); high = std::max(high, value); }
 };
 
-bool IntegerKey(Type type) {
-  return type == Type::Int32 || type == Type::Date32 || type == Type::Int64;
-}
-
 void LoadKey(const Column& col, Type type, uint32_t start, uint32_t n, int64_t* dest) {
   const auto offset = col.offset + start;
   if (type == Type::Int64) {

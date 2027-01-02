@@ -742,6 +742,20 @@ struct FewRows {
   std::vector<const BoundExpr*> tried, untried;
 };
 
+// Whether these values are `first` and the numbers after it, without a NULL.
+bool CountUp(const detail::Column& column, const Type& type, uint64_t row, uint64_t rows, uint64_t first) {
+  const auto at = column.offset + row;
+  const auto* valid = column.validity.size() ? reinterpret_cast<const uint8_t*>(column.validity.data()) : nullptr;
+  const size_t width = type == Type::Int64 ? 8 : 4;
+  for (uint64_t i = 0; i < rows; ++i) {
+    int64_t value = 0;
+    if (width == 8) std::memcpy(&value, column.values.data() + (at + i) * 8, 8);
+    else { int32_t narrow; std::memcpy(&narrow, column.values.data() + (at + i) * 4, 4); value = narrow; }
+    if ((valid && !detail::bits::GetBit(valid, at + i)) || static_cast<uint64_t>(value) != first + i) return false;
+  }
+  return true;
+}
+
 uint64_t TextBytes(const detail::Column& column, uint64_t row, uint64_t rows) {
   const auto offset = [&](uint64_t at) -> uint64_t {
     uint64_t value = 0;  // Offsets are never negative, and the first bytes of a number are its lowest.
@@ -785,8 +799,9 @@ std::optional<FewRows> LookAt(const Input& input, const BoundPlan& plan, const C
   for (uint64_t piece = 1; piece < pieces; ++piece) begins[piece] = (all - std::min(all, kPieceRows)) * piece / (pieces - 1);
   // Of the piece whose rows come now. It can come in parts.
   size_t current = 0;
-  uint64_t piece_rows = 0, piece_passed = 0, end = 0, last = 0;
-  Columns count_up(fields.size(), true);
+  uint64_t piece_rows = 0, piece_passed = 0, place = 0;
+  Columns count_up(fields.size());
+  for (size_t c = 0; c < fields.size(); ++c) count_up[c] = detail::IntegerKey(fields[c].type);
   const auto finish_piece = [&] {
     if (!piece_rows) return;
     const double passed = static_cast<double>(piece_passed) / static_cast<double>(piece_rows);
@@ -798,10 +813,8 @@ std::optional<FewRows> LookAt(const Input& input, const BoundPlan& plan, const C
                                             [&](size_t piece, std::span<const detail::Column> columns, uint64_t row, uint64_t rows) {
     if (std::exchange(current, piece) != piece) {
       finish_piece();
-      end = begins[piece];
+      place = begins[piece];
     }
-    end += rows;
-    last = std::max(last, end - 1);  // The pieces of a small table overlap.
     for (size_t c = 0; c < texts.size(); ++c)
       if (texts[c]) text += TextBytes(columns[c], row, rows);
     trying = trying && text <= kMostText;
@@ -817,12 +830,12 @@ std::optional<FewRows> LookAt(const Input& input, const BoundPlan& plan, const C
     for (size_t c = 0; c < fields.size() && c < bounds.size(); ++c) {
       if (!bounds[c]) continue;
       auto& bound = out.stats.columns[c];
-      const auto least = bound.min_int;
       detail::AddIntBounds(columns[c], fields[c].type, row, rows, bound);
-      // The first value stays the least one, and the greatest is as far from it as the last row so far is from the first.
-      count_up[c] = count_up[c] && (end == rows || bound.min_int == least) && uint64_t(bound.max_int) - uint64_t(bound.min_int) == last;
+      // The first row comes first. If the values count up from there, its value is the least one.
+      count_up[c] = count_up[c] && CountUp(columns[c], fields[c].type, row, rows, static_cast<uint64_t>(bound.min_int) + place);
       if (values[c] && text_of_values <= kMostText) values[c]->Add(fields[c].type, columns[c], piece, row, rows, text_of_values);
     }
+    place += rows;
   });
   if (!looked) return {};
   finish_piece();
