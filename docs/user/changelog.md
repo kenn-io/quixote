@@ -64,12 +64,15 @@ Each change was measured against the code right before it, mostly on workstation
   text from a Parquet file with a million rows takes 13 and not 101 ms with 16 threads and 256 MiB (#1672). The same holds below joins and `UNION ALL`
   (#1696), and for the side of a join that stays in memory, where it takes a third to a half of the time (#1722). A stream of 370 MB with 64 threads and
   128 MiB takes 0.4 and not 1.5 seconds, and a fourteenth of the processor time (#1684). `ORDER BY … LIMIT 10000` over a file with large pages takes 0.03
-  and not 0.6 seconds with 128 MiB (#1610).
+  and not 0.6 seconds with 128 MiB (#1610). With only a few MiB, texts from Parquet files take about a quarter of the time with 16 threads: 29 and not 135
+  ms in an example with 8 MiB (#1727).
 - **A copy of a Parquet file,** `COPY (SELECT * FROM 'a.parquet') TO 'b.parquet'`, took two to ten times as long with some limits than with others. Now it
   is fast with all from 64 MiB for each thread on: 8 million rows with 32 threads and 2 GiB take 61 and not 599 ms (#1667).
 - **Joins of tables in memory.** `few JOIN many` with a range of times takes 0.05 and not 0.6 seconds, whichever table comes first (#1595). A join no
   longer gets up to five times as slow because its hash table is nearly full, and all of TPC-H with 10 GB takes 15 % less processor time with one thread
-  and 14 % with four (#1704). Tables in many small pieces, as PyArrow often has them, are sorted and joined up to 17 times as fast (#1598).
+  and 14 % with four (#1704). Tables in many small pieces, as PyArrow often has them, are sorted and joined up to 17 times as fast (#1598). A join that
+  needs only the key of a table whose keys are in order, such as the numbers of customers, no longer copies them: with 16 million customers it takes 5 and
+  not 125 MiB (#1740).
 - **The order of joins** is chosen better. Joins with a subquery that has `DISTINCT`, `GROUP BY` or `UNION ALL` could begin with the worst one. An example
   with three tables of 12,000 rows takes 4 ms and not 2.4 seconds (#1641). A small table now mostly comes before a middling one (#1601), and a subquery
   over one year of many is no longer taken for nearly empty (#1676).
