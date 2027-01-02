@@ -7166,7 +7166,7 @@ static ScanProjection ProjectScan(const ScanPlan& scan, BoundPlan& plan, const O
   projection.filtering |= selects_rows;
   projection.accepts_coded_text = output.accepts_coded_text;
   projection.gathers_text = output.gathers_text;
-  projection.sorts_all = output.sorts_all;
+  projection.sorts_all = output.sorts_all && !plan.aggregate && plan.keys.empty();  // Otherwise the sort has the groups, not the rows.
   scan.ProjectByteLengths(plan, projection);
   scan.ProjectCodedText(plan, projection);
   ProjectCounts(plan, projection);

@@ -139,6 +139,10 @@ void NumbersWhereTheyTakeLess(const Directory& directory) {
   CHECK(dictionaries("SELECT CASE WHEN i % 500 = 1 THEN few END AS few, i FROM long ORDER BY i") == 0);
   // Nothing keeps these.
   CHECK(dictionaries("SELECT few, count(*) AS n FROM t GROUP BY few") == 0);
+  // The sort keeps the groups, and not the rows of the file.
+  const auto before = parquet_scan::DictionariesThatStay().load();
+  CHECK(ScanParquet(session, path).GroupBy({Col("few")}, {CountRows().Alias("n")}).Sort({{"few"}}).Collect().num_rows() == 10);
+  CHECK(parquet_scan::DictionariesThatStay() == before);
 }
 }  // namespace
 

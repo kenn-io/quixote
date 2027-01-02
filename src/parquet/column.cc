@@ -1825,8 +1825,13 @@ bool ColumnReader::NumbersTakeLess(uint32_t count, size_t rows, double text_of_r
 // The same for rows whose numbers are known. Under a null is UINT32_MAX.
 bool ColumnReader::NumbersTakeLess(uint32_t count, std::span<const uint32_t> numbers) const {
   if (numbers.empty()) return false;
+  if (shared_dictionary_) return true;
   uint64_t bytes = 0;
-  for (const auto number : numbers) if (number != UINT32_MAX) bytes += EntryBytes(number);
+  const auto add = [&](const auto* offsets) {
+    for (const auto number : numbers) if (number != UINT32_MAX) bytes += static_cast<uint64_t>(offsets[number + 1] - offsets[number]);
+  };
+  if (string_dictionary_.offset_width == 8) add(reinterpret_cast<const int64_t*>(string_dictionary_.offsets.data()) + string_dictionary_.offset);
+  else add(reinterpret_cast<const int32_t*>(string_dictionary_.offsets.data()) + string_dictionary_.offset);
   return NumbersTakeLess(count, numbers.size(), static_cast<double>(bytes) / static_cast<double>(numbers.size()));
 }
 
