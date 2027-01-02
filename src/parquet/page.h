@@ -104,6 +104,8 @@ class PageInput {
   int64_t page_offset() const { return offset_; }
   // Where what is read one after the other ends: the chunk, or with locations the page or what comes before the pages.
   int64_t part_end() const { return offset_ + remaining_; }
+  // The first byte that it has not read yet.
+  int64_t next_offset() const { return pending() ? read_offset() : offset_ + static_cast<int64_t>(window_.size()); }
   std::span<const PageLocation> locations() const { return locations_; }
   void EnableReadAhead() noexcept {
 #if defined(__APPLE__)

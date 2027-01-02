@@ -5531,20 +5531,29 @@ void State::ReadHostPages(Context& context) {
     if (NeedsNoFile(context.columns[i].reader)) continue;
     const auto& input = context.columns[i].input;
     const auto& chunk = context.chunks[i];
-    // A nested column is put together for the whole row group, one leaf after the other.
-    auto leaves = plan_.schema().fields[selected_[i]].type.is_nested() ? group.Nested(selected_[i]) : std::vector<ColumnRange>{chunk};
     const auto begin = input.pending() ? input.read_offset() : 0;
+    // What is left of the column. A nested one goes on in each of its leaves with every piece.
+    const auto* nested = context.columns[i].reader.nested_reader();
+    auto rest = nested ? nested->Rest(input) : std::vector<FileRange>{{std::max(chunk.offset, begin), chunk.offset + chunk.length}};
     // The reader looks at a leaf only when it gets there. So a later one can still be damaged.
-    std::erase_if(leaves, [&](const ColumnRange& leaf) {
-      return leaf.offset < 0 || leaf.length < 0 || leaf.offset > context.file->size() || leaf.length > context.file->size() - leaf.offset;
-    });
-    for (const auto& leaf : leaves)
-      if (leaf.offset + leaf.length > begin) needed.push_back({std::max(leaf.offset, begin), leaf.offset + leaf.length});
+    std::erase_if(rest, [&](const FileRange& range) { return range.begin < 0 || range.end <= range.begin || range.end > context.file->size(); });
+    needed.insert(needed.end(), rest.begin(), rest.end());
     if (!input.pending()) continue;
     urgent.push_back({begin, begin + static_cast<int64_t>(input.read_size())});
     // What comes next in the chunk. With locations, that is only the rest of this page or of a dictionary.
-    const auto most = context.allow_chunk_read || leaves.size() > 1 ? each : std::min(each, cheap);
+    const bool several = rest.size() > 1;
+    const auto share = each / static_cast<int64_t>(std::max<size_t>(rest.size(), 1));
+    const auto most = context.allow_chunk_read || several ? share : std::min(share, cheap);
     wanted.push_back({begin, std::max(urgent.back().end, begin + std::min(input.part_end() - begin, most))});
+    if (several) {
+      for (const auto& range : rest) {
+        const FileRange first{range.begin, range.begin + 1};
+        if (range.begin == begin || context.windows->Has(first)) continue;
+        urgent.push_back(first);  // The piece needs it too.
+        wanted.push_back({range.begin, std::min(range.end, range.begin + most)});
+      }
+      continue;
+    }
     auto left = most - wanted.back().size();
     const auto add = [&](int64_t offset, int64_t size) {
       left -= size;
@@ -5553,10 +5562,6 @@ void State::ReadHostPages(Context& context) {
       else wanted.push_back({offset, offset + size});
       return left > 0;
     };
-    if (leaves.size() > 1) {
-      for (const auto& leaf : leaves) if (leaf.offset >= input.part_end() && !add(leaf.offset, leaf.length)) break;
-      continue;
-    }
     if (!context.allow_chunk_read) continue;
     for (const auto& page : input.locations()) {
       if (page.offset < wanted.back().end || page.first_row >= context.end) continue;

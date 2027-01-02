@@ -133,6 +133,7 @@ class ColumnReader {
   // A suspended page that uses the context's Zstd state or holds a Brotli window.
   bool owns_decoder() const;
   void SetNestedReader(std::shared_ptr<NestedReader> reader) { assembled_ = std::move(reader); }
+  const NestedReader* nested_reader() const { return assembled_.get(); }
   // Reserve decoded payloads without advancing the page. A validity buffer
   // means Read may also need count entries of shared definition-level scratch.
   ReadBuffers ReserveRead(uint32_t count) const;

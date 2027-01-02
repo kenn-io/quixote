@@ -24,6 +24,8 @@ class NestedReader {
   // Makes the next piece. With `skip_rows`, these are passed instead, and the piece has no values.
   bool Prepare(PageInput&, size_t& quantum, uint64_t skip_rows);
   bool computing() const;
+  // What is left to read of each leaf. `input` is that of the column.
+  std::vector<FileRange> Rest(const PageInput& input) const;
   bool owns_decoder() const;
   // Of the last piece.
   const Column& column() const { return result_; }

@@ -560,6 +560,16 @@ bool NestedReader::owns_decoder() const {
 
 bool NestedReader::computing() const { return assembly_->computing; }
 
+std::vector<FileRange> NestedReader::Rest(const PageInput& input) const {
+  const auto& a = *assembly_;
+  std::vector<FileRange> rest;
+  for (size_t i = 0; i < a.leaves.size(); ++i) {
+    const auto& own = a.open && a.order[a.at] == i ? input : a.leaves[i].input;
+    rest.push_back({own.next_offset(), own.part_end()});
+  }
+  return rest;
+}
+
 bool NestedReader::Prepare(PageInput& input, size_t& quantum, uint64_t skip_rows) {
   auto& a = *assembly_;
   if (!a.open) {
