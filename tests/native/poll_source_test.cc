@@ -185,6 +185,7 @@ class ScriptedPollSource final : public PollBatchSource {
   }
 
   bool Cancelled() const { return cancelled_.load(std::memory_order_acquire); }
+  int CancelCount() const { return cancel_count_.load(std::memory_order_acquire); }
   bool WakeDroppedOnCancel() const { return wake_dropped_on_cancel_.load(std::memory_order_acquire); }
   std::thread::id CancelThread() const {
     std::lock_guard lock(mu_);
@@ -235,6 +236,7 @@ class ScriptedPollSource final : public PollBatchSource {
     {
       std::lock_guard lock(mu_);
       cancel_thread_ = std::this_thread::get_id();
+      cancel_count_.fetch_add(1, std::memory_order_acq_rel);
       cancelled_.store(true, std::memory_order_release);
       if (drop_wake_on_cancel || call_wake_on_cancel) {
         if (static_cast<bool>(wake_)) wake_dropped_on_cancel_.store(true, std::memory_order_release);
@@ -265,6 +267,7 @@ class ScriptedPollSource final : public PollBatchSource {
   SourceWake wake_;
   std::vector<SourceWake> saved_done_wakes_;
   std::atomic<bool> cancelled_{false};
+  std::atomic<int> cancel_count_{0};
   std::atomic<bool> wake_dropped_on_cancel_{false};
   std::atomic<int> polls_{0};
   std::thread::id cancel_thread_{};
@@ -1176,6 +1179,7 @@ void TestEndsWhileASourceWaits() {
       const auto is = result(query);
       CHECK_MSG(is == (shared ? "3 rows" : "1 rows"), is + ", shared=" + std::to_string(shared) + ", seed " + std::to_string(seed));
       CHECK(src->WakeDroppedOnCancel());
+      CHECK_MSG(src->CancelCount() <= 1, "cancel_count=" + std::to_string(src->CancelCount()) + ", shared=" + std::to_string(shared));
     }
     CHECK(stood == 50);
   }
@@ -1216,11 +1220,106 @@ void TestEndsWhileASourceWaits() {
         const bool right = end == End::Limit ? is == "1 rows" : end == End::Error ? is.find("overflow") != std::string::npos : is == (end == End::Cancel ? "query cancelled" : "");
         CHECK_MSG(right, is + ", end " + std::to_string(static_cast<int>(end)) + ", wake " + std::to_string(static_cast<int>(wake_is)) + ", steps " + std::to_string(steps));
         CHECK(src->Cancelled() || !src->PollCount());
+        CHECK_MSG(src->CancelCount() <= 1, "cancel_count=" + std::to_string(src->CancelCount()) + ", end " + std::to_string(static_cast<int>(end)));
         CHECK(rt->stats().held_bytes == 0 && rt->stats().active_reserved_bytes == 0);
       }
       CHECK(waited > 10);
     }
   }
+}
+
+void TestRequestCancelAtMostOnce() {
+  static ChosenOrder* stands = nullptr;
+  static int stood = 0;
+  static bool cancel_while_paused = false;
+  static detail::Collection* active_query = nullptr;
+  struct Reset {
+    Reset() {
+      detail::before_retire = []() noexcept {
+        if (auto* const order = std::exchange(stands, nullptr)) {
+          ++stood;
+          if (cancel_while_paused && active_query) active_query->Cancel();
+          order->RunOthers();
+        }
+      };
+    }
+    ~Reset() {
+      detail::before_retire = nullptr;
+      stands = nullptr;
+      active_query = nullptr;
+      cancel_while_paused = false;
+    }
+  } hook;
+
+  auto [rt, order] = ChosenOrder::Make({4, 1, 256ULL << 20}, ChosenOrder::Calls::AreSteps);
+  Session session(rt, 64ULL << 20);
+  auto helper_rt = MakeTestRuntime({1, 1, 32ULL << 20});
+  Session helper(helper_rt, 16ULL << 20);
+  const auto batch = MakeInt64Batch(helper, {1, 2, 3});
+  const auto up = [](const Query& q) { return q.Select({Col("x").Add(Lit(int64_t{1})).Alias("x")}); };
+
+  // 1. Multiple downstream LIMIT stages stopping the same upstream PollBatchSource stage.
+  // Also pauses the first RetirePollLease so the second caller must still retire the lease
+  // before anyone invokes RequestCancel(), and RequestCancel() must still run at most once.
+  cancel_while_paused = false;
+  for (int form = 0; form < 3; ++form) {
+    stood = 0;
+    for (uint64_t seed = 0; seed < 20; ++seed) {
+      order->Seed(700 + form * 100 + seed);
+      auto src = std::make_shared<ScriptedPollSource>(Int64Schema());
+      src->drop_wake_on_cancel = true;
+      src->PushBatch(batch);
+      const auto rows = session.FromSource(src);
+      auto q = form == 0 ? up(rows.Limit(3)).Limit(1)
+             : form == 1 ? up(up(rows.Limit(3)).Limit(2)).Limit(1)
+                         : rows.Limit(10).GroupBy({Col("x")}, {}).Limit(2).GroupBy({Col("x")}, {}).Limit(1);
+      auto query = detail::QueryAccess::StartCollect(q);
+      stands = order;
+      order->RunAll();
+      stands = nullptr;
+      const auto rows_out = query.Finish().num_rows();
+      query.Close();
+      order->RunAll();
+      CHECK(rows_out == 1);
+      CHECK_MSG(src->CancelCount() == 1,
+                "form=" + std::to_string(form) + " cancel_count=" + std::to_string(src->CancelCount()) +
+                    ", seed " + std::to_string(seed));
+      CHECK(rt->stats().held_bytes == 0 && rt->stats().active_reserved_bytes == 0);
+    }
+    CHECK(stood == 20);
+  }
+
+  // 2. Downstream LIMIT racing with external Cancel() while the first thread is paused inside RetirePollLease.
+  // Both callers retire the lease before RequestCancel(), and RequestCancel() runs at most once.
+  stood = 0;
+  cancel_while_paused = true;
+  for (uint64_t seed = 0; seed < 20; ++seed) {
+    order->Seed(1000 + seed);
+    auto src = std::make_shared<ScriptedPollSource>(Int64Schema());
+    src->drop_wake_on_cancel = true;
+    src->PushBatch(batch);
+    auto q = session.FromSource(src).Limit(10).GroupBy({Col("x")}, {}).Limit(1);
+    auto query = detail::QueryAccess::StartCollect(q);
+    active_query = &query;
+    stands = order;
+    order->RunAll();
+    stands = nullptr;
+    active_query = nullptr;
+    if (!query.WaitFor(std::chrono::milliseconds(0))) query.Cancel();
+    order->RunAll();
+    std::string outcome;
+    try {
+      outcome = std::to_string(query.Finish().num_rows()) + " rows";
+    } catch (const EngineError& error) {
+      outcome = error.what();
+    }
+    order->RunAll();
+    const bool ok = outcome == "1 rows" || outcome == "query cancelled";
+    CHECK_MSG(ok, "limit+cancel outcome=" + outcome + ", seed " + std::to_string(seed));
+    CHECK_MSG(src->CancelCount() == 1, "limit+cancel: cancel_count=" + std::to_string(src->CancelCount()) + ", seed " + std::to_string(seed));
+    CHECK(rt->stats().held_bytes == 0 && rt->stats().active_reserved_bytes == 0);
+  }
+  CHECK(stood == 20);
 }
 
 void TestGroupedLimitStopsParkedPollWait() {
@@ -1333,6 +1432,7 @@ int main() {
   RUN(TestConcurrentWakeAndNoRepollAfterFailure);
   RUN(TestPollSourceContextReduction);
   RUN(TestEndsWhileASourceWaits);
+  RUN(TestRequestCancelAtMostOnce);
   RUN(TestGroupedLimitStopsParkedPollWait);
   if (g_failures) {
     std::cerr << g_failures << " failure(s)\n";
