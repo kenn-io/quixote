@@ -527,12 +527,14 @@ Contexts QueryContexts(const QueryData& data, const ExecutionOptions& options, b
   return {usual, std::max(usual, std::min(reads, kMostWaiting / (RuntimeAccess::Queries(data.binding) + 1)))};
 }
 
-// How much memory a query may ask for once its limit is not enough. Only one that comes to its end by itself: others can wait for
-// the memory that it takes, and it must not wait for them. So neither a stream, whose caller may never take the last rows, nor one
-// that runs code of the application, which can start another query.
-uint64_t MostMemory(const QueryData& data, const ExecutionOptions& options) {
+// How much memory a query may ask for once its limit is not enough. Others can wait for the memory that it takes, and it must not wait
+// for them. So not one that runs code of the application, which can start another query. The caller of a `stream` may never take
+// the last rows, but gives back what it does not use, see RuntimeState::AdmitLocked(). It can still use all of it. So it gets a little
+// less, and a second and a third one find their quarters beside it, and some room for what callers hold.
+uint64_t MostMemory(const QueryData& data, const ExecutionOptions& options, bool stream = false) {
   const auto most = RuntimeAccess::MostMemory(data.binding, options.memory_limit);
-  return most && !CallsApplication(data) ? most : 0;
+  if (!most || CallsApplication(data)) return 0;
+  return stream ? most / kMostSixteenths * (kMostSixteenths - 1) : most;
 }
 
 std::unique_ptr<StreamData> StartExecution(const std::shared_ptr<const QueryData>& source, const ExecutionOptions& options,
@@ -560,7 +562,7 @@ std::unique_ptr<StreamData> StartExecution(const std::shared_ptr<const QueryData
   };
   execution->query = RuntimeAccess::Start(data.binding, std::move(pipeline.invoke),
       options.memory_limit, std::move(cancel), contexts, pipeline.reservation, pipeline.serial_start, execution->profiler,
-      counts.usual, &execution->output->complete, collect ? MostMemory(data, options) : 0, !collect, options.tag);
+      counts.usual, &execution->output->complete, MostMemory(data, options, !collect), !collect, options.tag);
   execution->cancel->query = execution->query;
   return execution;
 }
@@ -802,6 +804,19 @@ Query detail::QueryAccess::Nullable(const Query& query) {
     out.upstream = std::make_shared<BoundPlan>(plan);
     return out;
   }));
+}
+Query detail::QueryAccess::WithSeen(const Query& query, std::pair<uint32_t, uint32_t> seen) {
+  const auto& data = *query.data_;
+  const auto note = [&](const auto& self, const BoundPlan& plan) -> std::shared_ptr<const BoundPlan> {
+    CheckStack();
+    auto copy = std::make_shared<BoundPlan>(plan);
+    if (plan.upstream) copy->upstream = self(self, *plan.upstream);
+    else copy->seen = seen;
+    return copy;
+  };
+  auto copy = std::make_shared<QueryData>(data);
+  copy->plan = note(note, *data.plan);
+  return Query(std::move(copy));
 }
 Query detail::QueryAccess::WithSchema(const Query& query, Schema schema) {
   return Query(QueryData::Derive(query.data_, [schema = std::move(schema)](const auto& plan) {
@@ -1187,6 +1202,7 @@ void PlanText::Write(const Part& part) {
       continue;
     }
     if (!stage.predicates.empty()) text_ += " -> filter";
+    if (const auto [rows, passed] = stage.seen; rows) text_ += " (" + std::to_string(passed) + " of " + std::to_string(rows) + " rows that the planner has seen passed)";
     if (detail::AlwaysInTwoSteps(stage) && !detail::DistinctInTwoSteps(stage, *part.input).empty()) text_ += " -> group in two steps [";
     else if ((stage.look || stage.many_groups) && !detail::AlwaysInTwoSteps(stage) &&
         (!detail::DistinctInTwoSteps(stage, *part.input).empty() || !detail::GroupingsByArgument(stage, *part.input).empty()))

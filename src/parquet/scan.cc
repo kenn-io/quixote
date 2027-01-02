@@ -1549,7 +1549,13 @@ class Plan final : public ScanPlan {
       for (const auto& [column, pages, width, text, growth, nested] : seen) {
         const auto stored = positive(column.length), size = growth * std::max(stored, positive(column.uncompressed_bytes));
         const auto dictionary = stored ? size * std::min(positive(column.dictionary_bytes) / stored, 1.0) : 0;
-        const auto page = (size - dictionary) / pages + (column.codec == Codec::Uncompressed ? 0 : stored / pages);
+        const auto page = (size - dictionary) / pages;
+        // The page as it is in the file. The next read takes the same buffer if that is large enough, so the one that a dictionary
+        // came in stays for the whole row group.
+        if (column.codec != Codec::Uncompressed) {
+          const auto coded = std::min(positive(column.dictionary_bytes), stored);
+          bytes += std::min(std::max((stored - coded) / pages, coded) + PageInput::kLookahead, stored);
+        }
         if (column.codec == Codec::Zstd) zstd = static_cast<double>(ZSTD_estimateDCtxSize());
         if (column.codec == Codec::Gzip) gzip += sizeof(parquet_gzip::Decoder);
         if (column.codec == Codec::Brotli) brotli += sizeof(parquet_brotli::Decoder) + std::min(3 * size / pages, 24.0 * (1 << 20));
@@ -1774,6 +1780,120 @@ class Plan final : public ScanPlan {
     if (!hidden) return position;
     auto at = hidden->From(position);
     return hidden->NextVisible(at, position);
+  }
+  std::vector<SomeOfFile> ReadSome(const std::vector<bool>& wanted, std::span<const std::shared_ptr<const BoundExpr>> predicates, uint32_t rows,
+                                   uint64_t memory) const override {
+    if (positions || coverage || reuse || hidden || reads_host_files || (file && file->IsSlow())) return {};
+    CheckFile();
+    const auto survives = Survivors(predicates);
+    uint64_t all = 0, groups = 0;
+    for (size_t g = 0; g < survives.size(); ++g)
+      if (survives[g]) all += metadata.groups[g].rows, ++groups;
+    // A page is unpacked as a whole, and some have a megabyte. If the first places take this much, they have to do. They are spread as far as all.
+    constexpr uint64_t kPlaces = 8, kFewest = 4, kMostBytes = 4 << 20;
+    constexpr std::array<uint64_t, kPlaces> order{0, 4, 2, 6, 1, 5, 3, 7};
+    const auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), memory);
+    BudgetResource resource(budget);
+    ZstdDecoder decoder(budget);
+    std::pmr::vector<int16_t> levels(&resource);
+    std::pmr::vector<uint32_t> indices(&resource);
+    std::unique_ptr<LocalFile> opened;  // Of several files.
+    size_t opened_index = SIZE_MAX;
+    std::vector<SomeOfFile> out;
+    // Several places can lie in one row group or one page, where the same rows would come again.
+    struct Begun {
+      size_t group;
+      uint64_t row;
+      size_t at;  // In `out`, if anything came of it.
+    };
+    std::vector<Begun> begun;
+    const auto again = [&](size_t g, uint64_t row) {
+      const auto one = std::ranges::find_if(begun, [&](const Begun& b) { return b.group == g && b.row == row; });
+      if (one != begun.end() && one->at < out.size()) ++out[one->at].places;
+      return one != begun.end();
+    };
+    for (uint64_t bytes = 0; const auto place : order) {
+      if (!all) break;
+      // The row in the middle of each eighth.
+      uint64_t row = (2 * place + 1) * all / (2 * kPlaces);
+      size_t g = 0;
+      for (;; ++g) {
+        if (!survives[g]) continue;
+        if (row < static_cast<uint64_t>(metadata.groups[g].rows)) break;
+        row -= metadata.groups[g].rows;
+      }
+      const auto& group = metadata.groups[g];
+      const auto& layout = Layout(group);
+      // To the middle of a row group it goes from page to page, and each can be a read from the disk. With enough groups their first rows do.
+      if (groups >= kFewest) row = 0;
+      row = std::min<uint64_t>(row, std::max<int64_t>(0, group.rows - rows));
+      if (again(g, row) || (out.size() >= kFewest && bytes > kMostBytes)) continue;
+      const File* input = file.get();
+      if (!input) {
+        const auto& part = *bound->parts[group.file_index];
+        input = part.file.get();
+        if (!input && opened_index != group.file_index) {
+          opened = std::make_unique<LocalFile>(part.path, false);
+          opened_index = group.file_index;
+          parquet_scan::CheckFile(*opened, *part.version, *part.layout.columns);
+        }
+        if (!input) input = opened.get();
+      }
+      SomeOfFile some{std::vector<Column>(wanted.size()), rows};
+      std::vector<std::pair<size_t, ColumnCursor>> cursors;
+      cursors.reserve(static_cast<size_t>(std::ranges::count(wanted, true)));
+      bool whole = true;
+      for (size_t c = 0; c < wanted.size(); ++c) {
+        if (!wanted[c]) continue;
+        const auto& field = layout.schema.fields[c];
+        if (field.type.is_nested() || group.MadeUp(c)) return {};
+        const auto column = group.Column(c);
+        column.Validate(group.rows, layout.footer_start);
+        auto& [pages, reader] = cursors.emplace_back(c, ColumnCursor{PageInput(budget, column.offset, column.length),
+            ColumnReader(budget, decoder, field.type, layout.Definition(c), group.rows, column.codec, layout.encodings[c])}).second;
+        if (row) {
+          reader.StartAt(static_cast<int64_t>(row));
+          pages.PutOffDictionary();
+        }
+        // The first column begins with its page, so that few rows have to be unpacked. The others follow it.
+        const bool leads = cursors.size() == 1;
+        for (bool there = false; !there;) {
+          for (size_t quantum = 0; !reader.Prepare(pages, quantum);) {
+            quantum = 0;
+            if (pages.pending()) {
+              const auto buffer = pages.read_buffer();
+              input->Read(pages.read_offset(), buffer);
+              bytes += buffer.size();
+              pages.CompleteRead();
+            } else {
+              if (leads && reader.InPackedPage()) row -= static_cast<uint64_t>(reader.StayAtPage());
+              if (!reader.UnpackStart(rows)) quantum = SIZE_MAX;
+            }
+          }
+          if (leads && !reader.skipped()) row -= static_cast<uint64_t>(reader.StayAtPage());
+          there = reader.SkipPrefix(levels, indices);
+        }
+        // Now it is known where the page begins, and so whether these rows were there before.
+        if (leads) {
+          if (again(g, row)) {
+            whole = false;
+            break;
+          }
+          begun.push_back({g, row, SIZE_MAX});
+        }
+        // All columns give the same rows. So the page that ends first limits them.
+        some.rows = std::min(some.rows, reader.BatchSize());
+      }
+      if (!whole) continue;
+      for (auto& [c, cursor] : cursors) {
+        some.columns[c] = cursor.reader.Read(some.rows, levels);
+        whole = whole && cursor.reader.ReadOnlyUnpacked();
+      }
+      if (!whole) continue;
+      begun.back().at = out.size();
+      out.push_back(std::move(some));
+    }
+    return out;
   }
   TextSize TextBytes(size_t column, std::span<const std::shared_ptr<const BoundExpr>> predicates) const override {
     TextSize all{0, true};
