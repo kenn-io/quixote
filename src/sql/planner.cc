@@ -6893,6 +6893,7 @@ std::vector<std::optional<Type>> PlanForTypesAs(
   auto given = known_params ? *known_params : std::vector<std::optional<BoundParam>>{};
   given.resize(stmt.param_count);
   auto last = found;
+  bool failed = false;
   for (int round = 0; found.depend && round < 4; ++round) {  // $1 can depend on $2, and that on $3.
     bool more = false;
     size_t open = 0;
@@ -6905,12 +6906,15 @@ std::vector<std::optional<Type>> PlanForTypesAs(
         ++open;
       }
     }
-    for (const bool nested : {false, true})  // A list or a struct can have open parts, which another guess can fill.
-      for (size_t i = 0; !more && open > 1 && i < given.size(); ++i) {
+    for (const bool nested : {false, true}) {
+      if (more || open < 2) break;
+      for (size_t i = 0; i < given.size(); ++i) {
         if (given[i] || !last.types[i] || last.types[i]->is_nested() != nested || *last.types[i] == Type::Int32) continue;
         given[i] = typed_null(last.types[i]);
         more = true;
+        if (nested) break;  // A list or a struct can have open parts, which this one can fill.
       }
+    }
     if (!more || !open) break;
     try {
       auto next = FindTypes(statement, session, stmt, tables, &given, resolver, nullptr);
@@ -6918,6 +6922,7 @@ std::vector<std::optional<Type>> PlanForTypesAs(
       last = std::move(next);
     } catch (const EngineError&) {
       statement.Check();
+      failed = true;
       break;
     }
   }
@@ -6926,7 +6931,7 @@ std::vector<std::optional<Type>> PlanForTypesAs(
   // coalesce($1) also takes a DOUBLE for a, or a struct without b. So where types disagree, the statement is planned with them.
   if (found.unbound) return last.types;
   const bool changed = last.types != found.types;
-  if (!changed && std::ranges::all_of(last.others, [](const auto& types) { return types.empty(); })) return found.types;
+  if (!changed && !failed && std::ranges::all_of(last.others, [](const auto& types) { return types.empty(); })) return found.types;
   const auto plans = [&](const std::vector<std::optional<Type>>& types) {
     std::vector<BoundParam> with;
     for (size_t i = 0; i < types.size(); ++i)
@@ -6953,10 +6958,11 @@ std::vector<std::optional<Type>> PlanForTypesAs(
     if (rest) break;
     if (plans(types)) return types;
   }
-  // An INTEGER can fit where a guess does not. The guess for hex($1) is a text, but hex takes numbers too.
+  // An INTEGER can fit where a guess does not. The guess for hex($1) is a text, but hex takes numbers too. So do concat($1) and
+  // CAST($1 AS VARCHAR), although they say that they want a text.
   auto integers = found.types;
   for (size_t i = 0; i < integers.size(); ++i)
-    if (!found.certain[i] && integers[i] && !integers[i]->is_nested()) integers[i] = Type::Int32;
+    if (integers[i] && !integers[i]->is_nested() && (!found.certain[i] || integers[i]->is_text())) integers[i] = Type::Int32;
   if (integers != found.types && plans(integers)) return integers;
   return found.types;
 }

@@ -101,12 +101,20 @@ def test_two_parameters_that_each_have_two_places(cursor):
         assert cursor.fetchall()[0][:2] == ({"a": 1.0, "b": None}, {"a": 2.5, "b": "x"}), sql
 
 
-def test_an_integer_if_the_guess_does_not_fit(cursor):
+@pytest.mark.parametrize("more, rest", [("coalesce($2, [CAST(1 AS INTEGER)])", [1]), ("-$1", -10), ("CAST($1 AS VARCHAR) || round($1)", "1010")])
+def test_an_integer_if_the_guess_does_not_fit(cursor, more, rest):
     """The guess for hex() is a text, but it takes numbers too."""
-    sql = "SELECT $1 = ANY($2) AS a, hex($1) AS b, coalesce($2, [CAST(1 AS INTEGER)]) AS c"
+    sql = f"SELECT $1 = ANY($2) AS a, hex($1) AS b, {more} AS c"
     assert cursor.adbc_prepare(sql).types == [pa.int32(), pa.list_(pa.field("item", pa.int32()))]
     cursor.execute(sql, (10, None))
-    assert cursor.fetchall() == [(False, "A", [1])]
+    assert cursor.fetchall() == [(False, "A", rest)]
+
+
+def test_guesses_for_parameters_that_have_nothing_to_do_with_the_others(cursor):
+    sql = "SELECT hex($1), hex($2), hex($3), hex($4), $5 = ANY($6), hex($5)"
+    assert cursor.adbc_prepare(sql).types == [pa.string()] * 5 + [pa.list_(pa.field("item", pa.string()))]
+    cursor.execute(sql, (None,) * 6)
+    assert cursor.fetchall() == [(None,) * 4 + (False, None)]
 
 
 def test_places_that_take_no_common_type_are_refused(cursor):
