@@ -101,9 +101,10 @@ struct StreamData {
   class Reading {
    public:
     explicit Reading(QueryState& query) noexcept : query_(query) { query_.BeginRead(); }
-    ~Reading() { query_.EndRead(); }
+    ~Reading() { query_.EndRead(took); }
     Reading(const Reading&) = delete;
     Reading& operator=(const Reading&) = delete;
+    bool took = false;
 
    private:
     QueryState& query_;
@@ -1243,7 +1244,7 @@ std::optional<Batch> ResultStream::Next() {
   try {
     auto& output = *data_->output;
     bool wake = true;
-    const detail::StreamData::Reading reading(*data_->query);
+    detail::StreamData::Reading reading(*data_->query);
     data_->AskForRows();
     {
       std::unique_lock lock(output.mutex);
@@ -1256,6 +1257,7 @@ std::optional<Batch> ResultStream::Next() {
           wake = output.Count() <= output.max_buffered / 2 && std::exchange(output.producer_blocked, false);
       }
     }
+    reading.took = result.has_value();
     if (result) {
       data_->query->CallerGotRows();
       if (wake) data_->query->WakeBusy(true);

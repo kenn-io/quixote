@@ -1704,8 +1704,8 @@ void QueryState::BeginRead() noexcept {
   reader_.store(RuntimeState::ThisThread(), std::memory_order_release);
   reading_.store(true, std::memory_order_seq_cst);
 }
-void QueryState::EndRead() noexcept {
-  last_read_.store(RuntimeState::Now(), std::memory_order_release);
+void QueryState::EndRead(bool took) noexcept {
+  if (took) last_read_.store(RuntimeState::Now(), std::memory_order_release);
   reading_.store(false, std::memory_order_seq_cst);
 }
 void QueryState::LookForMemory() const noexcept {

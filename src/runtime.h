@@ -186,9 +186,10 @@ class QueryState {
   void Wait() const;
   // For a stream, whose reader comes when it likes, or never. Comes before the query starts.
   void SetReader() noexcept;
-  // The reader takes rows or waits for some. Only one thread at a time reads.
+  // The reader takes rows or waits for some. Only one thread at a time reads. Who only asks whether there are any can do that for
+  // ever, so the time of the last read changes only if it `took` rows.
   void BeginRead() noexcept;
-  void EndRead() noexcept;
+  void EndRead(bool took) noexcept;
   // Whether the query has not begun, for want of memory, or has given some back and does not have it again. Then the thread that waits
   // for it calls LookForMemory() and comes back after LookTime(). What has given memory back may only be waiting for news from
   // outside, and nobody tells the reader if there is no memory when they come. While it reads, nothing more is given back.

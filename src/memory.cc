@@ -392,9 +392,6 @@ std::optional<uint64_t> BudgetState::Claim(uint64_t bytes, bool optional, uint64
       const auto results = ledger->idle_results, held = ledger->idle_bytes;
       exact.reset();
       lock.unlock();
-      if (missing >= needed)
-        throw EngineError(ErrorCode::ResourceLimit, "query working memory limit exceeded: this query gave memory back while nobody read its rows, and now " +
-                                                    (results ? OpenResults(results, held) + "; read one of them to its end or close it" : std::string("others have it")));
       if (AskForMore(seen, true)) continue;
       // Another thread can hold the mutex of the spare memory, and wait until this one has read.
       if (is_awaited) throw EngineError(ErrorCode::ResourceLimit, "query working memory limit exceeded while it read spare memory");
@@ -404,6 +401,9 @@ std::optional<uint64_t> BudgetState::Claim(uint64_t bytes, bool optional, uint64
         for (const auto& spare : spare_) spare.give_back(spare.owner);
         continue;
       }
+      if (missing >= needed)
+        throw EngineError(ErrorCode::ResourceLimit, "query working memory limit exceeded: this query gave memory back while nobody read its rows, and now " +
+                                                    (results ? OpenResults(results, held) + "; read one of them to its end or close it" : std::string("others have it")));
       if (beyond_limit) {
         auto message = "query working memory limit exceeded (limit=" + std::to_string(seen) +
                        " bytes; pass a larger memory_limit or use stream())";

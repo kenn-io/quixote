@@ -54,10 +54,12 @@ struct Engine {
 // An open result, and what has come of it so far.
 struct Open {
   ResultStream stream;
+  uint64_t expected = kRows;
   uint64_t rows = 0;
   bool failed = false;
   bool Read() {
     const auto batch = stream.Next();
+    CHECK(batch || rows == expected);
     if (!batch) return false;
     rows += batch->num_rows();
     return true;
@@ -76,7 +78,7 @@ void OneThreadReadsManyResults(uint32_t seed) {
   std::mt19937 random(seed);
   std::vector<Open> open;
   for (int i = 0; i < 12; ++i) {
-    open.push_back({(i % 3 ? engine.Numbers() : engine.Sorted(kRows / 2)).Stream({.profile = random() % 2 == 0})});
+    open.push_back({(i % 3 ? engine.Numbers() : engine.Sorted(kRows / 2)).Stream({.profile = random() % 2 == 0}), i % 3 ? uint64_t{kRows} : kRows / 2});
     if (random() % 4) CHECK(open.back().Read());
     CHECK(Works(engine));
   }
@@ -130,6 +132,20 @@ void AResultThatIsReadKeepsItsMemory() {
   CHECK(query.Finish().num_rows() == 1);
   // It takes two of them, since each keeps a little. The others have given nothing back.
   CHECK(full.engine.reserved() > full.engine.limit / 2 && full.engine.reserved() < 3 * full.engine.limit / 4);
+  for (auto& one : full.open) CHECK(one.ReadAll() == kRows);
+}
+
+// Who only asks whether there are rows does not read, and can do that for ever.
+void AskingIsNotReading() {
+  Full full;
+  auto query = QueryAccess::StartCollect(full.engine.session.Sql("SELECT 1 AS one"), {});
+  for (int i = 0; i < 3; ++i) {
+    CHECK(!query.WaitFor(2ms));
+    Forward(kUntilIdle / 3);
+    OnAnotherThread([&] { for (auto& one : full.open) CHECK(one.stream.WaitFor(1ms)); });
+  }
+  Forward(kUntilIdle / 3);
+  CHECK(query.Finish().num_rows() == 1);
   for (auto& one : full.open) CHECK(one.ReadAll() == kRows);
 }
 
@@ -211,7 +227,7 @@ void TwoThatNeverFitTogetherTakeTurns() {
   for (bool any = true; any;) any = a.Read() | b.Read();
   CHECK(a.rows == kRows && b.rows == kRows);
   // Also if one of them holds much. What it does not hold alone would fit beside the other, but not all that it may use.
-  Open sorted{engine.Sorted(500'000).Stream({.memory_limit = 40 * M})};
+  Open sorted{engine.Sorted(500'000).Stream({.memory_limit = 40 * M}), 500'000};
   CHECK(sorted.Read() && engine.used() > 4 * M);
   Open c{engine.Numbers().Stream({.memory_limit = 40 * M})};
   for (bool any = true; any;) any = c.Read() | sorted.Read();
@@ -224,7 +240,7 @@ void AReaderGoesOnWithLess(bool in_turns) {
   Engine engine;
   Open small{engine.Numbers().Stream({.memory_limit = 50 * M})};
   CHECK(small.Read());
-  Open large{engine.Sorted(1'400'000).Stream({.memory_limit = 50 * M})};
+  Open large{engine.Sorted(1'400'000).Stream({.memory_limit = 50 * M}), 1'400'000};
   // Too much for the first one to get all of its 50 MiB again.
   CHECK(large.Read() && engine.used() > 15 * M);
   for (bool any = in_turns; any;) any = small.Read() | large.Read();
@@ -264,7 +280,7 @@ struct LateScan : ScanPlan {
 void NewsFromOutsideComeWhileSomebodyReads() {
   Engine engine;
   const auto source = std::make_shared<LateScan>();
-  Open late{QueryAccess::Make(engine.session, std::make_shared<Input>(source)).Stream({.max_contexts = 1})};
+  Open late{QueryAccess::Make(engine.session, std::make_shared<Input>(source)).Stream({.max_contexts = 1}), 2};
   CHECK(late.Read());
   Open other{engine.Numbers().Stream({.memory_limit = 60 * M})};
   // This thread has read the first one, so that gives its memory to the second as soon as it rests. Another thread reads that one after
@@ -335,6 +351,15 @@ void GivingBackAndTakingBack() {
       CHECK(claim(a, 40) == "ok");
       a.GiveBack(0);
       CHECK(claim(b, 11).find("1 open result holds ") != std::string::npos);
+      // Before it fails, it lets go of what it can do without.
+      struct Spare { QueryBudget& budget; bool given = false; } spare{b};
+      b.state()->AddSpare(&spare, [](void* owner) noexcept {
+        auto& spare = *static_cast<Spare*>(owner);
+        if (!std::exchange(spare.given, true)) spare.budget.state()->ReleaseWorking(5);
+      });
+      CHECK(claim(b, 11) == "ok" && spare.given);
+      b.state()->RemoveSpare(&spare);
+      b.state()->ReleaseWorking(6);
       // What it was promised comes as soon as it is free.
       a.state()->ReleaseWorking(40);
       a.GiveBack(0);
@@ -359,7 +384,7 @@ void ManyThreads(uint32_t seed, bool large_limits) {
       std::mt19937 random(seed * 100 + t);
       std::vector<Open> open;
       const auto begin = [&](const Query& query) {
-        Open one{query.Stream({.memory_limit = (large_limits && random() % 3 == 0 ? 40 : 16) * M})};
+        Open one{query.Stream({.memory_limit = (large_limits && random() % 3 == 0 ? 40 : 16) * M}), 100'000};
         try { CHECK(one.Read()); } catch (const EngineError& error) {
           CHECK(error.code() == ErrorCode::ResourceLimit && std::string(error.what()).find(" and nobody has read any of them for ") != std::string::npos);
           ++refused;
@@ -370,9 +395,7 @@ void ManyThreads(uint32_t seed, bool large_limits) {
       };
       const auto go_on = [&](Open& one) {
         try {
-          if (one.failed || one.Read()) return !one.failed;
-          CHECK(one.rows == 100'000);
-          return false;
+          return !one.failed && one.Read();
         } catch (const EngineError& error) {
           CHECK(large_limits && std::string(error.what()).find("gave memory back while nobody read its rows") != std::string::npos);
           one.failed = true;
@@ -406,6 +429,7 @@ int main() {
   for (const uint32_t seed : {1, 2, 3, 4}) RUN(OneThreadReadsManyResults(seed));
   RUN(AllRowsCome());
   RUN(AResultThatIsReadKeepsItsMemory());
+  RUN(AskingIsNotReading());
   RUN(AQueryFailsIfOnlyReadersCouldHelp());
   RUN(AReaderWaitsForQueriesThatRun());
   RUN(TwoThatNeverFitTogetherTakeTurns());
