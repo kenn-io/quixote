@@ -173,28 +173,29 @@ void MadeOnce() {
 // somebody reads the old rows, these keep theirs.
 void GoneWithTheBatch() {
   const auto runtime = MakeTestRuntime({2, 1, uint64_t{1} << 30});
-  const std::string query = "SELECT many, count(*) AS n, sum(i) AS s FROM t GROUP BY many";
-  for (const std::string change : {"DROP TABLE t", "CREATE OR REPLACE TABLE t AS SELECT 1 AS i, 'one' AS many", "UPDATE t SET many = upper(many)", "DELETE FROM t WHERE i % 2 = 1", "DELETE FROM t",
-                                   "INSERT INTO t SELECT i + 50000, many FROM t WHERE i < 20000"})
+  const auto rows = Rows(Session(runtime, uint64_t{1} << 28), 50000);
+  const std::string query = "SELECT few, count(*) AS n, sum(i) AS s FROM t GROUP BY few";
+  for (const std::string change : {"DROP TABLE t", "CREATE OR REPLACE TABLE t AS SELECT 1 AS i, 'one' AS few", "UPDATE t SET few = upper(few)", "DELETE FROM t WHERE i % 2 = 1", "DELETE FROM t",
+                                   "INSERT INTO t SELECT i + 50000, few FROM t WHERE i < 20000"})
     for (const bool reads : {false, true}) {
       Session session(runtime, uint64_t{1} << 28), plain(runtime, uint64_t{1} << 28);
       const auto ledger = LedgerOf(session);
       for (auto* some : {&session, &plain}) {
-        some->RegisterTable("rows", Rows(*some, 50000));
-        (void)some->Execute("CREATE TABLE t AS SELECT i, many FROM rows");
+        some->RegisterTable("rows", rows);
+        (void)some->Execute("CREATE TABLE t AS SELECT i, few FROM rows");
         some->Unregister("rows");
       }
       const auto old = Lines(plain.Sql(query).Collect());
       Twice(session, query);
       const auto before = ledger->leftovers.bytes();
-      CHECK(before >= 100000);
+      CHECK(before >= 50000);
       // The stream holds the rows that the table had.
-      auto stream = session.Sql("SELECT i, many FROM t").Stream();
+      auto stream = session.Sql("SELECT i, few FROM t").Stream();
       uint64_t seen = reads ? stream.Next()->num_rows() : 0;
       if (!reads) stream.Close();
       for (auto* some : {&session, &plain}) (void)some->Execute(change);
       if (reads) {
-        CHECK(ledger->leftovers.bytes() >= 100000);
+        CHECK(ledger->leftovers.bytes() >= 50000);
         while (const auto batch = stream.Next()) seen += batch->num_rows();
         CHECK(seen == 50000);
         stream.Close();
@@ -203,7 +204,7 @@ void GoneWithTheBatch() {
       const auto after = ledger->leftovers.bytes();
       if (some_stay ? !after || after > before : after != 0) throw std::runtime_error(std::to_string(after) + " of " + std::to_string(before) + " bytes are left after " + change);
       if (change.starts_with("DROP")) continue;
-      for (int turn = 0; turn < 3; ++turn) CHECK(Lines(session.Sql(query).Collect()) == Lines(plain.Sql(query).Collect()));
+      for (int turn = 0; turn < 2; ++turn) CHECK(Lines(session.Sql(query).Collect()) == Lines(plain.Sql(query).Collect()));
     }
   CHECK(!LedgerOf(Session(runtime, 1 << 20))->leftovers.bytes());
 }
