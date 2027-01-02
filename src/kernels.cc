@@ -718,7 +718,8 @@ Vector Compute(KernelScratch& scratch, const BoundExpr& expr, std::span<const Co
   const bool decimal = expr.type.id() == TypeId::Decimal128;
   if (narrow_decimals && decimal && TryDecimal64(expr, left, right, count, output)) {
     scratch.next = slot + 1;
-    return {Vector::Decimal64, reinterpret_cast<const std::byte*>(output.values.data())};
+    return {Vector::Decimal64, reinterpret_cast<const std::byte*>(output.values.data()),
+            left.validity || right.validity ? output.validity.data() : nullptr};
   }
   if (decimal) output.decimals.resize(count); else output.values.resize(count);
   const bool checked = decimal && (expr.op == Op::Add || expr.op == Op::Subtract || expr.op == Op::Multiply);
