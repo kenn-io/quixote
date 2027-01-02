@@ -29,7 +29,7 @@ HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE.parent), str(HERE.parent / "sql_templates"), str(HERE.parents[1] / "scripts")]
 from check_sql_tests import rows_of  # noqa: E402
 from generate import MARK, File, insert  # noqa: E402
-from sancho_slow import every_place, later_data, random_anywhere, random_chains, random_days, random_definitions, random_files, random_names, random_rows, random_tables, roles  # noqa: E402
+from sancho_slow import every_place, later_data, names, random_anywhere, random_chains, random_days, random_definitions, random_files, random_names, random_rows, random_tables, roles  # noqa: E402
 from sancho_slow.answers import NeverMissing, ProgramFails, Unsettled, answer  # noqa: E402
 from sancho_slow.random_errors import error_programs  # noqa: E402
 from sancho_slow.random_statistics import statistic, steady_programs  # noqa: E402
@@ -1351,6 +1351,7 @@ def write_file(sqltest, path, seed, count, counts):
         try:
             if core:
                 roles.compare(program, core)
+                names.compare(program, core)
         except Exception as error:  # Also if it cannot read a program that the checker accepts.
             report({program: f"{type(error).__name__}: {error}"})
 

@@ -2,7 +2,7 @@
 type: Reference
 title: "The slow interpreter of Sancho"
 description: "What the checker of Sancho writes out for a program, and the second implementation that computes answers from it."
-generated: { by: claude-code/claude-opus-5-6, at: "2026-12-29T08:30:00Z" }
+generated: { by: antigravity/gemini-4-neon-high, at: "2026-12-29T08:30:00Z" }
 ---
 
 # The slow interpreter of Sancho
@@ -14,9 +14,10 @@ specification of the language and without a look at the planner. It computes row
                                   └→ this interpreter ─→ rows, which have to be the same
 
 So it finds faults of the planner and the engine. A fault of the checker is in the core, and both sides follow it. Against that there are
-two things. `roles.py` reads the text of the program itself. It works out the columns, the key, the series, the time, the delay and the order of
-each table, and stops if the core has something else. For the expressions there are the files in `tests/sancho`, whose answers and
-messages people have read.
+two modules that read the text of the program itself. `roles.py` works out the columns, the key, the series, the time, the delay and the order of
+each table, and stops if the core has something else. `names.py` works out every expression and what each name means (lines above, source columns,
+`let` and `parameter` values, single-row and many-row lookups, condition row aliases, and single-row tables), and stops if the core resolves any name
+differently.
 
 ## Run it
 
